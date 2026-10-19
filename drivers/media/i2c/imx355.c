@@ -1008,15 +1008,23 @@ static int imx355_power_on(struct device *dev)
 	struct imx355 *imx355 = to_imx355(sd);
 	int ret;
 
-	ret = clk_prepare_enable(imx355->clk);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to enable clocks");
-
+	/*
+	 * REA (Android LWIS oriole): Regler zuerst, DANN MCLK, dann Reset –
+	 * je ~1 ms Settling, 10 ms nach Reset. Mainline hatte MCLK vor den
+	 * Reglern (Takt vor Versorgung), was den Sensor grenzwertig/
+	 * intermittierend machte (-6 beim Chip-ID-Lesen).
+	 */
 	ret = regulator_bulk_enable(ARRAY_SIZE(imx355_supplies),
 				    imx355->supplies);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to enable regulators");
+
+	usleep_range(1000, 2000);
+
+	ret = clk_prepare_enable(imx355->clk);
 	if (ret) {
-		dev_err_probe(dev, ret, "failed to enable regulators");
-		goto error_disable_clocks;
+		dev_err_probe(dev, ret, "failed to enable clocks");
+		goto error_disable_regulators;
 	}
 
 	usleep_range(1000, 2000);
@@ -1025,8 +1033,8 @@ static int imx355_power_on(struct device *dev)
 
 	return 0;
 
-error_disable_clocks:
-	clk_disable_unprepare(imx355->clk);
+error_disable_regulators:
+	regulator_bulk_disable(ARRAY_SIZE(imx355_supplies), imx355->supplies);
 	return ret;
 }
 

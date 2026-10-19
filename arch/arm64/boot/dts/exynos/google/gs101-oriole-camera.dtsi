@@ -81,6 +81,11 @@
 &hsi2c_2 {
 	clock-frequency = <400000>;
 	status = "okay";
+	/* MCLK-Pad gpp5-0 (FUNC_2) hier mit-muxen: Der Mainline-imx355 wendet
+	 * seinen eigenen pinctrl-default-State nicht an (Pad blieb UNCLAIMED).
+	 * Am i2c-Controller (immer aktiv) wird der Pad zuverlaessig gemuxt. */
+	pinctrl-names = "default";
+	pinctrl-0 = <&hsi2c2_bus &sensor_mclk2_fn>;
 
 	imx355: sensor@1a {
 		compatible = "sony,imx355";
@@ -94,8 +99,7 @@
 		avdd-supply = <&slg51000_ldo1>;
 		dvdd-supply = <&cam_dvdd>;
 		dovdd-supply = <&cam_dovdd>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&sensor_mclk2_fn>;
+		/* MCLK-Pad wird am hsi2c_2-Controller gemuxt (s.o.) */
 
 		port {
 			imx355_ep: endpoint {

@@ -5,7 +5,7 @@
  * Nur Energie + MCLK + I2C; CSIS/Streaming erst K.2.
  *
  * Annahmen (K.1, im Test zu bestaetigen):
- *  - avdd=ldo1 (2,8 V), dvdd=ldo_dummy (1,2 V) – BEIDE reale SLG51000-Schienen
+ *  - avdd=ldo1 (2,8 V), dvdd=ldo7 (1,2 V, = Androids ldo_dummy) – BEIDE reale SLG51000-Schienen
  *    (Android-Front: ldo1 + ldo_dummy). dovdd=board-always-on 1,8 V (Platzhalter).
  *  - SLG51000-CS wird vom Bootloader/HW gehalten (Mainline hat keinen s2mpg11-gpio
  *    fuer die dlg,cs-Leitung) -> erst ohne cs-gpio versuchen.
@@ -67,12 +67,12 @@
 				regulator-max-microvolt = <2900000>;
 			};
 
-			/* Zweite reale Schiene des Frontsensors (Android: ldo1 +
-			 * ldo_dummy). Versorgt imx355-dvdd (Digital-Core). Ohne sie
-			 * bleibt die Schiene physisch aus -> kein I2C-ACK (-6).
-			 * Treiber-Basis 1,2 V (= imx355 dvdd). */
-			slg51000_ldo_dummy: ldo_dummy {
-				regulator-name = "cam_ldo_dummy_1v2";
+			/* Zweite reale Schiene des Frontsensors: Androids "ldo_dummy"
+			 * ist nur ein Alias fuer ldo7 (gleiches VSEL-Register 0x3100).
+			 * Der Mainline-Treiber kennt ldo7 -> hier als imx355-dvdd
+			 * (Digital-Core, 1,2 V). */
+			slg51000_ldo7: ldo7 {
+				regulator-name = "cam_ldo7_1v2";
 				regulator-min-microvolt = <1200000>;
 				regulator-max-microvolt = <1200000>;
 			};
@@ -99,7 +99,7 @@
 		 * gibt per gpiod_set_value(reset,0) frei -> ACTIVE_LOW noetig. */
 		reset-gpios = <&gpp4 2 GPIO_ACTIVE_LOW>;
 		avdd-supply = <&slg51000_ldo1>;
-		dvdd-supply = <&slg51000_ldo_dummy>;
+		dvdd-supply = <&slg51000_ldo7>;
 		dovdd-supply = <&cam_dovdd>;
 		/* MCLK-Pad wird am hsi2c_2-Controller gemuxt (s.o.) */
 

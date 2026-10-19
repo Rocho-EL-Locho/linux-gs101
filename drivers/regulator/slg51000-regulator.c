@@ -525,9 +525,19 @@ static const struct i2c_device_id slg51000_i2c_id[] = {
 };
 MODULE_DEVICE_TABLE(i2c, slg51000_i2c_id);
 
+/* Lokal (Pixel 6, Kamera): DT-Match, damit udev das Modul beim Auftauchen
+ * des DT-Knotens automatisch laedt (ohne of:-Modalias wurde es nie
+ * autogeladen -> imx355 blieb ewig deferred). */
+static const struct of_device_id slg51000_of_match[] = {
+	{ .compatible = "dlg,slg51000" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, slg51000_of_match);
+
 static struct i2c_driver slg51000_regulator_driver = {
 	.driver = {
 		.name = "slg51000-regulator",
+		.of_match_table = slg51000_of_match,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = slg51000_i2c_probe,

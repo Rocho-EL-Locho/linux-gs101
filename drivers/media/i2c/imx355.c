@@ -148,6 +148,14 @@ static const struct imx355_clk_params imx355_clk_params[] = {
 		.pll_op_mpy = { 60, 111 },
 		.pll_op_prediv = { 2, 3 }
 	},
+	{
+		/* gs101 oscclk = 24.576 MHz (24.0 ist aus diesem Oszillator
+		 * nicht erzeugbar); link_freq skaliert entsprechend. */
+		.ext_clk = 24576000,
+		.extclk_freq = 0x1893,
+		.pll_op_mpy = { 60, 111 },
+		.pll_op_prediv = { 2, 3 }
+	},
 };
 
 struct imx355_hwcfg {

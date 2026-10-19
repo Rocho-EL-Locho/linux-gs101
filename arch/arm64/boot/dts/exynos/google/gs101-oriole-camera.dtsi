@@ -106,7 +106,9 @@
 		clocks = <&cmu_top CLK_GOUT_CMU_CIS_CLK1>;
 		assigned-clocks = <&cmu_top CLK_GOUT_CMU_CIS_CLK1>;
 		assigned-clock-rates = <24000000>;
-		reset-gpios = <&gpp4 2 GPIO_ACTIVE_HIGH>;
+		/* XCLR ist aktiv-low (physisch HIGH = Betrieb); Mainline-imx355
+		 * gibt per gpiod_set_value(reset,0) frei -> ACTIVE_LOW noetig. */
+		reset-gpios = <&gpp4 2 GPIO_ACTIVE_LOW>;
 		avdd-supply = <&slg51000_ldo1>;
 		dvdd-supply = <&cam_dvdd>;
 		dovdd-supply = <&cam_dovdd>;
@@ -116,7 +118,7 @@
 		port {
 			imx355_ep: endpoint {
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <360000000>;
+				link-frequencies = /bits/ 64 <368640000>;
 			};
 		};
 	};

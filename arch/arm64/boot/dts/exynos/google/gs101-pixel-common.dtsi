@@ -458,7 +458,7 @@
 		};
 	};
 
-	pmic-2 {
+	s2mpg11: pmic-2 {
 		compatible = "samsung,s2mpg11-pmic";
 		interrupts-extended = <&gpa0 7 IRQ_TYPE_LEVEL_LOW>;
 		pinctrl-names = "default";

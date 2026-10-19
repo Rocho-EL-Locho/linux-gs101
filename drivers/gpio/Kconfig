@@ -1605,6 +1605,15 @@ config GPIO_MAX77759
 	  This driver can also be built as a module. If so, the module will be
 	  called gpio-max77759.
 
+config GPIO_S2MPG11
+	tristate "Samsung S2MPG11 PMIC GPIO support"
+	depends on MFD_SEC_CORE
+	select GPIO_REGMAP
+	help
+	  GPIO driver for the Samsung S2MPG11 sub-PMIC on Google Tensor gs101,
+	  used e.g. for the SLG51000 camera PMIC chip-select line (minimal,
+	  via gpio-regmap). Local (postmarketOS/pixel6), not upstream.
+
 config GPIO_NCT6694
 	tristate "Nuvoton NCT6694 GPIO controller support"
 	depends on MFD_NCT6694

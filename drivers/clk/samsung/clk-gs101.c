@@ -7,6 +7,7 @@
  */
 
 #include <linux/clk-provider.h>
+#include <linux/of_address.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -1293,7 +1294,7 @@ static const struct samsung_gate_clock top_gate_clks[] __initconst = {
 	GATE(CLK_GOUT_CMU_CIS_CLK0, "gout_cmu_cis_clk0", "mout_cmu_cis_clk0",
 	     CLK_CON_GAT_GATE_CLKCMU_CIS_CLK0, 21, 0, 0),
 	GATE(CLK_GOUT_CMU_CIS_CLK1, "gout_cmu_cis_clk1", "mout_cmu_cis_clk1",
-	     CLK_CON_GAT_GATE_CLKCMU_CIS_CLK1, 21, 0, 0),
+	     CLK_CON_GAT_GATE_CLKCMU_CIS_CLK1, 21, CLK_IS_CRITICAL, 0),
 	GATE(CLK_GOUT_CMU_CIS_CLK2, "gout_cmu_cis_clk2", "mout_cmu_cis_clk2",
 	     CLK_CON_GAT_GATE_CLKCMU_CIS_CLK2, 21, 0, 0),
 	GATE(CLK_GOUT_CMU_CIS_CLK3, "gout_cmu_cis_clk3", "mout_cmu_cis_clk3",
@@ -1445,7 +1446,31 @@ static const struct samsung_cmu_info top_cmu_info __initconst = {
 
 static void __init gs101_cmu_top_init(struct device_node *np)
 {
+	void __iomem *base;
+
 	exynos_arm64_register_cmu(NULL, np, &top_cmu_info);
+
+	/*
+	 * Lokal (Pixel 6, Kamera): Der DFTMUX-QCH-Pad-Gate fuer CIS_CLK1
+	 * (Sensor-MCLK der Frontkamera) ist in Mainline nicht als Takt
+	 * modelliert und bleibt daher aus -> trotz gemuxtem Pad kein
+	 * Taktsignal (Sensor -6). Hier force-on: ENABLE (Bit 0) +
+	 * IGNORE_FORCE_PM_EN (Bit 2) im DMYQCH_CON_DFTMUX_CMU_QCH_CIS_CLK1
+	 * (CMU_TOP + 0x3008). Google schaltet diesen Gate als
+	 * GATE_DFTMUX_CMU_CIS_CLK1.
+	 */
+	base = of_iomap(np, 0);
+	if (base) {
+		/* gout_cmu_cis_clk1 (0x2038 Bit21) force-on: der imx355 zaehlt
+		 * den Gate laut Race nicht hoch; ganze CIS_CLK1-Kette an. */
+		pr_info("gs101clk CAM pre: mux(0x1014)=%08x div(0x1814)=%08x gate(0x2038)=%08x dftmux(0x3008)=%08x\n",
+			readl(base + 0x1014), readl(base + 0x1814), readl(base + 0x2038), readl(base + 0x3008));
+		writel(readl(base + 0x2038) | (1 << 21), base + 0x2038);
+		writel(readl(base + 0x3008) | 0x5, base + 0x3008);
+		pr_info("gs101clk CAM post: gate(0x2038)=%08x dftmux(0x3008)=%08x\n",
+			readl(base + 0x2038), readl(base + 0x3008));
+		iounmap(base);
+	}
 }
 
 /* Register CMU_TOP early, as it's a dependency for other early domains */

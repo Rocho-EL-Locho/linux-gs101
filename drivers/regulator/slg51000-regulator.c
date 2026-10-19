@@ -13,6 +13,7 @@
 #include <linux/irq.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/array_size.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/machine.h>
@@ -445,6 +446,28 @@ static int slg51000_i2c_probe(struct i2c_client *client)
 	chip = devm_kzalloc(dev, sizeof(struct slg51000), GFP_KERNEL);
 	if (!chip)
 		return -ENOMEM;
+
+	/*
+	 * REA (Google slg51000-core): sequenzierter Power-up
+	 * pu -> bb -> buck (je 2 ms) VOR cs; gleichzeitiges/ungeordnetes
+	 * Enable (z. B. GPIO-Hogs) latcht den SLG51000.
+	 */
+	{
+		static const char * const slg_pwr_seq[] = {
+			"dlg,pu", "dlg,bb", "dlg,buck"
+		};
+		struct gpio_desc *g;
+		int i;
+
+		for (i = 0; i < ARRAY_SIZE(slg_pwr_seq); i++) {
+			g = devm_gpiod_get_optional(dev, slg_pwr_seq[i],
+						    GPIOD_OUT_HIGH);
+			if (IS_ERR(g))
+				return PTR_ERR(g);
+			if (g)
+				usleep_range(2000, 2020);
+		}
+	}
 
 	cs_gpiod = devm_gpiod_get_optional(dev, "dlg,cs",
 					   GPIOD_OUT_HIGH |

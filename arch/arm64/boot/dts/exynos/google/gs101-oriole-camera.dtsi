@@ -38,28 +38,6 @@
 		compatible = "samsung,s2mpg11-gpio";
 		gpio-controller;
 		#gpio-cells = <2>;
-
-		/* SLG51000 braucht neben CS (gpio0, Treiber) auch die Power-up-/
-		 * Buck-/Buckboost-Enable-Leitungen high (Android: pu=4, buck=3,
-		 * bb=1). Mainline-slg51000 treibt nur CS -> die drei als Boot-Hog. */
-		slg51000_pu_hog {
-			gpio-hog;
-			gpios = <4 GPIO_ACTIVE_HIGH>;
-			output-high;
-			line-name = "slg51000-pu";
-		};
-		slg51000_buck_hog {
-			gpio-hog;
-			gpios = <3 GPIO_ACTIVE_HIGH>;
-			output-high;
-			line-name = "slg51000-buck";
-		};
-		slg51000_bb_hog {
-			gpio-hog;
-			gpios = <1 GPIO_ACTIVE_HIGH>;
-			output-high;
-			line-name = "slg51000-bb";
-		};
 	};
 };
 
@@ -82,9 +60,13 @@
 	slg51000: pmic@75 {
 		compatible = "dlg,slg51000";
 		reg = <0x75>;
-		/* CS-/Enable-Leitung am Sub-PMIC s2mpg11 (K.1b) – ohne diese bleibt
-		 * der Chip stromlos und antwortet nicht auf I2C (-110). */
-		dlg,cs-gpios = <&s2mpg11_gpio 0 GPIO_ACTIVE_HIGH>;
+		/* Enable-Leitungen am Sub-PMIC s2mpg11 (Android-Werte). Der Treiber
+		 * fährt sie sequenziert hoch: pu -> bb -> buck (je 2 ms) -> cs (10 ms).
+		 * Ungeordnetes/gleichzeitiges Enable latcht den SLG51000. */
+		dlg,pu-gpios   = <&s2mpg11_gpio 4 GPIO_ACTIVE_HIGH>;
+		dlg,buck-gpios = <&s2mpg11_gpio 3 GPIO_ACTIVE_HIGH>;
+		dlg,bb-gpios   = <&s2mpg11_gpio 1 GPIO_ACTIVE_HIGH>;
+		dlg,cs-gpios   = <&s2mpg11_gpio 0 GPIO_ACTIVE_HIGH>;
 
 		regulators {
 			slg51000_ldo1: ldo1 {

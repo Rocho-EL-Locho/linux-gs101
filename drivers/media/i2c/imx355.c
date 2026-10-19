@@ -4,6 +4,7 @@
 #include <linux/acpi.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
@@ -994,6 +995,7 @@ static int imx355_power_off(struct device *dev)
 	struct imx355 *imx355 = to_imx355(sd);
 
 	gpiod_set_value_cansleep(imx355->reset_gpio, 1);
+	pinctrl_pm_select_sleep_state(dev);
 
 	regulator_bulk_disable(ARRAY_SIZE(imx355_supplies), imx355->supplies);
 	clk_disable_unprepare(imx355->clk);
@@ -1026,6 +1028,13 @@ static int imx355_power_on(struct device *dev)
 		dev_err_probe(dev, ret, "failed to enable clocks");
 		goto error_disable_regulators;
 	}
+
+	/*
+	 * MCLK-Pad explizit auf die Takt-Funktion muxen (der Mainline-
+	 * Treiber managt pinctrl sonst nicht; der Kern-default-State
+	 * greift hier nicht -> Pad bleibt unclaimed, kein MCLK, -6).
+	 */
+	pinctrl_pm_select_default_state(dev);
 
 	usleep_range(1000, 2000);
 	gpiod_set_value_cansleep(imx355->reset_gpio, 0);

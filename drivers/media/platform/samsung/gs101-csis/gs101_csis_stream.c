@@ -131,10 +131,14 @@ static irqreturn_t gs101_csis_irq(int irq, void *data)
 		c->win_irqs = 0;
 	}
 	if (++c->win_irqs > GS101_CSIS_STORM_IRQS && !c->storm) {
-		/* Fehlerflut: nur noch Bildanfang/-ende (eigene Register) melden */
+		/*
+		 * Fehlerflut: Fehler aus, Bildanfang/-ende bleiben. Die FS/FE-
+		 * Register lösen nur mit diesen INT1-Bits einen Interrupt aus
+		 * (Gerätetest r119).
+		 */
 		c->storm = true;
 		writel(0, base + CSIS_INT_MSK0);
-		writel(0, base + CSIS_INT_MSK1);
+		writel(CSIS_INT1_FRAME_START | CSIS_INT1_FRAME_END, base + CSIS_INT_MSK1);
 	}
 	spin_unlock(&c->cnt_lock);
 

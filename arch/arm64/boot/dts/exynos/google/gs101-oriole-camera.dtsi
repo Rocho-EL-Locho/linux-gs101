@@ -5,8 +5,8 @@
  * Nur Energie + MCLK + I2C; CSIS/Streaming erst K.2.
  *
  * Annahmen (K.1, im Test zu bestaetigen):
- *  - avdd=ldo1 (2,8 V), dvdd=ldo7 (1,2 V, = Androids ldo_dummy) – BEIDE reale SLG51000-Schienen
- *    (Android-Front: ldo1 + ldo_dummy). dovdd=board-always-on 1,8 V (Platzhalter).
+ *  - avdd=ldo1 (3,05 V), dvdd=ldo_dummy (Bit 7, 1,8 V) wie Android-Front
+ *    (ldo1 + ldo_dummy). dovdd=board-always-on 1,8 V (Platzhalter).
  *  - SLG51000-CS wird vom Bootloader/HW gehalten (Mainline hat keinen s2mpg11-gpio
  *    fuer die dlg,cs-Leitung) -> erst ohne cs-gpio versuchen.
  *  - 4 Lanes @24 MHz -> link-frequency 360 MHz (imx355 rechnet das aus ext_clk).
@@ -60,21 +60,26 @@
 		dlg,bb-gpios   = <&s2mpg11_gpio 1 GPIO_ACTIVE_HIGH>;
 		dlg,cs-gpios   = <&s2mpg11_gpio 0 GPIO_ACTIVE_HIGH>;
 
+		/* Stock-DT oriole (dtbo, "Oriole DVT"): dlg,op-mode = 4, keine
+		 * Spannungs-Schreibzugriffe -> OTP-Werte bleiben: ldo1 3,05 V
+		 * (VSEL 0x82), VSEL 0x3100 1,8 V (0x3c). Die Grenzen hier
+		 * entsprechen genau diesen Werten, der Kern schreibt also nur
+		 * nach einem Warmstart aus einem abweichenden Stand zurück.
+		 * ldo7 (Bit 6) bleibt ohne Knoten: es teilt VSEL 0x3100 mit
+		 * ldo_dummy und wird vom Frontsensor nicht benutzt. */
 		regulators {
 			slg51000_ldo1: ldo1 {
-				regulator-name = "cam_ldo1_2v8";
-				regulator-min-microvolt = <2800000>;
-				regulator-max-microvolt = <2900000>;
+				regulator-name = "cam_ldo1";
+				regulator-min-microvolt = <3050000>;
+				regulator-max-microvolt = <3050000>;
 			};
 
-			/* Zweite reale Schiene des Frontsensors: Androids "ldo_dummy"
-			 * ist nur ein Alias fuer ldo7 (gleiches VSEL-Register 0x3100).
-			 * Der Mainline-Treiber kennt ldo7 -> hier als imx355-dvdd
-			 * (Digital-Core, 1,2 V). */
-			slg51000_ldo7: ldo7 {
-				regulator-name = "cam_ldo7_1v2";
-				regulator-min-microvolt = <1200000>;
-				regulator-max-microvolt = <1200000>;
+			/* Androids zweite Schiene des Frontsensors: Enable-Bit 7 in
+			 * MATRIX_CONF_A (lokaler Treiberzusatz), Spannung aus 0x3100. */
+			slg51000_ldo_dummy: ldo_dummy {
+				regulator-name = "cam_ldo_dummy";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
 			};
 		};
 	};
@@ -99,7 +104,7 @@
 		 * gibt per gpiod_set_value(reset,0) frei -> ACTIVE_LOW noetig. */
 		reset-gpios = <&gpp4 2 GPIO_ACTIVE_LOW>;
 		avdd-supply = <&slg51000_ldo1>;
-		dvdd-supply = <&slg51000_ldo7>;
+		dvdd-supply = <&slg51000_ldo_dummy>;
 		dovdd-supply = <&cam_dovdd>;
 		/* MCLK-Pad wird am hsi2c_2-Controller gemuxt (s.o.) */
 

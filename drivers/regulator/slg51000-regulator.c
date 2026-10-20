@@ -242,6 +242,61 @@ static struct regulator_desc regls_desc[SLG51000_MAX_REGULATORS] = {
 	SLG51000_REGL_DESC(LDO7, ldo7, "vin7", 1200000, 10000),
 };
 
+/*
+ * Lokal (Pixel 6, Kamera): Google betreibt den SLG51000 auf oriole im
+ * "control register"-Modus (dlg,op-mode = 4) mit einer achten Schiene
+ * "ldo_dummy": Enable-Bit 7 in MATRIX_CONF_A, Spannung über das VSEL-
+ * Register von ldo7 (0x3100, OTP 1,8 V). Der Frontsensor IMX355 hängt an
+ * ldo1 + ldo_dummy. Registriert wird sie nur, wenn der DT sie beschreibt.
+ */
+static struct regulator_desc slg51000_ldo_dummy_desc = {
+	.name = "ldo_dummy",
+	.id = SLG51000_MAX_REGULATORS,
+	.of_match = of_match_ptr("ldo_dummy"),
+	.of_parse_cb = slg51000_of_parse_cb,
+	.ops = &slg51000_regl_ops,
+	.regulators_node = of_match_ptr("regulators"),
+	.vsel_mask = SLG51000_VSEL_MASK,
+	.vsel_reg = SLG51000_LDO7_VSEL,
+	.enable_reg = SLG51000_SYSCTL_MATRIX_CONF_A,
+	.enable_mask = BIT(7),
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+};
+
+static int slg51000_ldo_dummy_init(struct slg51000 *chip)
+{
+	const struct regulator_desc *ldo7 = chip->rdesc[SLG51000_REGULATOR_LDO7];
+	struct regulator_desc *rdesc = &slg51000_ldo_dummy_desc;
+	struct regulator_config config = { };
+	struct device_node *regs, *np;
+	struct regulator_dev *rdev;
+
+	regs = of_get_child_by_name(chip->dev->of_node, "regulators");
+	np = of_get_child_by_name(regs, "ldo_dummy");
+	of_node_put(np);
+	of_node_put(regs);
+	if (!np)
+		return 0;
+
+	/* gleiche Spannungstabelle wie ldo7 (gemeinsames VSEL-Register) */
+	rdesc->n_voltages = ldo7->n_voltages;
+	rdesc->min_uV = ldo7->min_uV;
+	rdesc->uV_step = ldo7->uV_step;
+	rdesc->linear_min_sel = ldo7->linear_min_sel;
+
+	config.regmap = chip->regmap;
+	config.dev = chip->dev;
+	config.driver_data = chip;
+
+	rdev = devm_regulator_register(chip->dev, rdesc, &config);
+	if (IS_ERR(rdev))
+		return dev_err_probe(chip->dev, PTR_ERR(rdev),
+				     "Failed to register regulator(ldo_dummy)\n");
+
+	return 0;
+}
+
 static int slg51000_regulator_init(struct slg51000 *chip)
 {
 	struct regulator_config config = { };
@@ -341,7 +396,7 @@ static int slg51000_regulator_init(struct slg51000 *chip)
 		}
 	}
 
-	return 0;
+	return slg51000_ldo_dummy_init(chip);
 }
 
 static irqreturn_t slg51000_irq_handler(int irq, void *data)

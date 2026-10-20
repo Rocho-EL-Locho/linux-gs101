@@ -1008,20 +1008,27 @@ static int imx355_power_on(struct device *dev)
 	struct i2c_client *client = container_of(dev, struct i2c_client, dev);
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct imx355 *imx355 = to_imx355(sd);
-	int ret;
+	int i, ret;
 
 	/*
 	 * REA (Android LWIS oriole): Regler zuerst, DANN MCLK, dann Reset –
 	 * je ~1 ms Settling, 10 ms nach Reset. Mainline hatte MCLK vor den
 	 * Reglern (Takt vor Versorgung), was den Sensor grenzwertig/
 	 * intermittierend machte (-6 beim Chip-ID-Lesen).
+	 * Regler einzeln in Tabellenreihenfolge (avdd=ldo1, dvdd=ldo_dummy),
+	 * nicht parallel wie regulator_bulk_enable.
 	 */
-	ret = regulator_bulk_enable(ARRAY_SIZE(imx355_supplies),
-				    imx355->supplies);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to enable regulators");
-
-	usleep_range(1000, 2000);
+	for (i = 0; i < ARRAY_SIZE(imx355_supplies); i++) {
+		ret = regulator_enable(imx355->supplies[i].consumer);
+		if (ret) {
+			dev_err(dev, "failed to enable %s: %d\n",
+				imx355->supplies[i].supply, ret);
+			while (--i >= 0)
+				regulator_disable(imx355->supplies[i].consumer);
+			return ret;
+		}
+		usleep_range(1000, 2000);
+	}
 
 	ret = clk_prepare_enable(imx355->clk);
 	if (ret) {

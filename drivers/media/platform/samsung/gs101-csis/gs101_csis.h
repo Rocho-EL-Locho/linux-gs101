@@ -8,7 +8,12 @@
 #define __GS101_CSIS_H__
 
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/types.h>
+#include <media/media-device.h>
+#include <media/v4l2-async.h>
+#include <media/v4l2-device.h>
+#include <media/v4l2-subdev.h>
 
 #include "gs101_csis_regs.h"
 
@@ -16,6 +21,7 @@ struct clk;
 struct dentry;
 struct device;
 struct regmap;
+struct seq_file;
 
 struct gs101_csis {
 	struct device *dev;
@@ -27,13 +33,44 @@ struct gs101_csis {
 	int irq[GS101_CSIS_LINKS];
 	unsigned int link_id;			/* benutzter Link */
 
-	struct mutex lock;			/* Domäne, debugfs */
+	struct mutex lock;			/* Domäne, Stream, debugfs */
 	unsigned int pwr_refs;			/* > 0: Domäne an, Register zugänglich */
 	bool dbg_power;				/* Referenz von debugfs „power" */
 	struct dentry *dbg;
+
+	/* V4L2/Media (Task 3) */
+	struct media_device mdev;
+	struct v4l2_device v4l2_dev;
+	struct v4l2_subdev sd;
+	struct media_pad pad;			/* Senke vom Sensor */
+	struct v4l2_async_notifier notifier;
+	struct v4l2_subdev *sensor;		/* NULL: kein Sensor gebunden */
+	unsigned int dt_lanes;			/* data-lanes aus dem DT, 0 = unbekannt */
+
+	/* Stream (Task 3) */
+	bool streaming;
+	unsigned int stream_link;
+	unsigned int stream_lanes;
+	u32 stream_mbps, stream_settle;
+
+	/* Zähler, im Interrupt geschrieben */
+	spinlock_t cnt_lock;
+	u64 fs, fe, irqs;
+	u64 src0_bits[32], src1_bits[32];
+	unsigned long win_start;		/* Sturmerkennung: Fenster 1 s */
+	u32 win_irqs;
+	bool storm;
 };
 
 int gs101_csis_power(struct gs101_csis *c, bool on);
 bool gs101_csis_powered(struct gs101_csis *c);
+
+/* Modulparameter „link“ (gs101_csis_drv.c), zur Laufzeit änderbar */
+extern unsigned int gs101_csis_link_param;
+
+/* gs101_csis_stream.c */
+int gs101_csis_stream(struct gs101_csis *c, bool on);	/* nimmt c->lock */
+void gs101_csis_reset_counters(struct gs101_csis *c);
+void gs101_csis_show_counters(struct gs101_csis *c, struct seq_file *s);
 
 #endif /* __GS101_CSIS_H__ */

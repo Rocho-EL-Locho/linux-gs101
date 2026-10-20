@@ -147,5 +147,16 @@
 		clocks = <&cmu_top CLK_GOUT_CMU_CSIS_BUS>;
 		clock-names = "bus";
 		samsung,pmu-syscon = <&pmu_system_controller>;
+
+		port {
+			csis_in: endpoint {
+				remote-endpoint = <&imx355_ep>;
+				data-lanes = <1 2 3 4>;
+			};
+		};
 	};
+};
+
+&imx355_ep {
+	remote-endpoint = <&csis_in>;
 };

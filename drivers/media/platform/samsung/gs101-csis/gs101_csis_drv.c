@@ -21,11 +21,13 @@
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <linux/soc/samsung/exynos-pmu.h>
+#include <media/v4l2-fwnode.h>
+#include <media/v4l2-mc.h>
 
 #include "gs101_csis.h"
 
-static unsigned int link = UINT_MAX;
-module_param(link, uint, 0644);
+unsigned int gs101_csis_link_param = UINT_MAX;
+module_param_named(link, gs101_csis_link_param, uint, 0644);
 MODULE_PARM_DESC(link, "benutzter CSIS-Link 0..7 (Vorgabe: DT google,csis-link, sonst 0)");
 
 /* Aufrufer hält c->lock. Referenzgezählt: jedes „an" braucht ein „aus". */
@@ -123,6 +125,169 @@ static const struct file_operations gs101_csis_power_fops = {
 	.llseek = noop_llseek,
 };
 
+static ssize_t gs101_csis_stream_write(struct file *f, const char __user *buf,
+				       size_t len, loff_t *ppos)
+{
+	struct gs101_csis *c = f->private_data;
+	bool on;
+	int ret;
+
+	ret = kstrtobool_from_user(buf, len, &on);
+	if (ret)
+		return ret;
+	ret = gs101_csis_stream(c, on);
+	return ret ?: len;
+}
+
+static const struct file_operations gs101_csis_stream_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = gs101_csis_stream_write,
+	.llseek = noop_llseek,
+};
+
+static ssize_t gs101_csis_reset_write(struct file *f, const char __user *buf,
+				      size_t len, loff_t *ppos)
+{
+	gs101_csis_reset_counters(f->private_data);
+	return len;
+}
+
+static const struct file_operations gs101_csis_reset_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = gs101_csis_reset_write,
+	.llseek = noop_llseek,
+};
+
+static int gs101_csis_counters_show(struct seq_file *s, void *data)
+{
+	gs101_csis_show_counters(s->private, s);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(gs101_csis_counters);
+
+static const struct v4l2_subdev_ops gs101_csis_sd_ops = {};
+
+static int gs101_csis_bound(struct v4l2_async_notifier *nf, struct v4l2_subdev *sd,
+			    struct v4l2_async_connection *asc)
+{
+	struct gs101_csis *c = container_of(nf, struct gs101_csis, notifier);
+
+	c->sensor = sd;
+	dev_info(c->dev, "Sensor %s gebunden\n", sd->name);
+	return v4l2_create_fwnode_links_to_pad(sd, &c->pad, MEDIA_LNK_FL_ENABLED |
+					       MEDIA_LNK_FL_IMMUTABLE);
+}
+
+static void gs101_csis_unbind(struct v4l2_async_notifier *nf, struct v4l2_subdev *sd,
+			      struct v4l2_async_connection *asc)
+{
+	struct gs101_csis *c = container_of(nf, struct gs101_csis, notifier);
+
+	gs101_csis_stream(c, false);
+	c->sensor = NULL;
+}
+
+static int gs101_csis_complete(struct v4l2_async_notifier *nf)
+{
+	struct gs101_csis *c = container_of(nf, struct gs101_csis, notifier);
+
+	return v4l2_device_register_subdev_nodes(&c->v4l2_dev);
+}
+
+static const struct v4l2_async_notifier_operations gs101_csis_nf_ops = {
+	.bound = gs101_csis_bound,
+	.unbind = gs101_csis_unbind,
+	.complete = gs101_csis_complete,
+};
+
+/* Sensor über den DT-Graph (port@0) anbinden; ohne Endpoint kein Sensor */
+static int gs101_csis_async(struct gs101_csis *c)
+{
+	struct v4l2_fwnode_endpoint vep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
+	struct v4l2_async_connection *asc;
+	struct fwnode_handle *ep;
+	int ret;
+
+	v4l2_async_nf_init(&c->notifier, &c->v4l2_dev);
+	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(c->dev), 0, 0, 0);
+	if (!ep) {
+		dev_info(c->dev, "kein Sensor im DT-Graph\n");
+		return 0;
+	}
+	if (!v4l2_fwnode_endpoint_parse(ep, &vep))
+		c->dt_lanes = vep.bus.mipi_csi2.num_data_lanes;
+	asc = v4l2_async_nf_add_fwnode_remote(&c->notifier, ep,
+					      struct v4l2_async_connection);
+	fwnode_handle_put(ep);
+	if (IS_ERR(asc))
+		return PTR_ERR(asc);
+	c->notifier.ops = &gs101_csis_nf_ops;
+	ret = v4l2_async_nf_register(&c->notifier);
+	if (ret)
+		v4l2_async_nf_cleanup(&c->notifier);
+	return ret;
+}
+
+static int gs101_csis_media_init(struct gs101_csis *c)
+{
+	int ret;
+
+	c->mdev.dev = c->dev;
+	strscpy(c->mdev.model, "gs101-csis", sizeof(c->mdev.model));
+	media_device_init(&c->mdev);
+	c->v4l2_dev.mdev = &c->mdev;
+	ret = v4l2_device_register(c->dev, &c->v4l2_dev);
+	if (ret)
+		goto err_media;
+
+	v4l2_subdev_init(&c->sd, &gs101_csis_sd_ops);
+	c->sd.owner = THIS_MODULE;
+	c->sd.dev = c->dev;
+	strscpy(c->sd.name, "gs101-csis", sizeof(c->sd.name));
+	c->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+	c->sd.entity.function = MEDIA_ENT_F_VID_IF_BRIDGE;
+	c->pad.flags = MEDIA_PAD_FL_SINK;
+	ret = media_entity_pads_init(&c->sd.entity, 1, &c->pad);
+	if (ret)
+		goto err_v4l2;
+	ret = v4l2_device_register_subdev(&c->v4l2_dev, &c->sd);
+	if (ret)
+		goto err_entity;
+	ret = gs101_csis_async(c);
+	if (ret)
+		goto err_sd;
+	ret = media_device_register(&c->mdev);
+	if (ret)
+		goto err_nf;
+	return 0;
+
+err_nf:
+	v4l2_async_nf_unregister(&c->notifier);
+	v4l2_async_nf_cleanup(&c->notifier);
+err_sd:
+	v4l2_device_unregister_subdev(&c->sd);
+err_entity:
+	media_entity_cleanup(&c->sd.entity);
+err_v4l2:
+	v4l2_device_unregister(&c->v4l2_dev);
+err_media:
+	media_device_cleanup(&c->mdev);
+	return ret;
+}
+
+static void gs101_csis_media_cleanup(struct gs101_csis *c)
+{
+	media_device_unregister(&c->mdev);
+	v4l2_async_nf_unregister(&c->notifier);
+	v4l2_async_nf_cleanup(&c->notifier);
+	v4l2_device_unregister_subdev(&c->sd);
+	media_entity_cleanup(&c->sd.entity);
+	v4l2_device_unregister(&c->v4l2_dev);
+	media_device_cleanup(&c->mdev);
+}
+
 static int gs101_csis_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -140,6 +305,7 @@ static int gs101_csis_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(dev, &c->lock);
 	if (ret)
 		return ret;
+	spin_lock_init(&c->cnt_lock);
 
 	for (n = 0; n < GS101_CSIS_LINKS; n++) {
 		snprintf(name, sizeof(name), "link%u", n);
@@ -165,7 +331,8 @@ static int gs101_csis_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(c->pmu), "PMU\n");
 
 	of_property_read_u32(dev->of_node, "google,csis-link", &dt_link);
-	c->link_id = link < GS101_CSIS_LINKS ? link : dt_link;
+	c->link_id = gs101_csis_link_param < GS101_CSIS_LINKS ?
+		     gs101_csis_link_param : dt_link;
 	if (c->link_id >= GS101_CSIS_LINKS)
 		return dev_err_probe(dev, -EINVAL, "Link %u gibt es nicht\n", c->link_id);
 
@@ -173,9 +340,16 @@ static int gs101_csis_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = gs101_csis_media_init(c);
+	if (ret)
+		return dev_err_probe(dev, ret, "V4L2/Media\n");
+
 	c->dbg = debugfs_create_dir("gs101-csis", NULL);
 	debugfs_create_file("status", 0400, c->dbg, c, &gs101_csis_status_fops);
 	debugfs_create_file("power", 0200, c->dbg, c, &gs101_csis_power_fops);
+	debugfs_create_file("stream", 0200, c->dbg, c, &gs101_csis_stream_fops);
+	debugfs_create_file("counters", 0400, c->dbg, c, &gs101_csis_counters_fops);
+	debugfs_create_file("reset_counters", 0200, c->dbg, c, &gs101_csis_reset_fops);
 
 	dev_info(dev, "CSIS: 8 Links, benutzt Link %u (IRQ %d), Domäne aus\n",
 		 c->link_id, c->irq[c->link_id]);
@@ -186,7 +360,9 @@ static void gs101_csis_remove(struct platform_device *pdev)
 {
 	struct gs101_csis *c = platform_get_drvdata(pdev);
 
+	gs101_csis_stream(c, false);
 	debugfs_remove_recursive(c->dbg);
+	gs101_csis_media_cleanup(c);
 	mutex_lock(&c->lock);
 	if (c->dbg_power) {
 		gs101_csis_power(c, false);

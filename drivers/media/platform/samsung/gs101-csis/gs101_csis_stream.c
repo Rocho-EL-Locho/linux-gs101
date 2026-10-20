@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Streamen über einen CSIS-Link (Kamera K.2 Task 3): Domäne an, DC-PHY
+ * aus der Isolation holen und konfigurieren, CSIS-Link einrichten,
+ * Interrupts zählen, Sensor starten. Stopp in umgekehrter Reihenfolge.
+ *
+ * Lokal für das Pixel 6, nicht für upstream.
+ */
+
+#include <linux/bitfield.h>
+#include <linux/bitops.h>
+#include <linux/delay.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/jiffies.h>
+#include <linux/math64.h>
+#include <linux/module.h>
+#include <linux/regmap.h>
+#include <linux/seq_file.h>
+#include <media/v4l2-common.h>
+
+#include "gs101_csis.h"
+#include "gs101_csis_hw.h"
+
+static unsigned int settle;
+module_param(settle, uint, 0644);
+MODULE_PARM_DESC(settle, "Settle der DC-PHY (0 = aus der Tabelle)");
+
+static unsigned int lanes;
+module_param(lanes, uint, 0644);
+MODULE_PARM_DESC(lanes, "MIPI-Lanes (0 = aus dem DT, sonst 4)");
+
+#define GS101_CSIS_STORM_IRQS	10000	/* je Sekunde */
+
+/* PHY-Fenster je Link im CSIS-PHY-Block (HAL m1_dphy_sNc_gnr_con0) */
+static const u16 gs101_csis_phy_off[GS101_CSIS_LINKS] = {
+	0x1300, 0x1b00, 0x2300, 0x2600, 0x2b00, 0x3000, 0x3300, 0x3800,
+};
+#define GS101_CSIS_BIAS_OFF	0x1000
+
+static void gs101_csis_apply(struct gs101_csis *c, unsigned int link,
+			     const struct gs101_csis_wr *w, int n)
+{
+	void __iomem *phy = c->phy + gs101_csis_phy_off[link];
+	void __iomem *bias = c->phy + GS101_CSIS_BIAS_OFF;
+	void __iomem *reg;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		if (w[i].region == GS101_CSIS_RG_PAUSE) {
+			usleep_range(200, 201);
+			continue;
+		}
+		reg = (w[i].region == GS101_CSIS_RG_BIAS ? bias : phy) + w[i].off;
+		if (w[i].mask)
+			writel((readl(reg) & ~w[i].mask) | (w[i].val & w[i].mask), reg);
+		else
+			writel(w[i].val, reg);
+	}
+}
+
+/* Reset-Bits der benutzten PHY-Hälften: 4 Lanes auf 2/4/6 belegen das Paar */
+static u32 gs101_csis_reset_bits(unsigned int link, unsigned int nlanes)
+{
+	u32 bits = BIT(link);
+
+	if (nlanes > 2 && link >= 2 && !(link & 1))
+		bits |= BIT(link + 1);
+	return bits;
+}
+
+static irqreturn_t gs101_csis_irq(int irq, void *data)
+{
+	struct gs101_csis *c = data;
+	void __iomem *base = c->link[c->stream_link];
+	unsigned long bits;
+	u32 src0, src1;
+	unsigned int b;
+
+	src0 = readl(base + CSIS_INT_SRC0);
+	src1 = readl(base + CSIS_INT_SRC1);
+	if (!src0 && !src1)
+		return IRQ_NONE;
+	writel(src0, base + CSIS_INT_SRC0);		/* W1C wie v5.2 */
+	writel(src1, base + CSIS_INT_SRC1);
+
+	spin_lock(&c->cnt_lock);
+	c->irqs++;
+	c->fs += hweight32(src0 & CSIS_INT0_FRAMESTART);
+	c->fe += hweight32(src0 & CSIS_INT0_FRAMEEND);
+	bits = src0;
+	for_each_set_bit(b, &bits, 32)
+		c->src0_bits[b]++;
+	bits = src1;
+	for_each_set_bit(b, &bits, 32)
+		c->src1_bits[b]++;
+	if (time_after(jiffies, c->win_start + HZ)) {
+		c->win_start = jiffies;
+		c->win_irqs = 0;
+	}
+	if (++c->win_irqs > GS101_CSIS_STORM_IRQS && !c->storm) {
+		/* Fehlerflut: nur noch Bildanfang/-ende melden */
+		c->storm = true;
+		writel(CSIS_INT0_FRAMESTART | CSIS_INT0_FRAMEEND, base + CSIS_INT_MSK0);
+		writel(0, base + CSIS_INT_MSK1);
+	}
+	spin_unlock(&c->cnt_lock);
+
+	if (c->storm)
+		dev_warn_ratelimited(c->dev, "Interrupt-Sturm auf Link %u: Fehlermasken aus\n",
+				     c->stream_link);
+	return IRQ_HANDLED;
+}
+
+void gs101_csis_reset_counters(struct gs101_csis *c)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&c->cnt_lock, flags);
+	c->fs = c->fe = c->irqs = 0;
+	memset(c->src0_bits, 0, sizeof(c->src0_bits));
+	memset(c->src1_bits, 0, sizeof(c->src1_bits));
+	c->win_irqs = 0;
+	c->storm = false;
+	spin_unlock_irqrestore(&c->cnt_lock, flags);
+}
+
+void gs101_csis_show_counters(struct gs101_csis *c, struct seq_file *s)
+{
+	void __iomem *base;
+	unsigned long flags;
+	unsigned int b;
+
+	mutex_lock(&c->lock);
+	seq_printf(s, "Stream %s, Link %u, Lanes %u, %u Mbit/s je Lane, Settle %u, Sensor %s\n",
+		   c->streaming ? "an" : "aus", c->stream_link, c->stream_lanes,
+		   c->stream_mbps, c->stream_settle, c->sensor ? c->sensor->name : "-");
+	spin_lock_irqsave(&c->cnt_lock, flags);
+	seq_printf(s, "FS %llu FE %llu IRQs %llu%s\n", c->fs, c->fe, c->irqs,
+		   c->storm ? " (Sturm: Fehlermasken aus)" : "");
+	for (b = 0; b < 32; b++)
+		if (c->src0_bits[b])
+			seq_printf(s, "INT_SRC0 Bit %2u: %llu\n", b, c->src0_bits[b]);
+	for (b = 0; b < 32; b++)
+		if (c->src1_bits[b])
+			seq_printf(s, "INT_SRC1 Bit %2u: %llu\n", b, c->src1_bits[b]);
+	spin_unlock_irqrestore(&c->cnt_lock, flags);
+	if (gs101_csis_powered(c)) {
+		base = c->link[c->stream_link];
+		seq_printf(s, "FRM_CNT_CH0 %u PHY_STATUS 0x%08x CMN_CTRL 0x%08x PHY_CMN_CTRL 0x%08x\n",
+			   readl(base + CSIS_FRM_CNT_CH0), readl(base + CSIS_PHY_STATUS),
+			   readl(base + CSIS_CMN_CTRL), readl(base + CSIS_PHY_CMN_CTRL));
+	} else {
+		seq_puts(s, "Domäne aus – keine Registerzugriffe\n");
+	}
+	mutex_unlock(&c->lock);
+}
+
+static int gs101_csis_sw_reset(void __iomem *base)
+{
+	int i;
+
+	writel(readl(base + CSIS_CMN_CTRL) | CSIS_CMN_CTRL_SW_RESET, base + CSIS_CMN_CTRL);
+	for (i = 0; i < 10; i++) {
+		udelay(10);
+		if (!(readl(base + CSIS_CMN_CTRL) & CSIS_CMN_CTRL_SW_RESET))
+			return 0;
+	}
+	return -ETIMEDOUT;
+}
+
+static void gs101_csis_hw_stop(struct gs101_csis *c)
+{
+	void __iomem *base = c->link[c->stream_link];
+	u32 rst = gs101_csis_reset_bits(c->stream_link, c->stream_lanes);
+
+	writel(gs101_csis_cmn_ctrl(readl(base + CSIS_CMN_CTRL), c->stream_lanes, false),
+	       base + CSIS_CMN_CTRL);
+	writel(gs101_csis_phy_cmn_ctrl(c->stream_lanes, false), base + CSIS_PHY_CMN_CTRL);
+	writel(0, base + CSIS_INT_MSK0);
+	writel(0, base + CSIS_INT_MSK1);
+	writel(readl(c->sysreg + SYSREG_CSIS_PHY_RESET) & ~rst,
+	       c->sysreg + SYSREG_CSIS_PHY_RESET);
+	regmap_update_bits(c->pmu, GS101_PMU_PHY_CTRL_MIPI_CSIS,
+			   GS101_PMU_MIPI_PHY_ISO_BYPASS, 0);
+}
+
+static int gs101_csis_stream_on(struct gs101_csis *c)
+{
+	struct gs101_csis_wr seq[GS101_CSIS_DCPHY_MAX_WR];
+	struct v4l2_subdev_format fmt = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+	};
+	void __iomem *base;
+	struct media_pad *src;
+	s64 freq;
+	int n, ret;
+
+	if (!c->sensor)
+		return -ENODEV;
+
+	c->stream_link = gs101_csis_link_param < GS101_CSIS_LINKS ?
+			 gs101_csis_link_param : c->link_id;
+	c->stream_lanes = lanes ?: (c->dt_lanes ?: 4);
+	if (c->stream_lanes != 4 && c->stream_lanes != 2)
+		return -EINVAL;
+
+	src = media_pad_remote_pad_first(&c->pad);
+	if (!src)
+		return -ENOLINK;
+	ret = v4l2_subdev_call_state_active(c->sensor, pad, get_fmt, &fmt);
+	if (ret)
+		return ret;
+	freq = v4l2_get_link_freq(src, 10, 2 * c->stream_lanes);
+	if (freq <= 0)
+		return freq ? freq : -EINVAL;
+	c->stream_mbps = div_u64(2 * freq, 1000000);
+	c->stream_settle = gs101_csis_settle(c->stream_mbps, settle);
+
+	n = gs101_csis_dcphy_seq(seq, ARRAY_SIZE(seq), c->stream_lanes,
+				 c->stream_mbps, c->stream_settle);
+	if (n < 0)
+		return n;
+
+	ret = gs101_csis_power(c, true);
+	if (ret)
+		return ret;
+	base = c->link[c->stream_link];
+
+	ret = regmap_update_bits(c->pmu, GS101_PMU_PHY_CTRL_MIPI_CSIS,
+				 GS101_PMU_MIPI_PHY_ISO_BYPASS,
+				 GS101_PMU_MIPI_PHY_ISO_BYPASS);
+	if (ret)
+		goto err_power;
+	writel(readl(c->sysreg + SYSREG_CSIS_PHY_RESET) |
+	       gs101_csis_reset_bits(c->stream_link, c->stream_lanes),
+	       c->sysreg + SYSREG_CSIS_PHY_RESET);
+	gs101_csis_apply(c, c->stream_link, seq, n);
+
+	ret = gs101_csis_sw_reset(base);
+	if (ret) {
+		dev_err(c->dev, "Link %u: SW-Reset hängt\n", c->stream_link);
+		goto err_hw;
+	}
+	writel(gs101_csis_isp_config(readl(base + CSIS_ISP_CONFIG_CH(0)), 0,
+				     CSIS_DATAFORMAT_RAW10), base + CSIS_ISP_CONFIG_CH(0));
+	writel(gs101_csis_isp_resol(fmt.format.width, fmt.format.height),
+	       base + CSIS_ISP_RESOL_CH(0));
+	writel(~0u, base + CSIS_INT_MSK0);
+	writel(~0u, base + CSIS_INT_MSK1);
+	writel(gs101_csis_phy_cmn_ctrl(c->stream_lanes, true), base + CSIS_PHY_CMN_CTRL);
+	writel(gs101_csis_cmn_ctrl(readl(base + CSIS_CMN_CTRL), c->stream_lanes, true),
+	       base + CSIS_CMN_CTRL);
+	writel(0xf, base + CSIS_UPD_SDW);
+
+	gs101_csis_reset_counters(c);
+	c->win_start = jiffies;
+	ret = request_irq(c->irq[c->stream_link], gs101_csis_irq, 0,
+			  dev_name(c->dev), c);
+	if (ret)
+		goto err_hw;
+
+	ret = v4l2_subdev_call(c->sensor, video, s_stream, 1);
+	if (ret) {
+		dev_err(c->dev, "Sensor startet nicht: %d\n", ret);
+		goto err_irq;
+	}
+	c->streaming = true;
+	dev_info(c->dev, "Stream an: Link %u, %u Lanes, %ux%u, %u Mbit/s je Lane, Settle %u\n",
+		 c->stream_link, c->stream_lanes, fmt.format.width, fmt.format.height,
+		 c->stream_mbps, c->stream_settle);
+	return 0;
+
+err_irq:
+	free_irq(c->irq[c->stream_link], c);
+err_hw:
+	gs101_csis_hw_stop(c);
+err_power:
+	gs101_csis_power(c, false);
+	return ret;
+}
+
+static void gs101_csis_stream_off(struct gs101_csis *c)
+{
+	if (c->sensor)
+		v4l2_subdev_call(c->sensor, video, s_stream, 0);
+	free_irq(c->irq[c->stream_link], c);
+	gs101_csis_hw_stop(c);
+	gs101_csis_power(c, false);
+	c->streaming = false;
+	dev_info(c->dev, "Stream aus: FS %llu FE %llu IRQs %llu\n", c->fs, c->fe, c->irqs);
+}
+
+int gs101_csis_stream(struct gs101_csis *c, bool on)
+{
+	int ret = 0;
+
+	mutex_lock(&c->lock);
+	if (on && !c->streaming)
+		ret = gs101_csis_stream_on(c);
+	else if (!on && c->streaming)
+		gs101_csis_stream_off(c);
+	mutex_unlock(&c->lock);
+	return ret;
+}

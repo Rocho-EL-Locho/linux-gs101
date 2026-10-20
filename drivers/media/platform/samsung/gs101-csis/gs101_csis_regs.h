@@ -112,6 +112,8 @@
 #define DMA_CH_STRIDE			0x00a8
 #define DMA_CH_FCNTSEQ			0x00b0		/* Bit n = Puffer n gültig */
 #define DMA_DATA_CTRL			0x0400
+#define DMA_SBWC_CTRL			0x0440
+#define DMA_BW_LIMIT(n)			(0x0560 + (n) * 4)	/* HAL ConfigureDmaBwLimiter, 0 = aus */
 #define DMA_INT_MSK			0x0404		/* Android-DT csi-event-info */
 #define DMA_INT_SRC			0x0408
 #define  DMA_INT_FRAME_START0		BIT(4)

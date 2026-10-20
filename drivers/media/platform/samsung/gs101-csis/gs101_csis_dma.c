@@ -43,6 +43,14 @@ static const char * const gs101_csis_dma_int_name[32] = {
 	[29] = "C2COM_LOST_FLUSH_CH1", [30] = "C2COM_SLOW_RING",
 };
 
+/* Beim Scharfschalten gesicherte Register (Diagnose, dma_counters) */
+static const u16 gs101_csis_dma_dump[] = {
+	DMA_CH_CTRL, DMA_CH_FMT, DMA_DATA_CTRL, DMA_SBWC_CTRL,
+	DMA_BW_LIMIT(0), DMA_BW_LIMIT(1),
+};
+static_assert(ARRAY_SIZE(gs101_csis_dma_dump) ==
+	      ARRAY_SIZE(((struct gs101_csis *)0)->dma_reset));
+
 static void __iomem *gs101_csis_wdma_base(struct gs101_csis *c)
 {
 	return c->dma + DMA_CSIS_WDMA(c->dma_inst);
@@ -110,6 +118,8 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 
 	c->dma_inst = wdma;
 	b = gs101_csis_wdma_base(c);
+	for (i = 0; i < ARRAY_SIZE(gs101_csis_dma_dump); i++)
+		c->dma_reset[i] = readl(b + gs101_csis_dma_dump[i]);
 	memset(c->buf, 0, (size_t)stride * height);
 	c->blob.size = 0;
 	c->frame_stride = stride;
@@ -125,6 +135,11 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 	spin_unlock_irqrestore(&c->cnt_lock, flags);
 	reinit_completion(&c->dma_done);
 
+	/* Grundzustand wie die HAL ohne Bandbreitenvorgabe (csi_wdma.cc) */
+	writel(0, b + DMA_DATA_CTRL);
+	writel(0, b + DMA_SBWC_CTRL);
+	for (i = 0; i < 3; i++)
+		writel(0, b + DMA_BW_LIMIT(i));
 	writel(stride, b + DMA_CH_STRIDE);
 	writel(0, b + DMA_CH_SKIP);
 	writel(0, b + DMA_CH_SKIP_SEQ);
@@ -174,6 +189,10 @@ void gs101_csis_show_dma_counters(struct gs101_csis *c, struct seq_file *s)
 		   c->stream_link, c->stream_ebuf, c->dma_inst, &c->buf_dma,
 		   c->frame_width, c->frame_height,
 		   c->frame_stride, c->blob.size, c->dma_armed ? ", scharf" : "");
+	seq_puts(s, "Reset-Werte:");
+	for (n = 0; n < ARRAY_SIZE(gs101_csis_dma_dump); n++)
+		seq_printf(s, " +0x%03x=0x%08x", gs101_csis_dma_dump[n], c->dma_reset[n]);
+	seq_putc(s, '\n');
 	spin_lock_irqsave(&c->cnt_lock, flags);
 	seq_printf(s, "DMA-IRQs %llu%s\n", c->dma_irqs,
 		   c->dma_storm ? " (Sturm: gesperrt)" : "");

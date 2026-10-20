@@ -80,6 +80,7 @@ struct gs101_csis {
 	unsigned int dma_inst;
 	u32 frame_stride, frame_width, frame_height;
 	u64 dma_irqs, dma_bits[32];
+	u32 dma_reset[6];		/* Reset-Werte vor dem Scharfschalten */
 	unsigned long dma_win_start;
 	u32 dma_win_irqs;
 };

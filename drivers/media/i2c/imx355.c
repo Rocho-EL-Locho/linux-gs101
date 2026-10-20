@@ -754,6 +754,14 @@ imx355_set_pad_format(struct v4l2_subdev *sd,
 	s64 h_blank;
 
 	/*
+	 * Pixel 6 (lokal): nicht bei laufender Pipeline. gs101-csis prüft das
+	 * Format vor s_stream, seine WDMA hat keine Zeilengrenze – ein größeres
+	 * Format dazwischen schriebe über die Puffer (Review K.4 I1).
+	 */
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && media_pad_pipeline(&imx355->pad))
+		return -EBUSY;
+
+	/*
 	 * Only one bayer order is supported.
 	 * It depends on the flip settings.
 	 */

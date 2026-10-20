@@ -174,6 +174,13 @@ static irqreturn_t gs101_csis_irq(int irq, void *data)
 	}
 	spin_unlock(&c->cnt_lock);
 
+	/*
+	 * Ohne Fehler-IRQs gibt es keinen Stopp bei Bildfehlern mehr, die WDMA
+	 * hat keine Zeilengrenze: im Videobetrieb anhalten (Review K.4 I2).
+	 */
+	if (warn)
+		gs101_csis_dma_fault(c);
+
 	if (warn == 1)
 		dev_warn(c->dev, "Interrupt-Sturm auf Link %u: Fehlermasken aus\n",
 			 c->stream_link);

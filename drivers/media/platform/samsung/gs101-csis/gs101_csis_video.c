@@ -128,6 +128,8 @@ void gs101_csis_subdev_cleanup(struct gs101_csis *c)
 /* ------------------------------------------------------------------ */
 /* Videoknoten                                                         */
 
+#define GS101_CSIS_GUARD_LINES	64
+
 static struct gs101_csis_buffer *to_csis_buf(struct vb2_buffer *vb)
 {
 	return container_of(to_vb2_v4l2_buffer(vb), struct gs101_csis_buffer, vb);
@@ -158,7 +160,8 @@ static int gs101_csis_queue_setup(struct vb2_queue *q, unsigned int *nbuffers,
 	if (*nplanes)
 		return *nplanes != 1 || sizes[0] < c->vfmt.sizeimage ? -EINVAL : 0;
 	*nplanes = 1;
-	sizes[0] = c->vfmt.sizeimage;
+	/* Schutzzone: kleine Überläufe bleiben im eigenen Puffer (Review K.3 I1) */
+	sizes[0] = c->vfmt.sizeimage + GS101_CSIS_GUARD_LINES * c->vfmt.bytesperline;
 	return 0;
 }
 
@@ -224,7 +227,6 @@ static int gs101_csis_start_streaming(struct vb2_queue *q, unsigned int count)
 	c->sequence = 0;
 	c->frames_done = 0;
 	c->frames_dropped = 0;
-	c->frames_late = 0;
 	spin_unlock_irqrestore(&c->buf_lock, flags);
 
 	ret = gs101_csis_stream_video(c, &mf);
@@ -257,7 +259,7 @@ static const struct vb2_ops gs101_csis_vb2_ops = {
 };
 
 /* Aus dem DMA-IRQ: Puffer des Bildes fertig, Adresse für das nächste Bild */
-dma_addr_t gs101_csis_video_frame_done(struct gs101_csis *c, u64 ts, bool late)
+dma_addr_t gs101_csis_video_frame_done(struct gs101_csis *c, u64 ts)
 {
 	struct gs101_csis_buffer *done = NULL, *next;
 	dma_addr_t addr;
@@ -266,9 +268,7 @@ dma_addr_t gs101_csis_video_frame_done(struct gs101_csis *c, u64 ts, bool late)
 	spin_lock(&c->buf_lock);
 	seq = c->sequence++;
 	next = list_first_entry_or_null(&c->buf_list, struct gs101_csis_buffer, list);
-	if (late) {
-		c->frames_late++;		/* nächstes Bild läuft schon in den aktiven */
-	} else if (!next) {
+	if (!next) {
 		c->frames_dropped++;		/* kein freier Puffer: aktiven behalten */
 	} else {
 		list_del(&next->list);
@@ -299,10 +299,10 @@ void gs101_csis_show_video_counters(struct gs101_csis *c, struct seq_file *s)
 	unsigned long flags;
 
 	spin_lock_irqsave(&c->buf_lock, flags);
-	seq_printf(s, "Video %s: %ux%u %p4cc, Bilder %u, fertig %llu, verworfen %llu, zu spät %llu\n",
+	seq_printf(s, "Video %s: %ux%u %p4cc, Bilder %u, fertig %llu, verworfen %llu%s\n",
 		   c->video_on ? "an" : "aus", c->vfmt.width, c->vfmt.height,
 		   &c->vfmt.pixelformat, c->sequence, c->frames_done,
-		   c->frames_dropped, c->frames_late);
+		   c->frames_dropped, c->dma_fault ? ", DMA nach Bildfehler angehalten" : "");
 	spin_unlock_irqrestore(&c->buf_lock, flags);
 }
 

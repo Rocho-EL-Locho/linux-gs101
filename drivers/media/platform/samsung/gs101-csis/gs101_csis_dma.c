@@ -155,15 +155,13 @@ static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
 	if (c->dma_stream) {
 		/*
 		 * Dauerbetrieb (Videoknoten): nach FRAME_END den nächsten Puffer
-		 * laden, die HAL lädt ebenfalls je Bild (ADDR + ctrl). Steht der
-		 * FRAME_START des nächsten Bildes schon mit an, kam das Laden zu
-		 * spät – das Bild geht dann in den bisherigen Puffer.
+		 * laden, die HAL lädt ebenfalls je Bild (ADDR + ctrl). FRAME_START0
+		 * steht dabei immer mit an (löst keinen eigenen IRQ aus, r136);
+		 * der Zeitstempel kommt vom FS-Interrupt des Links.
 		 */
-		if (src & DMA_INT_FRAME_END0)
-			gs101_csis_dma_load(c, b, gs101_csis_video_frame_done(c, c->frame_ts,
-						src & DMA_INT_FRAME_START0));
-		if (src & DMA_INT_FRAME_START0)
-			c->frame_ts = ktime_get_ns();
+		if ((src & DMA_INT_FRAME_END0) && !READ_ONCE(c->dma_fault))
+			gs101_csis_dma_load(c, b, gs101_csis_video_frame_done(c,
+						READ_ONCE(c->frame_ts)));
 		return IRQ_HANDLED;
 	}
 	if (src & DMA_INT_FRAME_END0) {
@@ -211,6 +209,7 @@ static int gs101_csis_dma_program(struct gs101_csis *c, u32 width, u32 height,
 	spin_unlock_irqrestore(&c->cnt_lock, flags);
 	reinit_completion(&c->dma_done);
 	c->frame_ts = ktime_get_ns();
+	c->dma_fault = false;
 
 	/* Grundzustand wie die HAL ohne Bandbreitenvorgabe (csi_wdma.cc) */
 	writel(0, b + DMA_DATA_CTRL);
@@ -284,6 +283,20 @@ void gs101_csis_dma_disarm(struct gs101_csis *c)
 	free_irq(c->irq_dma[c->dma_inst], c);
 	c->dma_armed = false;
 	c->dma_stream = false;
+}
+
+/*
+ * Aus dem Link-IRQ bei einem Bildfehler: Kanal sofort aus, vb2 meldet den
+ * Fehler. Bis zum Stopp schreibt die DMA nichts mehr.
+ */
+void gs101_csis_dma_fault(struct gs101_csis *c)
+{
+	if (!READ_ONCE(c->dma_armed) || !c->dma_stream || c->dma_fault)
+		return;
+	writel(gs101_csis_dma_ctrl(false), gs101_csis_wdma_base(c) + DMA_CH_CTRL);
+	WRITE_ONCE(c->dma_fault, true);
+	dev_err(c->dev, "Bildfehler auf dem Link: DMA angehalten\n");
+	vb2_queue_error(&c->queue);
 }
 
 /*

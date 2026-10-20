@@ -14,6 +14,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/regmap.h>
@@ -123,6 +124,16 @@ static irqreturn_t gs101_csis_irq(int irq, void *data)
 	writel(src1, base + CSIS_INT_SRC1);
 	writel(fs, base + CSIS_FS_INT_SRC);
 	writel(fe, base + CSIS_FE_INT_SRC);
+
+	if (fs & BIT(0))			/* Zeitstempel der Videopuffer (SOE) */
+		WRITE_ONCE(c->frame_ts, ktime_get_ns());
+	/*
+	 * Bildfehler im Dauerbetrieb: Die WDMA hat keine Zeilengrenze, ein
+	 * verlorenes FS/FE könnte über den Puffer hinaus schreiben – sofort
+	 * anhalten (Review K.3 I1, Versuch r135: keine Hardware-Grenze).
+	 */
+	if (src1 & CSIS_INT1_ERRORS)
+		gs101_csis_dma_fault(c);
 
 	spin_lock(&c->cnt_lock);
 	c->irqs++;

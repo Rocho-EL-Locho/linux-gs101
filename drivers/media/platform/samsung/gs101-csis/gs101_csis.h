@@ -96,6 +96,7 @@ struct gs101_csis {
 	struct completion dma_done;
 	bool capture_req, dma_armed, dma_storm, frame_complete;
 	bool dma_stream;			/* WDMA im Dauerbetrieb (Videoknoten) */
+	bool dma_fault;				/* nach Link-Bildfehler angehalten */
 	u64 frame_ts;				/* FRAME_START des laufenden Bildes */
 
 	/* K.4 Videoknoten (gs101_csis_video.c) */
@@ -109,7 +110,7 @@ struct gs101_csis {
 	struct list_head buf_list;
 	struct gs101_csis_buffer *buf_active;	/* hierhin schreibt die DMA */
 	u32 sequence;
-	u64 frames_done, frames_dropped, frames_late;
+	u64 frames_done, frames_dropped;
 	bool video_on;				/* vb2 streamt (auch während Suspend) */
 	struct v4l2_mbus_framefmt video_mfmt;
 	unsigned int dma_inst;
@@ -143,7 +144,7 @@ void gs101_csis_subdev_cleanup(struct gs101_csis *c);
 int gs101_csis_video_register(struct gs101_csis *c);
 void gs101_csis_video_unregister(struct gs101_csis *c);
 dma_addr_t gs101_csis_video_active_addr(struct gs101_csis *c);
-dma_addr_t gs101_csis_video_frame_done(struct gs101_csis *c, u64 ts, bool late);
+dma_addr_t gs101_csis_video_frame_done(struct gs101_csis *c, u64 ts);
 void gs101_csis_show_video_counters(struct gs101_csis *c, struct seq_file *s);
 
 /* gs101_csis_dma.c – Aufrufer hält c->lock */
@@ -152,6 +153,7 @@ int gs101_csis_dma_arm_stream(struct gs101_csis *c, u32 width, u32 height, dma_a
 void gs101_csis_dma_disarm(struct gs101_csis *c);
 void gs101_csis_mmu_snapshot(struct gs101_csis *c);
 void gs101_csis_dma_check_canary(struct gs101_csis *c);
+void gs101_csis_dma_fault(struct gs101_csis *c);
 void gs101_csis_show_dma_counters(struct gs101_csis *c, struct seq_file *s);
 
 #endif /* __GS101_CSIS_H__ */

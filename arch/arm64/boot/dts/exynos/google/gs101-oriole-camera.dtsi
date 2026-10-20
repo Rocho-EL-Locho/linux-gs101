@@ -152,6 +152,13 @@
 		power-domains = <&pd_csis>;
 		clocks = <&cmu_top CLK_GOUT_CMU_CSIS_BUS>;
 		clock-names = "bus";
+		/*
+		 * Android (cal-if gs101, VDD_INT NM): PLL_SHARED2_DIV2 / 1. Die
+		 * Reset-Vorgabe /6 (66,56 MHz) ist zu langsam: EBUF/DMA verloren
+		 * ~60 % jeder Zeile (Gerätetest K.3 r125, Testbild).
+		 */
+		assigned-clocks = <&cmu_top CLK_DOUT_CMU_CSIS_BUS>;
+		assigned-clock-rates = <399360000>;
 		samsung,pmu-syscon = <&pmu_system_controller>;
 		/* Frontsensor IMX355 hängt an Link 4 (Link-Suche K.2, 2026-10-20) */
 		google,csis-link = <4>;

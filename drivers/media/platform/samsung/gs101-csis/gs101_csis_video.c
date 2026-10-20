@@ -195,14 +195,13 @@ static void gs101_csis_return_buffers(struct gs101_csis *c, enum vb2_buffer_stat
 	unsigned long flags;
 
 	spin_lock_irqsave(&c->buf_lock, flags);
-	if (c->buf_pending) {			/* fertig, aber noch nicht abgegeben */
-		vb2_buffer_done(&c->buf_pending->vb.vb2_buf, VB2_BUF_STATE_DONE);
-		c->buf_pending = NULL;
-	}
-	if (c->buf_active) {
-		list_add(&c->buf_active->list, &c->buf_list);
-		c->buf_active = NULL;
-	}
+	buf = c->ring.active;
+	if (buf && buf != c->ring.next)
+		list_add(&buf->list, &c->buf_list);
+	buf = c->ring.next;
+	if (buf)
+		list_add(&buf->list, &c->buf_list);
+	c->ring = (struct gs101_csis_ring){};
 	list_for_each_entry_safe(buf, tmp, &c->buf_list, list) {
 		list_del(&buf->list);
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
@@ -213,6 +212,7 @@ static void gs101_csis_return_buffers(struct gs101_csis *c, enum vb2_buffer_stat
 static int gs101_csis_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct gs101_csis *c = vb2_get_drv_priv(q);
+	struct gs101_csis_buffer *buf;
 	struct v4l2_subdev_state *state;
 	struct v4l2_mbus_framefmt mf;
 	unsigned long flags;
@@ -226,8 +226,9 @@ static int gs101_csis_start_streaming(struct vb2_queue *q, unsigned int count)
 	v4l2_subdev_unlock_state(state);
 
 	spin_lock_irqsave(&c->buf_lock, flags);
-	c->buf_active = list_first_entry(&c->buf_list, struct gs101_csis_buffer, list);
-	list_del(&c->buf_active->list);
+	buf = list_first_entry(&c->buf_list, struct gs101_csis_buffer, list);
+	list_del(&buf->list);
+	c->ring.next = buf;
 	c->sequence = 0;
 	c->frames_done = 0;
 	c->frames_dropped = 0;
@@ -263,62 +264,61 @@ static const struct vb2_ops gs101_csis_vb2_ops = {
 };
 
 /*
- * Aus dem DMA-IRQ bei FRAME_END: Adresse für das nächste Bild. Der FRAME_END
- * der WDMA kommt, bevor die letzten Zeilen im Speicher stehen (r137: Ende
- * des Puffers beim DQBUF noch leer, kurz danach beschrieben) – der fertige
- * Puffer geht deshalb erst beim FRAME_START des nächsten Bildes an vb2
- * (gs101_csis_video_frame_start, nach der Austastlücke).
+ * Aus dem Link-IRQ bei FRAME_START, ts = Zeitstempel des FS. Die WDMA
+ * übernimmt die geladene Adresse zum Bildende: Beim FRAME_END geladen kam
+ * sie in 10–25 % zu spät, ein ganzes Bild ging in den schon abgegebenen
+ * Puffer (r139, scripts/v4l2-luecke.py). Beim Bildanfang ist das Bildende
+ * eine ganze Bildzeit entfernt, das vorige Bild steht vollständig im Puffer.
  */
-dma_addr_t gs101_csis_video_frame_done(struct gs101_csis *c, u64 ts)
+void gs101_csis_video_frame_start(struct gs101_csis *c, u64 ts)
 {
-	struct gs101_csis_buffer *next, *late = NULL;
-	dma_addr_t addr;
-	u32 seq;
+	struct gs101_csis_buffer *free, *active;
+	struct gs101_csis_ring_step s;
 
 	spin_lock(&c->buf_lock);
-	seq = c->sequence++;
-	next = list_first_entry_or_null(&c->buf_list, struct gs101_csis_buffer, list);
-	if (!next) {
-		c->frames_dropped++;		/* kein freier Puffer: aktiven behalten */
-	} else {
-		list_del(&next->list);
-		/* noch einer offen (FS fehlte)? dann jetzt, er ist längst fertig */
-		late = c->buf_pending;
-		c->buf_pending = c->buf_active;
-		c->buf_pending->vb.vb2_buf.timestamp = ts;
-		c->buf_pending->vb.sequence = seq;
-		c->buf_active = next;
-		c->frames_done++;
+	if (!c->dma_stream || c->dma_fault || !c->ring.next) {
+		spin_unlock(&c->buf_lock);
+		return;
 	}
-	addr = vb2_dma_contig_plane_dma_addr(&c->buf_active->vb.vb2_buf, 0);
+	free = list_first_entry_or_null(&c->buf_list, struct gs101_csis_buffer, list);
+	s = gs101_csis_ring_fs(&c->ring, free);
+	if (s.take) {
+		list_del(&free->list);
+		gs101_csis_dma_next(c, vb2_dma_contig_plane_dma_addr(&free->vb.vb2_buf, 0));
+	}
+	active = c->ring.active;
+	active->vb.vb2_buf.timestamp = ts;
+	active->vb.sequence = c->sequence++;
+	c->frames_done += !!s.done;
+	c->frames_dropped += s.dropped;
 	spin_unlock(&c->buf_lock);
 
-	if (late) {
-		late->vb.field = V4L2_FIELD_NONE;
-		vb2_buffer_done(&late->vb.vb2_buf, VB2_BUF_STATE_DONE);
-	}
-	return addr;
-}
+	if (s.done) {
+		struct gs101_csis_buffer *done = s.done;
 
-/* Aus dem Link-IRQ bei FRAME_START: das vorige Bild steht vollständig im Puffer */
-void gs101_csis_video_frame_start(struct gs101_csis *c)
-{
-	struct gs101_csis_buffer *done;
-
-	spin_lock(&c->buf_lock);
-	done = c->buf_pending;
-	c->buf_pending = NULL;
-	spin_unlock(&c->buf_lock);
-	if (done) {
 		done->vb.field = V4L2_FIELD_NONE;
 		vb2_buffer_done(&done->vb.vb2_buf, VB2_BUF_STATE_DONE);
 	}
 }
 
-/* Startadresse für stream_on (c->lock gehalten, buf_active gesetzt) */
-dma_addr_t gs101_csis_video_active_addr(struct gs101_csis *c)
+/*
+ * Startadresse für stream_on (c->lock gehalten, ring.next gesetzt). Nach dem
+ * Suspend ist das Bild in ring.active unvollständig: zurück in die Liste.
+ */
+dma_addr_t gs101_csis_video_arm_addr(struct gs101_csis *c)
 {
-	return vb2_dma_contig_plane_dma_addr(&c->buf_active->vb.vb2_buf, 0);
+	struct gs101_csis_buffer *active, *next;
+	unsigned long flags;
+
+	spin_lock_irqsave(&c->buf_lock, flags);
+	active = c->ring.active;
+	next = c->ring.next;
+	if (active && active != next)
+		list_add(&active->list, &c->buf_list);
+	c->ring.active = NULL;
+	c->ring.first = true;
+	spin_unlock_irqrestore(&c->buf_lock, flags);
+	return vb2_dma_contig_plane_dma_addr(&next->vb.vb2_buf, 0);
 }
 
 void gs101_csis_show_video_counters(struct gs101_csis *c, struct seq_file *s)

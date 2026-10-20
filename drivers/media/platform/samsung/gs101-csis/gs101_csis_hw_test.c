@@ -223,7 +223,101 @@ static void fmt_adjust(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w, 1640);
 }
 
+/*
+ * K.4 Pufferring: Die WDMA übernimmt die Adresse zum Bildende (r139: beim
+ * FRAME_END geladen, kam sie in 10–25 % zu spät, ein ganzes Bild ging in den
+ * schon abgegebenen Puffer). Daher beim Bildanfang weiterschalten.
+ */
+static void ring_start_behaelt_ersten(struct kunit *test)
+{
+	int a, b;
+	struct gs101_csis_ring r = { .next = &a, .first = true };
+	struct gs101_csis_ring_step s = gs101_csis_ring_fs(&r, &b);
+
+	KUNIT_EXPECT_NULL(test, s.done);
+	KUNIT_EXPECT_FALSE(test, s.take);
+	KUNIT_EXPECT_FALSE(test, s.dropped);
+	KUNIT_EXPECT_PTR_EQ(test, r.active, (void *)&a);
+	KUNIT_EXPECT_PTR_EQ(test, r.next, (void *)&a);	/* erste Übernahme ungewiss */
+	KUNIT_EXPECT_FALSE(test, r.first);
+}
+
+static void ring_zweites_fs_verwirft_startbild(struct kunit *test)
+{
+	int a, b;
+	struct gs101_csis_ring r = { .active = &a, .next = &a };
+	struct gs101_csis_ring_step s = gs101_csis_ring_fs(&r, &b);
+
+	KUNIT_EXPECT_NULL(test, s.done);
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+	KUNIT_EXPECT_TRUE(test, s.take);
+	KUNIT_EXPECT_PTR_EQ(test, r.active, (void *)&a);
+	KUNIT_EXPECT_PTR_EQ(test, r.next, (void *)&b);
+}
+
+static void ring_gibt_vorigen_ab(struct kunit *test)
+{
+	int a, b, c;
+	struct gs101_csis_ring r = { .active = &a, .next = &b };
+	struct gs101_csis_ring_step s = gs101_csis_ring_fs(&r, &c);
+
+	KUNIT_EXPECT_PTR_EQ(test, s.done, (void *)&a);
+	KUNIT_EXPECT_TRUE(test, s.take);
+	KUNIT_EXPECT_FALSE(test, s.dropped);
+	KUNIT_EXPECT_PTR_EQ(test, r.active, (void *)&b);
+	KUNIT_EXPECT_PTR_EQ(test, r.next, (void *)&c);
+}
+
+/* Ohne freien Puffer schreibt das nächste Bild in den aktiven: dieses Bild verwerfen */
+static void ring_ohne_freien_puffer(struct kunit *test)
+{
+	int a, b, c;
+	struct gs101_csis_ring r = { .active = &a, .next = &b };
+	struct gs101_csis_ring_step s = gs101_csis_ring_fs(&r, NULL);
+
+	KUNIT_EXPECT_PTR_EQ(test, s.done, (void *)&a);
+	KUNIT_EXPECT_FALSE(test, s.take);
+	KUNIT_EXPECT_PTR_EQ(test, r.active, (void *)&b);
+	KUNIT_EXPECT_PTR_EQ(test, r.next, (void *)&b);
+	s = gs101_csis_ring_fs(&r, &c);
+	KUNIT_EXPECT_NULL(test, s.done);
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+	KUNIT_EXPECT_TRUE(test, s.take);
+	s = gs101_csis_ring_fs(&r, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, s.done, (void *)&b);
+}
+
+/* Nie den Puffer abgeben, in den die DMA gerade oder als Nächstes schreibt */
+static void ring_gibt_nie_dma_ziel_ab(struct kunit *test)
+{
+	int bufs[4];
+	void *frei[4] = { &bufs[1], &bufs[2], &bufs[3], NULL };
+	struct gs101_csis_ring r = { .next = &bufs[0], .first = true };
+	unsigned int n = 3, i, abgaben = 0;
+
+	for (i = 0; i < 200; i++) {
+		void *f = (i % 7 == 3 || !n) ? NULL : frei[--n];
+		struct gs101_csis_ring_step s = gs101_csis_ring_fs(&r, f);
+
+		if (f && !s.take)
+			frei[n++] = f;
+		if (s.done) {
+			KUNIT_ASSERT_PTR_NE(test, s.done, r.active);
+			KUNIT_ASSERT_PTR_NE(test, s.done, r.next);
+			frei[n++] = s.done;		/* App gibt ihn sofort zurück */
+			abgaben++;
+		}
+		KUNIT_ASSERT_LE(test, n, 3U);
+	}
+	KUNIT_EXPECT_GT(test, abgaben, 150U);
+}
+
 static struct kunit_case gs101_csis_hw_cases[] = {
+	KUNIT_CASE(ring_start_behaelt_ersten),
+	KUNIT_CASE(ring_zweites_fs_verwirft_startbild),
+	KUNIT_CASE(ring_gibt_vorigen_ab),
+	KUNIT_CASE(ring_ohne_freien_puffer),
+	KUNIT_CASE(ring_gibt_nie_dma_ziel_ab),
 	KUNIT_CASE(settle_tabelle),
 	KUNIT_CASE(fmt_info_raw10),
 	KUNIT_CASE(fmt_code_raw10),

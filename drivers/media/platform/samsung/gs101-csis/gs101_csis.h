@@ -19,6 +19,7 @@
 #include <media/v4l2-subdev.h>
 #include <media/videobuf2-v4l2.h>
 
+#include "gs101_csis_hw.h"
 #include "gs101_csis_regs.h"
 
 struct clk;
@@ -97,7 +98,6 @@ struct gs101_csis {
 	bool capture_req, dma_armed, dma_storm, frame_complete;
 	bool dma_stream;			/* WDMA im Dauerbetrieb (Videoknoten) */
 	bool dma_fault;				/* nach Link-Bildfehler angehalten */
-	u64 frame_ts;				/* FRAME_START des laufenden Bildes */
 
 	/* K.4 Videoknoten (gs101_csis_video.c) */
 	struct video_device vdev;
@@ -106,10 +106,9 @@ struct gs101_csis {
 	struct mutex vlock;			/* vb2- und ioctl-Sperre */
 	struct v4l2_pix_format vfmt;
 	struct media_pipeline pipe;
-	spinlock_t buf_lock;			/* buf_list, buf_active, Bildzähler */
+	spinlock_t buf_lock;			/* buf_list, ring, Bildzähler, dma_stream */
 	struct list_head buf_list;
-	struct gs101_csis_buffer *buf_active;	/* hierhin schreibt die DMA */
-	struct gs101_csis_buffer *buf_pending;	/* fertig, Abgabe beim nächsten FS */
+	struct gs101_csis_ring ring;		/* struct gs101_csis_buffer * */
 	u32 sequence;
 	u64 frames_done, frames_dropped;
 	bool video_on;				/* vb2 streamt (auch während Suspend) */
@@ -144,9 +143,8 @@ int gs101_csis_subdev_init(struct gs101_csis *c);
 void gs101_csis_subdev_cleanup(struct gs101_csis *c);
 int gs101_csis_video_register(struct gs101_csis *c);
 void gs101_csis_video_unregister(struct gs101_csis *c);
-dma_addr_t gs101_csis_video_active_addr(struct gs101_csis *c);
-dma_addr_t gs101_csis_video_frame_done(struct gs101_csis *c, u64 ts);
-void gs101_csis_video_frame_start(struct gs101_csis *c);
+dma_addr_t gs101_csis_video_arm_addr(struct gs101_csis *c);
+void gs101_csis_video_frame_start(struct gs101_csis *c, u64 ts);
 void gs101_csis_show_video_counters(struct gs101_csis *c, struct seq_file *s);
 
 /* gs101_csis_dma.c – Aufrufer hält c->lock */
@@ -156,6 +154,7 @@ void gs101_csis_dma_disarm(struct gs101_csis *c);
 void gs101_csis_mmu_snapshot(struct gs101_csis *c);
 void gs101_csis_dma_check_canary(struct gs101_csis *c);
 void gs101_csis_dma_fault(struct gs101_csis *c);
+void gs101_csis_dma_next(struct gs101_csis *c, dma_addr_t addr);	/* hält buf_lock */
 void gs101_csis_show_dma_counters(struct gs101_csis *c, struct seq_file *s);
 
 #endif /* __GS101_CSIS_H__ */

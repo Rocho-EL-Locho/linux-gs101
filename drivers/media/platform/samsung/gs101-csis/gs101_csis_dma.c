@@ -16,7 +16,6 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
-#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
@@ -152,18 +151,14 @@ static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
 	}
 	spin_unlock(&c->cnt_lock);
 
-	if (c->dma_stream) {
-		/*
-		 * Dauerbetrieb (Videoknoten): nach FRAME_END den nächsten Puffer
-		 * laden, die HAL lädt ebenfalls je Bild (ADDR + ctrl). FRAME_START0
-		 * steht dabei immer mit an (löst keinen eigenen IRQ aus, r136);
-		 * der Zeitstempel kommt vom FS-Interrupt des Links.
-		 */
-		if ((src & DMA_INT_FRAME_END0) && !READ_ONCE(c->dma_fault))
-			gs101_csis_dma_load(c, b, gs101_csis_video_frame_done(c,
-						READ_ONCE(c->frame_ts)));
+	/*
+	 * Dauerbetrieb (Videoknoten): Die Adresse lädt der Link-IRQ beim
+	 * Bildanfang (gs101_csis_video_frame_start). FRAME_START0 steht bei
+	 * jedem FRAME_END mit an (r136) – offenbar übernimmt die WDMA dann die
+	 * Adresse für das nächste Bild (r139); hier nur zählen.
+	 */
+	if (READ_ONCE(c->dma_stream))
 		return IRQ_HANDLED;
-	}
 	if (src & DMA_INT_FRAME_END0) {
 		/* Einzelbild: Kanal sofort aus, sonst überschreibt das nächste Bild */
 		writel(gs101_csis_dma_ctrl(false), b + DMA_CH_CTRL);
@@ -208,7 +203,6 @@ static int gs101_csis_dma_program(struct gs101_csis *c, u32 width, u32 height,
 	c->dma_storm = false;
 	spin_unlock_irqrestore(&c->cnt_lock, flags);
 	reinit_completion(&c->dma_done);
-	c->frame_ts = ktime_get_ns();
 	c->dma_fault = false;
 
 	/* Grundzustand wie die HAL ohne Bandbreitenvorgabe (csi_wdma.cc) */
@@ -273,16 +267,26 @@ int gs101_csis_dma_arm_stream(struct gs101_csis *c, u32 width, u32 height, dma_a
 void gs101_csis_dma_disarm(struct gs101_csis *c)
 {
 	void __iomem *b;
+	unsigned long flags;
 
 	if (!c->dma_armed)
 		return;
 	b = gs101_csis_wdma_base(c);
+	/* Unter buf_lock: Der Link-IRQ lädt danach nichts mehr (schaltet nicht wieder ein) */
+	spin_lock_irqsave(&c->buf_lock, flags);
+	c->dma_stream = false;
 	writel(gs101_csis_dma_ctrl(false), b + DMA_CH_CTRL);
+	spin_unlock_irqrestore(&c->buf_lock, flags);
 	writel(0, b + DMA_INT_MSK);
 	msleep(50);					/* > 1 Bild bei 30 fps */
 	free_irq(c->irq_dma[c->dma_inst], c);
 	c->dma_armed = false;
-	c->dma_stream = false;
+}
+
+/* Aus dem Link-IRQ beim Bildanfang, Aufrufer hält buf_lock: Puffer fürs nächste Bild */
+void gs101_csis_dma_next(struct gs101_csis *c, dma_addr_t addr)
+{
+	gs101_csis_dma_load(c, gs101_csis_wdma_base(c), addr);
 }
 
 /*

@@ -47,6 +47,24 @@ u32 gs101_csis_fmt_code(u32 pixfmt);
 u32 gs101_csis_fmt_enum(unsigned int index);
 void gs101_csis_fmt_adjust(u32 *code, u32 *width, u32 *height);
 
+/*
+ * Pufferring des Videoknotens: Die WDMA übernimmt die geladene Adresse zum
+ * Bildende, daher wird beim Bildanfang weitergeschaltet (weit weg davon).
+ */
+struct gs101_csis_ring {
+	void *active;		/* schreibt die DMA in diesem Bild */
+	void *next;		/* geladen, ab dem nächsten Bild */
+	bool first;		/* erstes FS nach dem Scharfschalten */
+};
+
+struct gs101_csis_ring_step {
+	void *done;		/* vollständig, an vb2 abgeben */
+	bool take;		/* freien Puffer übernommen: Adresse laden */
+	bool dropped;		/* Bild überschrieben (kein freier Puffer) */
+};
+
+struct gs101_csis_ring_step gs101_csis_ring_fs(struct gs101_csis_ring *r, void *free);
+
 #define GS101_CSIS_MIN_SIZE	64
 #define GS101_CSIS_MAX_SIZE	8192
 int gs101_csis_dcphy_seq(struct gs101_csis_wr *out, int max, unsigned int lanes,

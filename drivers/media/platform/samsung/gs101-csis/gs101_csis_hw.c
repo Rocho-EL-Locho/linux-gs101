@@ -213,6 +213,30 @@ void gs101_csis_fmt_adjust(u32 *code, u32 *width, u32 *height)
 	*height = clamp(*height, GS101_CSIS_MIN_SIZE, GS101_CSIS_MAX_SIZE);
 }
 
+/*
+ * Bildanfang: Das vorige Bild steht vollständig in r->active, es sei denn,
+ * die DMA schreibt dort weiter (kein freier Puffer beim letzten FS). Ein
+ * freier Puffer wird für das übernächste Bild geladen. Nach dem
+ * Scharfschalten bleibt der erste Puffer ein Bild länger: Wann die WDMA die
+ * Startadresse übernimmt, ist unbekannt (kostet ein Bild).
+ */
+struct gs101_csis_ring_step gs101_csis_ring_fs(struct gs101_csis_ring *r, void *free)
+{
+	struct gs101_csis_ring_step s = {};
+
+	if (r->active && r->active != r->next)
+		s.done = r->active;
+	else if (r->active)
+		s.dropped = true;
+	r->active = r->next;
+	if (!r->first && free) {
+		r->next = free;
+		s.take = true;
+	}
+	r->first = false;
+	return s;
+}
+
 struct gs101_csis_wr_list {
 	struct gs101_csis_wr *out;
 	int max, n;

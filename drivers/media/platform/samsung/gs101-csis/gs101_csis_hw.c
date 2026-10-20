@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Reine Registerlogik des gs101-CSIS (Kamera K.2): Werte für CSIS-Register
+ * (Bitfelder nach Samsungs CSIS v5.2) und der DC-PHY-Ablauf nach Googles
+ * __set_phy_cfg_0504_0000_dcphy (phy-exynos-mipi.c) als Daten.
+ *
+ * Lokal für das Pixel 6, nicht für upstream.
+ */
+
+#include <linux/align.h>
+#include <linux/bitfield.h>
+#include <linux/errno.h>
+#include <linux/minmax.h>
+
+#include "gs101_csis_hw.h"
+#include "gs101_csis_regs.h"
+
+/* Samsung fimc-is-hw-settle-8nm-lpp.h (GPL): Settle je 10 Mbit/s von 80 bis 6500 */
+#define GS101_CSIS_SETTLE_MIN_MBPS	80
+#define GS101_CSIS_SETTLE_MAX_MBPS	6500
+static const u8 gs101_csis_settle_tab[] = {
+	5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+	13, 14, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20,
+	21, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 26, 27, 27, 27, 28,
+	28, 29, 29, 30, 30, 31, 31, 32, 32, 33, 33, 34, 34, 35, 35, 36,
+	36, 37, 37, 38, 38, 39, 39, 39, 40, 40, 41, 41, 42, 42, 43, 43,
+	44, 44, 45, 45, 46, 46, 47, 47, 48, 48, 49, 49, 50, 50, 51, 51,
+	52, 52, 52, 53, 53, 54, 54, 55, 55, 56, 56, 57, 57, 58, 58, 59,
+	59, 60, 60, 61, 61, 62, 62, 63, 63, 64, 64, 64, 65, 65, 66, 66,
+	67, 67, 68, 68, 69, 69, 70, 70, 71, 71, 72, 72, 73, 73, 7, 7,
+	7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+	8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+	9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10,
+	10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11,
+	11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12,
+	12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13,
+	13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14,
+	14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15,
+	15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 16, 16, 16, 16,
+	16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17,
+	17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 18, 18, 18,
+	18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19,
+	19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 20, 20,
+	20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 21,
+	21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 22,
+	22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22,
+	23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+	23, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+	24, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+	25, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+	26, 26, 26, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+	27, 27, 27, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+	28, 28, 28, 28, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+	29, 29, 29, 29, 29, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+	30, 30, 30, 30, 30, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31,
+	31, 31, 31, 31, 31, 31, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+	32, 32, 32, 32, 32, 32, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33,
+	33, 33, 33, 33, 33, 33, 33, 34, 34, 34, 34, 34, 34, 34, 34, 34,
+	34, 34, 34, 34, 34, 34, 34, 34, 35, 35, 35, 35, 35, 35, 35, 35,
+	35, 35, 35, 35, 35, 35, 35, 35, 36, 36, 36, 36, 36, 36, 36, 36,
+	36, 36, 36, 36, 36, 36, 36, 36, 36, 37, 37, 37, 37, 37, 37, 37,
+	37, 37, 37,
+};
+
+/* settle_override != 0 gewinnt; sonst Tabelle, Bitrate auf 10 Mbit/s aufgerundet */
+u32 gs101_csis_settle(u32 mbps, u32 settle_override)
+{
+	u32 idx;
+
+	if (settle_override)
+		return settle_override;
+	mbps = clamp_t(u32, ALIGN(mbps, 10), GS101_CSIS_SETTLE_MIN_MBPS,
+		       GS101_CSIS_SETTLE_MAX_MBPS);
+	idx = (mbps - GS101_CSIS_SETTLE_MIN_MBPS) / 10;
+	return gs101_csis_settle_tab[idx];
+}
+
+u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool enable)
+{
+	u32 v = old & ~(CSIS_CMN_CTRL_LANE_NUMBER | CSIS_CMN_CTRL_PHY_SEL |
+			CSIS_CMN_CTRL_CSI_EN);
+
+	v |= FIELD_PREP(CSIS_CMN_CTRL_LANE_NUMBER, lanes - 1);
+	if (enable)
+		v |= FIELD_PREP(CSIS_CMN_CTRL_UPDATE_SHADOW, 0xf) | CSIS_CMN_CTRL_CSI_EN;
+	return v;
+}
+
+u32 gs101_csis_isp_config(u32 old, u32 vc, u32 dataformat)
+{
+	u32 v = old & ~(CSIS_ISP_CONFIG_VC | CSIS_ISP_CONFIG_DATAFORMAT |
+			CSIS_ISP_CONFIG_DECOMP_EN | CSIS_ISP_CONFIG_POTF_ONLY |
+			CSIS_ISP_CONFIG_PIXEL_MODE);
+
+	return v | FIELD_PREP(CSIS_ISP_CONFIG_VC, vc) |
+	       FIELD_PREP(CSIS_ISP_CONFIG_DATAFORMAT, dataformat) |
+	       FIELD_PREP(CSIS_ISP_CONFIG_PIXEL_MODE, CSIS_PIXEL_MODE_DUAL);
+}
+
+u32 gs101_csis_isp_resol(u32 width, u32 height)
+{
+	return FIELD_PREP(CSIS_ISP_RESOL_VRESOL, height) |
+	       FIELD_PREP(CSIS_ISP_RESOL_HRESOL, width);
+}
+
+u32 gs101_csis_phy_cmn_ctrl(unsigned int lanes, bool on)
+{
+	if (!on)
+		return 0;
+	return FIELD_PREP(CSIS_PHY_CMN_ENABLE_DAT, (1 << lanes) - 1) |
+	       CSIS_PHY_CMN_ENABLE_CLK;
+}
+
+struct gs101_csis_wr_list {
+	struct gs101_csis_wr *out;
+	int max, n;
+};
+
+static void wr(struct gs101_csis_wr_list *l, u8 region, u16 off, u32 mask, u32 val)
+{
+	if (l->n < l->max)
+		l->out[l->n] = (struct gs101_csis_wr){ region, off, mask, val };
+	l->n++;
+}
+
+/*
+ * DC-PHY im D-PHY-Modus, Takt-Lane am Fensteranfang, Daten-Lanes bei
+ * +0x100 * i (Googles 0504_0000). Für 4 Lanes auf den Links 2/4/6 ist das
+ * Fenster das Paar ab der geraden Hälfte. Rückgabe: Anzahl Schritte oder
+ * -ENOSPC, wenn max zu klein ist.
+ */
+int gs101_csis_dcphy_seq(struct gs101_csis_wr *out, int max, unsigned int lanes,
+			 u32 mbps, u32 settle)
+{
+	struct gs101_csis_wr_list l = { .out = out, .max = max };
+	u32 skew_delay_sel, settle_clk_sel = mbps >= 1500 ? 0 : 1;
+	unsigned int i;
+
+	if (mbps >= 4000 && mbps <= 6500)
+		skew_delay_sel = 0;
+	else if (mbps >= 3000 && mbps < 4000)
+		skew_delay_sel = 1;
+	else if (mbps >= 2000 && mbps < 3000)
+		skew_delay_sel = 2;
+	else if (mbps >= 1500 && mbps < 2000)
+		skew_delay_sel = 3;
+	else
+		skew_delay_sel = 0;
+
+	/* PHY für den Analog-Reset abschalten */
+	wr(&l, GS101_CSIS_RG_PHY, 0x0000, 0, 0);			/* SC_GNR_CON0 */
+	for (i = 1; i <= lanes; i++)
+		wr(&l, GS101_CSIS_RG_PHY, i * 0x100, 0, 0);		/* SD_GNR_CON0 */
+	wr(&l, GS101_CSIS_RG_PAUSE, 0, 0, 0);
+
+	wr(&l, GS101_CSIS_RG_BIAS, 0x0000, 0, 0x10);			/* M_BIAS_CON0 */
+	wr(&l, GS101_CSIS_RG_BIAS, 0x0004, 0, 0x110);			/* M_BIAS_CON1 */
+	wr(&l, GS101_CSIS_RG_BIAS, 0x0008, 0, 0x3223);			/* M_BIAS_CON2 */
+
+	/* Takt-Lane */
+	wr(&l, GS101_CSIS_RG_PHY, 0x0004, 0, 0x1450);			/* SC_GNR_CON1 */
+	wr(&l, GS101_CSIS_RG_PHY, 0x0010, 0, 0x2);			/* SC_ANA_CON2 */
+	wr(&l, GS101_CSIS_RG_PHY, 0x0014, 0, 0x600);			/* SC_ANA_CON3 */
+	wr(&l, GS101_CSIS_RG_PHY, 0x0030, 0, 0x301);			/* SC_TIME_CON0 */
+	wr(&l, GS101_CSIS_RG_PHY, 0x0000, 0, 0x1);			/* SC_GNR_CON0: an */
+
+	/* Daten-Lanes */
+	for (i = 1; i <= lanes; i++) {
+		u16 b = i * 0x100;
+
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x04, 0, 0x1450);		/* SD_GNR_CON1 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x10, 0, 0x2);		/* SD_ANA_CON2 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x10, 0x300, skew_delay_sel << 8);
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x14, 0, 0x600);		/* SD_ANA_CON3 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x24, 0, 0x40);		/* SD_ANA_CON7 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x30, 0xff, settle);	/* SD_TIME_CON0 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x30, 0x100, settle_clk_sel << 8);
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x34, 0, 0x3);		/* SD_TIME_CON1 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x40, 0x1, 0x1);		/* SD_DESKEW_CON0 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x50, 0, 0x81a);		/* SD_DESKEW_CON4 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x00, 0, 0x1);		/* SD_GNR_CON0: an */
+	}
+	wr(&l, GS101_CSIS_RG_PAUSE, 0, 0, 0);
+
+	return l.n <= max ? l.n : -ENOSPC;
+}

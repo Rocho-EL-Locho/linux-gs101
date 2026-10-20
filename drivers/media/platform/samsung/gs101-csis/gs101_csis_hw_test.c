@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * KUnit-Tests der gs101-CSIS-Registerlogik (Kamera K.2 Task 2).
+ * Erwartungswerte aus Samsungs CSIS v5.2 (fimc-is-hw-csi-v5_2.[ch]),
+ * der Settle-Tabelle fimc-is-hw-settle-8nm-lpp.h und Googles DC-PHY-Ablauf
+ * __set_phy_cfg_0504_0000_dcphy (phy-exynos-mipi.c), von Hand abgeschrieben.
+ *
+ * Lokal für das Pixel 6, nicht für upstream.
+ */
+
+#include <kunit/test.h>
+
+#include "gs101_csis_hw.h"
+
+static void settle_tabelle(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_csis_settle(740, 0), 37);
+	KUNIT_EXPECT_EQ(test, gs101_csis_settle(735, 0), 37);	/* auf 740 aufgerundet */
+	KUNIT_EXPECT_EQ(test, gs101_csis_settle(740, 12), 12);
+}
+
+static void cmn_ctrl_vier_lanes(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_csis_cmn_ctrl(0, 4, true), 0x000F0301);
+	KUNIT_EXPECT_EQ(test, gs101_csis_cmn_ctrl(0x000F0301, 4, false), 0x000F0300);
+}
+
+static void isp_config_raw10(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_csis_isp_config(0, 0, 0x2B), 0x10AC);
+}
+
+static void isp_resol(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_csis_isp_resol(3280, 2464), 0x09A00CD0);
+}
+
+static void phy_cmn_ctrl(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_csis_phy_cmn_ctrl(4, true), 0x1F);
+	KUNIT_EXPECT_EQ(test, gs101_csis_phy_cmn_ctrl(4, false), 0x0);
+}
+
+#define P GS101_CSIS_RG_PHY
+#define B GS101_CSIS_RG_BIAS
+#define Z GS101_CSIS_RG_PAUSE
+#define LANE(i) \
+	{ P, (i) * 0x100 + 0x04, 0, 0x1450 }, \
+	{ P, (i) * 0x100 + 0x10, 0, 0x2 }, \
+	{ P, (i) * 0x100 + 0x10, 0x300, 0x0 },	/* skew_delay_sel 0 (< 1500) */ \
+	{ P, (i) * 0x100 + 0x14, 0, 0x600 }, \
+	{ P, (i) * 0x100 + 0x24, 0, 0x40 }, \
+	{ P, (i) * 0x100 + 0x30, 0xff, 37 },	/* SETTLE */ \
+	{ P, (i) * 0x100 + 0x30, 0x100, 0x100 },	/* settle_clk_sel 1 (< 1500) */ \
+	{ P, (i) * 0x100 + 0x34, 0, 0x3 }, \
+	{ P, (i) * 0x100 + 0x40, 0x1, 0x1 },	/* skew_cal_en */ \
+	{ P, (i) * 0x100 + 0x50, 0, 0x81A }, \
+	{ P, (i) * 0x100 + 0x00, 0, 0x1 }
+
+static const struct gs101_csis_wr dcphy_0504_740_37[] = {
+	{ P, 0x0000, 0, 0 }, { P, 0x0100, 0, 0 }, { P, 0x0200, 0, 0 },
+	{ P, 0x0300, 0, 0 }, { P, 0x0400, 0, 0 },
+	{ Z, 0, 0, 0 },
+	{ B, 0x0000, 0, 0x10 }, { B, 0x0004, 0, 0x110 }, { B, 0x0008, 0, 0x3223 },
+	{ P, 0x0004, 0, 0x1450 }, { P, 0x0010, 0, 0x2 }, { P, 0x0014, 0, 0x600 },
+	{ P, 0x0030, 0, 0x301 }, { P, 0x0000, 0, 0x1 },
+	LANE(1), LANE(2), LANE(3), LANE(4),
+	{ Z, 0, 0, 0 },
+};
+
+static void dcphy_0504_vier_lanes(struct kunit *test)
+{
+	struct gs101_csis_wr out[GS101_CSIS_DCPHY_MAX_WR];
+	int n, i;
+
+	n = gs101_csis_dcphy_seq(out, ARRAY_SIZE(out), 4, 740, 37);
+	KUNIT_ASSERT_EQ(test, n, (int)ARRAY_SIZE(dcphy_0504_740_37));
+	for (i = 0; i < n; i++) {
+		KUNIT_EXPECT_EQ_MSG(test, out[i].region, dcphy_0504_740_37[i].region, "Schritt %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, out[i].off, dcphy_0504_740_37[i].off, "Schritt %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, out[i].mask, dcphy_0504_740_37[i].mask, "Schritt %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, out[i].val, dcphy_0504_740_37[i].val, "Schritt %d", i);
+	}
+}
+
+static struct kunit_case gs101_csis_hw_cases[] = {
+	KUNIT_CASE(settle_tabelle),
+	KUNIT_CASE(cmn_ctrl_vier_lanes),
+	KUNIT_CASE(isp_config_raw10),
+	KUNIT_CASE(isp_resol),
+	KUNIT_CASE(phy_cmn_ctrl),
+	KUNIT_CASE(dcphy_0504_vier_lanes),
+	{ }
+};
+
+static struct kunit_suite gs101_csis_hw_suite = {
+	.name = "gs101-csis-hw",
+	.test_cases = gs101_csis_hw_cases,
+};
+kunit_test_suite(gs101_csis_hw_suite);

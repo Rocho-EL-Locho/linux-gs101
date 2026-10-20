@@ -336,7 +336,11 @@ static void gs101_csis_hw_stop(struct gs101_csis *c)
 			   GS101_PMU_MIPI_PHY_ISO_BYPASS, 0);
 }
 
-static int gs101_csis_stream_on(struct gs101_csis *c)
+/*
+ * Stream starten. mf = Format des Videoknotens (Senken-Pad, per
+ * link_validate gleich dem Sensor); NULL = debugfs, Format vom Sensor.
+ */
+static int gs101_csis_stream_on(struct gs101_csis *c, const struct v4l2_mbus_framefmt *mf)
 {
 	struct gs101_csis_wr seq[GS101_CSIS_DCPHY_MAX_WR];
 	struct v4l2_subdev_format fmt = {
@@ -359,9 +363,13 @@ static int gs101_csis_stream_on(struct gs101_csis *c)
 	src = media_pad_remote_pad_first(&c->pads[GS101_CSIS_PAD_SINK]);
 	if (!src)
 		return -ENOLINK;
-	ret = v4l2_subdev_call_state_active(c->sensor, pad, get_fmt, &fmt);
-	if (ret)
-		return ret;
+	if (mf) {
+		fmt.format = *mf;
+	} else {
+		ret = v4l2_subdev_call_state_active(c->sensor, pad, get_fmt, &fmt);
+		if (ret)
+			return ret;
+	}
 	freq = v4l2_get_link_freq(src, 10, 2 * c->stream_lanes);
 	if (freq <= 0)
 		return freq ? freq : -EINVAL;
@@ -399,11 +407,13 @@ static int gs101_csis_stream_on(struct gs101_csis *c)
 	gs101_csis_link_config(c, base, hresol ?: fmt.format.width,
 			       vresol ?: fmt.format.height);
 	gs101_csis_ebuf_config(c, fmt.format.width, fmt.format.height);
-	if (c->capture_req) {
+	if (c->capture_req)
 		ret = gs101_csis_dma_arm(c, fmt.format.width, fmt.format.height);
-		if (ret)
-			goto err_hw;
-	}
+	else if (c->video_on)
+		ret = gs101_csis_dma_arm_stream(c, fmt.format.width, fmt.format.height,
+						gs101_csis_video_active_addr(c));
+	if (ret)
+		goto err_hw;
 	writel(CSIS_INT0_ERRORS, base + CSIS_INT_MSK0);
 	writel(CSIS_INT1_ERRORS | CSIS_INT1_FRAME_START | CSIS_INT1_FRAME_END,
 	       base + CSIS_INT_MSK1);
@@ -506,12 +516,12 @@ int gs101_csis_capture(struct gs101_csis *c)
 	int ret;
 
 	mutex_lock(&c->lock);
-	if (c->streaming) {
+	if (c->streaming || c->video_on) {
 		ret = -EBUSY;
 		goto out;
 	}
 	c->capture_req = true;
-	ret = gs101_csis_stream_on(c);
+	ret = gs101_csis_stream_on(c, NULL);
 	c->capture_req = false;
 	if (ret)
 		goto out;
@@ -552,10 +562,49 @@ int gs101_csis_stream(struct gs101_csis *c, bool on)
 	int ret = 0;
 
 	mutex_lock(&c->lock);
-	if (on && !c->streaming)
-		ret = gs101_csis_stream_on(c);
+	if (on && c->video_on)
+		ret = -EBUSY;
+	else if (on && !c->streaming)
+		ret = gs101_csis_stream_on(c, NULL);
 	else if (!on && c->streaming)
 		gs101_csis_stream_off(c);
 	mutex_unlock(&c->lock);
 	return ret;
+}
+
+/*
+ * Videoknoten (vb2 start/stop_streaming). Beim Stopp steht die DMA, bevor
+ * der Aufrufer die Puffer an vb2 zurückgibt (stream_off hält sie zuerst an).
+ */
+int gs101_csis_stream_video(struct gs101_csis *c, const struct v4l2_mbus_framefmt *mf)
+{
+	int ret = 0;
+
+	mutex_lock(&c->lock);
+	if (mf) {
+		if (c->streaming || c->video_on) {
+			ret = -EBUSY;
+		} else {
+			c->video_mfmt = *mf;
+			c->video_on = true;
+			ret = gs101_csis_stream_on(c, &c->video_mfmt);
+			if (ret)
+				c->video_on = false;
+		}
+	} else {
+		c->video_on = false;
+		if (c->streaming)
+			gs101_csis_stream_off(c);
+	}
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
+/* Nach dem System-Suspend: Videostrom wieder aufnehmen (PM-Notifier) */
+void gs101_csis_video_resume(struct gs101_csis *c)
+{
+	mutex_lock(&c->lock);
+	if (c->video_on && !c->streaming && gs101_csis_stream_on(c, &c->video_mfmt))
+		dev_err(c->dev, "Videostrom nach dem Aufwachen nicht wieder gestartet\n");
+	mutex_unlock(&c->lock);
 }

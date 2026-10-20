@@ -273,6 +273,13 @@ static int gs101_csis_counters_show(struct seq_file *s, void *data)
 }
 DEFINE_SHOW_ATTRIBUTE(gs101_csis_counters);
 
+static int gs101_csis_video_show(struct seq_file *s, void *data)
+{
+	gs101_csis_show_video_counters(s->private, s);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(gs101_csis_video);
+
 static int gs101_csis_bound(struct v4l2_async_notifier *nf, struct v4l2_subdev *sd,
 			    struct v4l2_async_connection *asc)
 {
@@ -358,9 +365,12 @@ static int gs101_csis_media_init(struct gs101_csis *c)
 	ret = v4l2_device_register_subdev(&c->v4l2_dev, &c->sd);
 	if (ret)
 		goto err_entity;
-	ret = gs101_csis_async(c);
+	ret = gs101_csis_video_register(c);
 	if (ret)
 		goto err_sd;
+	ret = gs101_csis_async(c);
+	if (ret)
+		goto err_video;
 	ret = media_device_register(&c->mdev);
 	if (ret)
 		goto err_nf;
@@ -369,6 +379,8 @@ static int gs101_csis_media_init(struct gs101_csis *c)
 err_nf:
 	v4l2_async_nf_unregister(&c->notifier);
 	v4l2_async_nf_cleanup(&c->notifier);
+err_video:
+	gs101_csis_video_unregister(c);
 err_sd:
 	v4l2_device_unregister_subdev(&c->sd);
 err_entity:
@@ -383,6 +395,7 @@ err_media:
 static void gs101_csis_media_cleanup(struct gs101_csis *c)
 {
 	media_device_unregister(&c->mdev);
+	gs101_csis_video_unregister(c);		/* stoppt einen laufenden Strom */
 	v4l2_async_nf_unregister(&c->notifier);
 	v4l2_async_nf_cleanup(&c->notifier);
 	v4l2_device_unregister_subdev(&c->sd);
@@ -403,7 +416,9 @@ static int gs101_csis_pm_notify(struct notifier_block *nb, unsigned long action,
 	struct gs101_csis *c = container_of(nb, struct gs101_csis, pm_nb);
 
 	if (action == PM_SUSPEND_PREPARE || action == PM_HIBERNATION_PREPARE)
-		gs101_csis_stream(c, false);
+		gs101_csis_stream(c, false);	/* Videoknoten bleibt an (video_on) */
+	else if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION)
+		gs101_csis_video_resume(c);
 	return NOTIFY_DONE;
 }
 
@@ -505,6 +520,7 @@ static int gs101_csis_probe(struct platform_device *pdev)
 	/* K.3: Einzelbild per DMA */
 	debugfs_create_file("capture", 0200, c->dbg, c, &gs101_csis_capture_fops);
 	debugfs_create_file("dma_counters", 0400, c->dbg, c, &gs101_csis_dma_counters_fops);
+	debugfs_create_file("video", 0400, c->dbg, c, &gs101_csis_video_fops);
 	debugfs_create_blob("frame", 0400, c->dbg, &c->blob);
 
 	dev_info(dev, "CSIS: 8 Links, benutzt Link %u (IRQ %d), Domäne aus\n",

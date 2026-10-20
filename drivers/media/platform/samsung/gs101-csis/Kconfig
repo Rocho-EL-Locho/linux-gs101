@@ -5,6 +5,7 @@ config VIDEO_GS101_CSIS
 	depends on OF && COMMON_CLK
 	depends on ARCH_EXYNOS || COMPILE_TEST
 	select V4L2_FWNODE
+	select VIDEOBUF2_DMA_CONTIG
 	help
 	  Lokaler Treiber (Pixel 6, Kamera K.2): CSIS-Empfänger und DC-PHY
 	  des gs101. Nimmt den Bildstrom eines Sensors entgegen und zählt

@@ -17,6 +17,7 @@
 #include <media/v4l2-async.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
+#include <media/videobuf2-v4l2.h>
 
 #include "gs101_csis_regs.h"
 
@@ -30,6 +31,11 @@ enum {
 	GS101_CSIS_PAD_SINK,
 	GS101_CSIS_PAD_SOURCE,
 	GS101_CSIS_PADS,
+};
+
+struct gs101_csis_buffer {
+	struct vb2_v4l2_buffer vb;
+	struct list_head list;
 };
 
 struct gs101_csis {
@@ -89,6 +95,23 @@ struct gs101_csis {
 	struct debugfs_blob_wrapper blob;	/* debugfs „frame" */
 	struct completion dma_done;
 	bool capture_req, dma_armed, dma_storm, frame_complete;
+	bool dma_stream;			/* WDMA im Dauerbetrieb (Videoknoten) */
+	u64 frame_ts;				/* FRAME_START des laufenden Bildes */
+
+	/* K.4 Videoknoten (gs101_csis_video.c) */
+	struct video_device vdev;
+	struct media_pad vpad;
+	struct vb2_queue queue;
+	struct mutex vlock;			/* vb2- und ioctl-Sperre */
+	struct v4l2_pix_format vfmt;
+	struct media_pipeline pipe;
+	spinlock_t buf_lock;			/* buf_list, buf_active, Bildzähler */
+	struct list_head buf_list;
+	struct gs101_csis_buffer *buf_active;	/* hierhin schreibt die DMA */
+	u32 sequence;
+	u64 frames_done, frames_dropped, frames_late;
+	bool video_on;				/* vb2 streamt (auch während Suspend) */
+	struct v4l2_mbus_framefmt video_mfmt;
 	unsigned int dma_inst;
 	u32 frame_stride, frame_width, frame_height;
 	u64 dma_irqs, dma_bits[32];
@@ -109,15 +132,23 @@ void gs101_csis_reset_counters(struct gs101_csis *c);
 void gs101_csis_show_counters(struct gs101_csis *c, struct seq_file *s);
 int gs101_csis_reg_write(struct gs101_csis *c, u32 off, u32 val);
 int gs101_csis_capture(struct gs101_csis *c);
+int gs101_csis_stream_video(struct gs101_csis *c, const struct v4l2_mbus_framefmt *mf);
+void gs101_csis_video_resume(struct gs101_csis *c);
 void gs101_csis_attach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd);
 void gs101_csis_detach_sensor(struct gs101_csis *c);
 
 /* gs101_csis_video.c */
 int gs101_csis_subdev_init(struct gs101_csis *c);
 void gs101_csis_subdev_cleanup(struct gs101_csis *c);
+int gs101_csis_video_register(struct gs101_csis *c);
+void gs101_csis_video_unregister(struct gs101_csis *c);
+dma_addr_t gs101_csis_video_active_addr(struct gs101_csis *c);
+dma_addr_t gs101_csis_video_frame_done(struct gs101_csis *c, u64 ts, bool late);
+void gs101_csis_show_video_counters(struct gs101_csis *c, struct seq_file *s);
 
 /* gs101_csis_dma.c – Aufrufer hält c->lock */
 int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height);
+int gs101_csis_dma_arm_stream(struct gs101_csis *c, u32 width, u32 height, dma_addr_t addr);
 void gs101_csis_dma_disarm(struct gs101_csis *c);
 void gs101_csis_mmu_snapshot(struct gs101_csis *c);
 void gs101_csis_dma_check_canary(struct gs101_csis *c);

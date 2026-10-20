@@ -3,12 +3,20 @@
  * V4L2-Schicht des gs101-CSIS (Kamera K.4): Subdev mit Senke (Sensor) und
  * Quelle (Videoknoten), Formate über die Subdev-State-API. Die Quelle folgt
  * immer der Senke; der Empfänger wandelt nicht, er schreibt RAW10 gepackt.
+ * Dazu der Videoknoten (MC-zentriert, vb2-dma-contig) im Dauerbetrieb: nach
+ * jedem FRAME_END der DMA geht der aktive Puffer an vb2 und der nächste wird
+ * geladen; ohne freien Puffer bleibt der aktive (Bild verworfen), damit nie
+ * in einen zurückgegebenen Puffer geschrieben wird.
  *
  * Lokal für das Pixel 6, nicht für upstream.
  */
 
 #include <linux/media-bus-format.h>
+#include <linux/seq_file.h>
+#include <media/v4l2-ioctl.h>
+#include <media/v4l2-mc.h>
 #include <media/v4l2-subdev.h>
+#include <media/videobuf2-dma-contig.h>
 
 #include "gs101_csis.h"
 #include "gs101_csis_hw.h"
@@ -115,4 +123,365 @@ void gs101_csis_subdev_cleanup(struct gs101_csis *c)
 {
 	v4l2_subdev_cleanup(&c->sd);
 	media_entity_cleanup(&c->sd.entity);
+}
+
+/* ------------------------------------------------------------------ */
+/* Videoknoten                                                         */
+
+static struct gs101_csis_buffer *to_csis_buf(struct vb2_buffer *vb)
+{
+	return container_of(to_vb2_v4l2_buffer(vb), struct gs101_csis_buffer, vb);
+}
+
+/* Pixelformat auf Unterstütztes bringen, bytesperline/sizeimage füllen */
+static void gs101_csis_video_adjust(struct v4l2_pix_format *pix)
+{
+	u32 code = gs101_csis_fmt_code(pix->pixelformat);
+
+	gs101_csis_fmt_adjust(&code, &pix->width, &pix->height);
+	gs101_csis_fmt_info(code, &pix->pixelformat);
+	pix->bytesperline = gs101_csis_dma_stride(pix->width);
+	pix->sizeimage = pix->bytesperline * pix->height;
+	pix->field = V4L2_FIELD_NONE;
+	pix->colorspace = V4L2_COLORSPACE_RAW;
+	pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
+	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	pix->xfer_func = V4L2_XFER_FUNC_NONE;
+}
+
+static int gs101_csis_queue_setup(struct vb2_queue *q, unsigned int *nbuffers,
+				  unsigned int *nplanes, unsigned int sizes[],
+				  struct device *alloc_devs[])
+{
+	struct gs101_csis *c = vb2_get_drv_priv(q);
+
+	if (*nplanes)
+		return *nplanes != 1 || sizes[0] < c->vfmt.sizeimage ? -EINVAL : 0;
+	*nplanes = 1;
+	sizes[0] = c->vfmt.sizeimage;
+	return 0;
+}
+
+static int gs101_csis_buf_prepare(struct vb2_buffer *vb)
+{
+	struct gs101_csis *c = vb2_get_drv_priv(vb->vb2_queue);
+
+	if (vb2_plane_size(vb, 0) < c->vfmt.sizeimage)
+		return -EINVAL;
+	/* Die WDMA adressiert 32 Bit (SysMMU im Durchlass) */
+	if (upper_32_bits(vb2_dma_contig_plane_dma_addr(vb, 0)))
+		return -EINVAL;
+	vb2_set_plane_payload(vb, 0, c->vfmt.sizeimage);
+	return 0;
+}
+
+static void gs101_csis_buf_queue(struct vb2_buffer *vb)
+{
+	struct gs101_csis *c = vb2_get_drv_priv(vb->vb2_queue);
+	unsigned long flags;
+
+	spin_lock_irqsave(&c->buf_lock, flags);
+	list_add_tail(&to_csis_buf(vb)->list, &c->buf_list);
+	spin_unlock_irqrestore(&c->buf_lock, flags);
+}
+
+/* Alle Puffer an vb2 zurück (DMA steht) */
+static void gs101_csis_return_buffers(struct gs101_csis *c, enum vb2_buffer_state state)
+{
+	struct gs101_csis_buffer *buf, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&c->buf_lock, flags);
+	if (c->buf_active) {
+		list_add(&c->buf_active->list, &c->buf_list);
+		c->buf_active = NULL;
+	}
+	list_for_each_entry_safe(buf, tmp, &c->buf_list, list) {
+		list_del(&buf->list);
+		vb2_buffer_done(&buf->vb.vb2_buf, state);
+	}
+	spin_unlock_irqrestore(&c->buf_lock, flags);
+}
+
+static int gs101_csis_start_streaming(struct vb2_queue *q, unsigned int count)
+{
+	struct gs101_csis *c = vb2_get_drv_priv(q);
+	struct v4l2_subdev_state *state;
+	struct v4l2_mbus_framefmt mf;
+	unsigned long flags;
+	int ret;
+
+	ret = video_device_pipeline_start(&c->vdev, &c->pipe);
+	if (ret)
+		goto err_return;
+	state = v4l2_subdev_lock_and_get_active_state(&c->sd);
+	mf = *v4l2_subdev_state_get_format(state, GS101_CSIS_PAD_SINK);
+	v4l2_subdev_unlock_state(state);
+
+	spin_lock_irqsave(&c->buf_lock, flags);
+	c->buf_active = list_first_entry(&c->buf_list, struct gs101_csis_buffer, list);
+	list_del(&c->buf_active->list);
+	c->sequence = 0;
+	c->frames_done = 0;
+	c->frames_dropped = 0;
+	c->frames_late = 0;
+	spin_unlock_irqrestore(&c->buf_lock, flags);
+
+	ret = gs101_csis_stream_video(c, &mf);
+	if (ret)
+		goto err_pipe;
+	return 0;
+
+err_pipe:
+	video_device_pipeline_stop(&c->vdev);
+err_return:
+	gs101_csis_return_buffers(c, VB2_BUF_STATE_QUEUED);
+	return ret;
+}
+
+static void gs101_csis_stop_streaming(struct vb2_queue *q)
+{
+	struct gs101_csis *c = vb2_get_drv_priv(q);
+
+	gs101_csis_stream_video(c, NULL);		/* DMA steht danach */
+	gs101_csis_return_buffers(c, VB2_BUF_STATE_ERROR);
+	video_device_pipeline_stop(&c->vdev);
+}
+
+static const struct vb2_ops gs101_csis_vb2_ops = {
+	.queue_setup = gs101_csis_queue_setup,
+	.buf_prepare = gs101_csis_buf_prepare,
+	.buf_queue = gs101_csis_buf_queue,
+	.start_streaming = gs101_csis_start_streaming,
+	.stop_streaming = gs101_csis_stop_streaming,
+};
+
+/* Aus dem DMA-IRQ: Puffer des Bildes fertig, Adresse für das nächste Bild */
+dma_addr_t gs101_csis_video_frame_done(struct gs101_csis *c, u64 ts, bool late)
+{
+	struct gs101_csis_buffer *done = NULL, *next;
+	dma_addr_t addr;
+	u32 seq;
+
+	spin_lock(&c->buf_lock);
+	seq = c->sequence++;
+	next = list_first_entry_or_null(&c->buf_list, struct gs101_csis_buffer, list);
+	if (late) {
+		c->frames_late++;		/* nächstes Bild läuft schon in den aktiven */
+	} else if (!next) {
+		c->frames_dropped++;		/* kein freier Puffer: aktiven behalten */
+	} else {
+		list_del(&next->list);
+		done = c->buf_active;
+		c->buf_active = next;
+		c->frames_done++;
+	}
+	addr = vb2_dma_contig_plane_dma_addr(&c->buf_active->vb.vb2_buf, 0);
+	spin_unlock(&c->buf_lock);
+
+	if (done) {
+		done->vb.vb2_buf.timestamp = ts;
+		done->vb.sequence = seq;
+		done->vb.field = V4L2_FIELD_NONE;
+		vb2_buffer_done(&done->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	}
+	return addr;
+}
+
+/* Startadresse für stream_on (c->lock gehalten, buf_active gesetzt) */
+dma_addr_t gs101_csis_video_active_addr(struct gs101_csis *c)
+{
+	return vb2_dma_contig_plane_dma_addr(&c->buf_active->vb.vb2_buf, 0);
+}
+
+void gs101_csis_show_video_counters(struct gs101_csis *c, struct seq_file *s)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&c->buf_lock, flags);
+	seq_printf(s, "Video %s: %ux%u %p4cc, Bilder %u, fertig %llu, verworfen %llu, zu spät %llu\n",
+		   c->video_on ? "an" : "aus", c->vfmt.width, c->vfmt.height,
+		   &c->vfmt.pixelformat, c->sequence, c->frames_done,
+		   c->frames_dropped, c->frames_late);
+	spin_unlock_irqrestore(&c->buf_lock, flags);
+}
+
+static int gs101_csis_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
+{
+	strscpy(cap->driver, "gs101-csis", sizeof(cap->driver));
+	strscpy(cap->card, "gs101-csis", sizeof(cap->card));
+	return 0;
+}
+
+static int gs101_csis_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
+{
+	u32 code = f->mbus_code;
+
+	if (code) {
+		if (f->index || gs101_csis_fmt_info(code, &f->pixelformat))
+			return -EINVAL;
+		return 0;
+	}
+	code = gs101_csis_fmt_enum(f->index);
+	return code ? gs101_csis_fmt_info(code, &f->pixelformat) : -EINVAL;
+}
+
+static int gs101_csis_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
+{
+	struct gs101_csis *c = video_drvdata(file);
+
+	f->fmt.pix = c->vfmt;
+	return 0;
+}
+
+static int gs101_csis_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
+{
+	gs101_csis_video_adjust(&f->fmt.pix);
+	return 0;
+}
+
+static int gs101_csis_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
+{
+	struct gs101_csis *c = video_drvdata(file);
+
+	if (vb2_is_busy(&c->queue))
+		return -EBUSY;
+	gs101_csis_video_adjust(&f->fmt.pix);
+	c->vfmt = f->fmt.pix;
+	return 0;
+}
+
+static int gs101_csis_enum_framesizes(struct file *file, void *fh,
+				      struct v4l2_frmsizeenum *fsize)
+{
+	if (fsize->index || !gs101_csis_fmt_code(fsize->pixel_format))
+		return -EINVAL;
+	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+	fsize->stepwise.min_width = GS101_CSIS_MIN_SIZE;
+	fsize->stepwise.max_width = GS101_CSIS_MAX_SIZE;
+	fsize->stepwise.step_width = 4;
+	fsize->stepwise.min_height = GS101_CSIS_MIN_SIZE;
+	fsize->stepwise.max_height = GS101_CSIS_MAX_SIZE;
+	fsize->stepwise.step_height = 1;
+	return 0;
+}
+
+static const struct v4l2_ioctl_ops gs101_csis_ioctl_ops = {
+	.vidioc_querycap = gs101_csis_querycap,
+	.vidioc_enum_fmt_vid_cap = gs101_csis_enum_fmt,
+	.vidioc_g_fmt_vid_cap = gs101_csis_g_fmt,
+	.vidioc_try_fmt_vid_cap = gs101_csis_try_fmt,
+	.vidioc_s_fmt_vid_cap = gs101_csis_s_fmt,
+	.vidioc_enum_framesizes = gs101_csis_enum_framesizes,
+	.vidioc_reqbufs = vb2_ioctl_reqbufs,
+	.vidioc_create_bufs = vb2_ioctl_create_bufs,
+	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
+	.vidioc_querybuf = vb2_ioctl_querybuf,
+	.vidioc_qbuf = vb2_ioctl_qbuf,
+	.vidioc_dqbuf = vb2_ioctl_dqbuf,
+	.vidioc_expbuf = vb2_ioctl_expbuf,
+	.vidioc_streamon = vb2_ioctl_streamon,
+	.vidioc_streamoff = vb2_ioctl_streamoff,
+};
+
+static const struct v4l2_file_operations gs101_csis_fops = {
+	.owner = THIS_MODULE,
+	.open = v4l2_fh_open,
+	.release = vb2_fop_release,
+	.unlocked_ioctl = video_ioctl2,
+	.poll = vb2_fop_poll,
+	.mmap = vb2_fop_mmap,
+};
+
+/* Quelle des Subdevs muss zum Format des Videoknotens passen (sonst -EPIPE) */
+static int gs101_csis_video_link_validate(struct media_link *link)
+{
+	struct video_device *vdev = media_entity_to_video_device(link->sink->entity);
+	struct gs101_csis *c = video_get_drvdata(vdev);
+	struct v4l2_subdev_state *state;
+	struct v4l2_mbus_framefmt mf;
+	u32 pix;
+
+	state = v4l2_subdev_lock_and_get_active_state(&c->sd);
+	mf = *v4l2_subdev_state_get_format(state, GS101_CSIS_PAD_SOURCE);
+	v4l2_subdev_unlock_state(state);
+	if (gs101_csis_fmt_info(mf.code, &pix) || pix != c->vfmt.pixelformat ||
+	    mf.width != c->vfmt.width || mf.height != c->vfmt.height) {
+		dev_dbg(c->dev, "Format passt nicht: Quelle %ux%u 0x%x, Video %ux%u %p4cc\n",
+			mf.width, mf.height, mf.code, c->vfmt.width, c->vfmt.height,
+			&c->vfmt.pixelformat);
+		return -EPIPE;
+	}
+	return 0;
+}
+
+static const struct media_entity_operations gs101_csis_video_entity_ops = {
+	.link_validate = gs101_csis_video_link_validate,
+};
+
+/* Videoknoten anlegen und mit der Quelle des Subdevs verbinden */
+int gs101_csis_video_register(struct gs101_csis *c)
+{
+	struct video_device *vdev = &c->vdev;
+	struct vb2_queue *q = &c->queue;
+	int ret;
+
+	mutex_init(&c->vlock);
+	spin_lock_init(&c->buf_lock);
+	INIT_LIST_HEAD(&c->buf_list);
+	c->vfmt.width = 3280;
+	c->vfmt.height = 2464;
+	c->vfmt.pixelformat = V4L2_PIX_FMT_SRGGB10P;
+	gs101_csis_video_adjust(&c->vfmt);
+
+	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	q->io_modes = VB2_MMAP | VB2_DMABUF;
+	q->drv_priv = c;
+	q->buf_struct_size = sizeof(struct gs101_csis_buffer);
+	q->ops = &gs101_csis_vb2_ops;
+	q->mem_ops = &vb2_dma_contig_memops;
+	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
+	q->min_queued_buffers = 1;
+	q->lock = &c->vlock;
+	q->dev = c->dev;
+	ret = vb2_queue_init(q);
+	if (ret)
+		return ret;
+
+	strscpy(vdev->name, "gs101-csis-video", sizeof(vdev->name));
+	vdev->fops = &gs101_csis_fops;
+	vdev->ioctl_ops = &gs101_csis_ioctl_ops;
+	vdev->release = video_device_release_empty;
+	vdev->v4l2_dev = &c->v4l2_dev;
+	vdev->queue = q;
+	vdev->lock = &c->vlock;
+	vdev->vfl_dir = VFL_DIR_RX;
+	vdev->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING | V4L2_CAP_IO_MC;
+	vdev->entity.ops = &gs101_csis_video_entity_ops;
+	video_set_drvdata(vdev, c);
+	c->vpad.flags = MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT;
+	ret = media_entity_pads_init(&vdev->entity, 1, &c->vpad);
+	if (ret)
+		return ret;
+	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+	if (ret)
+		goto err_entity;
+	ret = media_create_pad_link(&c->sd.entity, GS101_CSIS_PAD_SOURCE, &vdev->entity, 0,
+				    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
+	if (ret)
+		goto err_vdev;
+	return 0;
+
+err_vdev:
+	video_unregister_device(vdev);
+err_entity:
+	media_entity_cleanup(&vdev->entity);
+	return ret;
+}
+
+void gs101_csis_video_unregister(struct gs101_csis *c)
+{
+	/* stoppt einen laufenden Strom und gibt die Puffer frei */
+	vb2_video_unregister_device(&c->vdev);
+	media_entity_cleanup(&c->vdev.entity);
 }

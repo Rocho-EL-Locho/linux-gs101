@@ -16,6 +16,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
@@ -109,6 +110,17 @@ static void __iomem *gs101_csis_wdma_base(struct gs101_csis *c)
 	return c->dma + DMA_CSIS_WDMA(c->dma_inst);
 }
 
+/* Pufferadresse in alle Plätze und Zeiger übernehmen (UPDT_PTR_EN) */
+static void gs101_csis_dma_load(struct gs101_csis *c, void __iomem *b, dma_addr_t addr)
+{
+	unsigned int i;
+
+	/* Alle Plätze auf den Puffer: ein Platzwechsel schreibt nie nach 0 */
+	for (i = 0; i < DMA_CH_ADDRS; i++)
+		writel(lower_32_bits(addr), b + DMA_CH_ADDR(i));
+	writel(gs101_csis_dma_ctrl(true), b + DMA_CH_CTRL);
+}
+
 static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
 {
 	struct gs101_csis *c = data;
@@ -140,6 +152,20 @@ static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
 	}
 	spin_unlock(&c->cnt_lock);
 
+	if (c->dma_stream) {
+		/*
+		 * Dauerbetrieb (Videoknoten): nach FRAME_END den nächsten Puffer
+		 * laden, die HAL lädt ebenfalls je Bild (ADDR + ctrl). Steht der
+		 * FRAME_START des nächsten Bildes schon mit an, kam das Laden zu
+		 * spät – das Bild geht dann in den bisherigen Puffer.
+		 */
+		if (src & DMA_INT_FRAME_END0)
+			gs101_csis_dma_load(c, b, gs101_csis_video_frame_done(c, c->frame_ts,
+						src & DMA_INT_FRAME_START0));
+		if (src & DMA_INT_FRAME_START0)
+			c->frame_ts = ktime_get_ns();
+		return IRQ_HANDLED;
+	}
 	if (src & DMA_INT_FRAME_END0) {
 		/* Einzelbild: Kanal sofort aus, sonst überschreibt das nächste Bild */
 		writel(gs101_csis_dma_ctrl(false), b + DMA_CH_CTRL);
@@ -148,39 +174,30 @@ static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-/* Aufrufer hält c->lock, Domäne an. Vor dem Sensorstart aufrufen. */
-int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
+/* Fehler- und Bildgrenzen-IRQs für den Dauerbetrieb (ohne LINE_END) */
+#define GS101_CSIS_DMA_STREAM_IRQS	(DMA_INT_FRAME_START0 | DMA_INT_FRAME_END0 | \
+					 BIT(12) | BIT(14) | BIT(15) | BIT(20) | BIT(24))
+
+/* Aufrufer hält c->lock, Domäne an. Kanal einrichten und scharf schalten. */
+static int gs101_csis_dma_program(struct gs101_csis *c, u32 width, u32 height,
+				  dma_addr_t addr)
 {
+	unsigned int inst = READ_ONCE(wdma);	/* einmal lesen (Review K.3 M1) */
 	u32 stride = gs101_csis_dma_stride(width);
 	struct gs101_csis_wr route[2];
 	void __iomem *b;
 	unsigned long flags;
 	int i, n, ret;
 
-	unsigned int inst = READ_ONCE(wdma);	/* einmal lesen (Review K.3 M1) */
-
 	n = gs101_csis_route(route, ARRAY_SIZE(route), c->stream_link,
 			     c->stream_ebuf, inst);
 	if (n < 0)
 		return n;
-	if (!c->buf) {
-		c->buf = dmam_alloc_coherent(c->dev, GS101_CSIS_BUF_SIZE, &c->buf_dma,
-					     GFP_KERNEL);
-		if (!c->buf)
-			return -ENOMEM;
-		c->blob.data = c->buf;
-	}
-	if ((size_t)stride * height > GS101_CSIS_BUF_SIZE)
-		return -EINVAL;
 
 	c->dma_inst = inst;
 	b = gs101_csis_wdma_base(c);
 	for (i = 0; i < ARRAY_SIZE(gs101_csis_dma_dump); i++)
 		c->dma_reset[i] = readl(b + gs101_csis_dma_dump[i]);
-	memset(c->buf, 0, (size_t)stride * height);
-	memset(c->buf + (size_t)stride * height, GS101_CSIS_CANARY,
-	       GS101_CSIS_BUF_SIZE - (size_t)stride * height);
-	c->blob.size = 0;
 	c->frame_stride = stride;
 	c->frame_width = width;
 	c->frame_height = height;
@@ -193,6 +210,7 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 	c->dma_storm = false;
 	spin_unlock_irqrestore(&c->cnt_lock, flags);
 	reinit_completion(&c->dma_done);
+	c->frame_ts = ktime_get_ns();
 
 	/* Grundzustand wie die HAL ohne Bandbreitenvorgabe (csi_wdma.cc) */
 	writel(0, b + DMA_DATA_CTRL);
@@ -206,11 +224,8 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 	writel(DMA_FMT_RAW10, b + DMA_CH_FMT);
 	/* Breite, nicht Zeilen (PN9-Test r133); [29:16] lässt die HAL 0 */
 	writel(width | FIELD_PREP(GENMASK(29, 16), dbg_resol_h), b + DMA_CH_RESOL);
-	/* Alle Plätze auf den Puffer: ein Platzwechsel schreibt nie nach 0 */
-	for (i = 0; i < DMA_CH_ADDRS; i++)
-		writel(lower_32_bits(c->buf_dma), b + DMA_CH_ADDR(i));
 	writel(BIT(0), b + DMA_CH_FCNTSEQ);
-	writel(~0u, b + DMA_INT_MSK);
+	writel(c->dma_stream ? GS101_CSIS_DMA_STREAM_IRQS : ~0u, b + DMA_INT_MSK);
 	writel(~0u, b + DMA_INT_SRC);
 	for (i = 0; i < n; i++)
 		writel(route[i].val, c->sysreg + route[i].off);
@@ -219,9 +234,37 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 			  dev_name(c->dev), c);
 	if (ret)
 		return ret;
-	writel(gs101_csis_dma_ctrl(true), b + DMA_CH_CTRL);
+	gs101_csis_dma_load(c, b, addr);
 	c->dma_armed = true;
 	return 0;
+}
+
+/* Einzelbild in den debugfs-Puffer. Aufrufer hält c->lock, Domäne an. */
+int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
+{
+	size_t fsize = (size_t)gs101_csis_dma_stride(width) * height;
+
+	if (!c->buf) {
+		c->buf = dmam_alloc_coherent(c->dev, GS101_CSIS_BUF_SIZE, &c->buf_dma,
+					     GFP_KERNEL);
+		if (!c->buf)
+			return -ENOMEM;
+		c->blob.data = c->buf;
+	}
+	if (fsize > GS101_CSIS_BUF_SIZE)
+		return -EINVAL;
+	memset(c->buf, 0, fsize);
+	memset(c->buf + fsize, GS101_CSIS_CANARY, GS101_CSIS_BUF_SIZE - fsize);
+	c->blob.size = 0;
+	c->dma_stream = false;
+	return gs101_csis_dma_program(c, width, height, c->buf_dma);
+}
+
+/* Dauerbetrieb in vb2-Puffer ab addr. Aufrufer hält c->lock, Domäne an. */
+int gs101_csis_dma_arm_stream(struct gs101_csis *c, u32 width, u32 height, dma_addr_t addr)
+{
+	c->dma_stream = true;
+	return gs101_csis_dma_program(c, width, height, addr);
 }
 
 /*
@@ -240,6 +283,7 @@ void gs101_csis_dma_disarm(struct gs101_csis *c)
 	msleep(50);					/* > 1 Bild bei 30 fps */
 	free_irq(c->irq_dma[c->dma_inst], c);
 	c->dma_armed = false;
+	c->dma_stream = false;
 }
 
 /*

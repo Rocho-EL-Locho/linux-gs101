@@ -108,10 +108,11 @@
 		dovdd-supply = <&cam_dovdd>;
 		orientation = <0>;	/* Frontkamera (libcamera: Location) */
 		/*
-		 * Android SENSOR_ORIENTATION 270 (Uhrzeigersinn); libcamera/V4L2
-		 * zählen gegen den Uhrzeigersinn: (360 - 270) = 90.
+		 * Android SENSOR_ORIENTATION 270. Gerätetest (Snapshot, K.4):
+		 * rotation 0 war um 90° verdreht, 90 um 180° → 270 (Fehler
+		 * linear in rotation, beide Vorzeichen ergeben 270).
 		 */
-		rotation = <90>;
+		rotation = <270>;
 		/* MCLK-Pad wird am hsi2c_2-Controller gemuxt (s.o.) */
 
 		port {

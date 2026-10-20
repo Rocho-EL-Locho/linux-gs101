@@ -30,7 +30,34 @@ static unsigned int lanes;
 module_param(lanes, uint, 0644);
 MODULE_PARM_DESC(lanes, "MIPI-Lanes (0 = aus dem DT, sonst 4)");
 
+/* Versuchsschalter für die Fehlersuche (K.2), Vorgabe = Normalbetrieb */
+static unsigned int pixel_mode = CSIS_PIXEL_MODE_DUAL;
+module_param(pixel_mode, uint, 0644);
+MODULE_PARM_DESC(pixel_mode, "ISP_CONFIG PIXEL_MODE (0 einfach, 1 dual, 2 quad)");
+static unsigned int hresol, vresol;
+module_param(hresol, uint, 0644);
+MODULE_PARM_DESC(hresol, "ISP_RESOL Breite (0 = Sensorformat)");
+module_param(vresol, uint, 0644);
+MODULE_PARM_DESC(vresol, "ISP_RESOL Höhe (0 = Sensorformat)");
+
 #define GS101_CSIS_STORM_IRQS	10000	/* je Sekunde */
+
+/* Bitnamen nach Googles csi.h (gs101) */
+static const char * const gs101_csis_int0_name[32] = {
+	[0] = "ERR_ID", [1] = "ERR_CRC", [2] = "ERR_ECC", [3] = "ERR_WRONG_CONFIG",
+	[4] = "ERR_OVER", [5] = "ERR_CRC_PH", [6] = "MAL_CRC",
+	[12] = "RX_INVALID_CODE_HS_LANE0", [13] = "RX_INVALID_CODE_HS_LANE1",
+	[14] = "RX_INVALID_CODE_HS_LANE2", [15] = "RX_INVALID_CODE_HS_LANE3",
+	[16] = "ERR_SOT_HS_LANE0", [17] = "ERR_SOT_HS_LANE1",
+	[18] = "ERR_SOT_HS_LANE2", [19] = "ERR_SOT_HS_LANE3",
+	[20] = "ERR_SOT_SYNC_HS_LANE0", [21] = "ERR_SOT_SYNC_HS_LANE1",
+	[22] = "ERR_SOT_SYNC_HS_LANE2", [23] = "ERR_SOT_SYNC_HS_LANE3",
+};
+
+static const char * const gs101_csis_int1_name[32] = {
+	[0] = "LINE_END", [1] = "FRAME_END", [2] = "FRAME_START", [3] = "ERR_LOST_FE",
+	[4] = "ERR_LOST_FS", [5] = "HRESOL_MISMATCH", [6] = "VRESOL_MISMATCH",
+};
 
 /* PHY-Fenster je Link im CSIS-PHY-Block (HAL m1_dphy_sNc_gnr_con0) */
 static const u16 gs101_csis_phy_off[GS101_CSIS_LINKS] = {
@@ -73,21 +100,25 @@ static irqreturn_t gs101_csis_irq(int irq, void *data)
 {
 	struct gs101_csis *c = data;
 	void __iomem *base = c->link[c->stream_link];
+	u32 src0, src1, fs, fe;
 	unsigned long bits;
-	u32 src0, src1;
 	unsigned int b;
 
 	src0 = readl(base + CSIS_INT_SRC0);
 	src1 = readl(base + CSIS_INT_SRC1);
-	if (!src0 && !src1)
+	fs = readl(base + CSIS_FS_INT_SRC);
+	fe = readl(base + CSIS_FE_INT_SRC);
+	if (!src0 && !src1 && !fs && !fe)
 		return IRQ_NONE;
-	writel(src0, base + CSIS_INT_SRC0);		/* W1C wie v5.2 */
+	writel(src0, base + CSIS_INT_SRC0);		/* W1C */
 	writel(src1, base + CSIS_INT_SRC1);
+	writel(fs, base + CSIS_FS_INT_SRC);
+	writel(fe, base + CSIS_FE_INT_SRC);
 
 	spin_lock(&c->cnt_lock);
 	c->irqs++;
-	c->fs += hweight32(src0 & CSIS_INT0_FRAMESTART);
-	c->fe += hweight32(src0 & CSIS_INT0_FRAMEEND);
+	c->fs += fs & BIT(0);				/* Kanal 0 */
+	c->fe += fe & BIT(0);
 	bits = src0;
 	for_each_set_bit(b, &bits, 32)
 		c->src0_bits[b]++;
@@ -99,9 +130,9 @@ static irqreturn_t gs101_csis_irq(int irq, void *data)
 		c->win_irqs = 0;
 	}
 	if (++c->win_irqs > GS101_CSIS_STORM_IRQS && !c->storm) {
-		/* Fehlerflut: nur noch Bildanfang/-ende melden */
+		/* Fehlerflut: nur noch Bildanfang/-ende (eigene Register) melden */
 		c->storm = true;
-		writel(CSIS_INT0_FRAMESTART | CSIS_INT0_FRAMEEND, base + CSIS_INT_MSK0);
+		writel(0, base + CSIS_INT_MSK0);
 		writel(0, base + CSIS_INT_MSK1);
 	}
 	spin_unlock(&c->cnt_lock);
@@ -140,10 +171,10 @@ void gs101_csis_show_counters(struct gs101_csis *c, struct seq_file *s)
 		   c->storm ? " (Sturm: Fehlermasken aus)" : "");
 	for (b = 0; b < 32; b++)
 		if (c->src0_bits[b])
-			seq_printf(s, "INT_SRC0 Bit %2u: %llu\n", b, c->src0_bits[b]);
+			seq_printf(s, "INT0 %-26s %llu\n", gs101_csis_int0_name[b] ?: "?", c->src0_bits[b]);
 	for (b = 0; b < 32; b++)
 		if (c->src1_bits[b])
-			seq_printf(s, "INT_SRC1 Bit %2u: %llu\n", b, c->src1_bits[b]);
+			seq_printf(s, "INT1 %-26s %llu\n", gs101_csis_int1_name[b] ?: "?", c->src1_bits[b]);
 	spin_unlock_irqrestore(&c->cnt_lock, flags);
 	if (gs101_csis_powered(c)) {
 		base = c->link[c->stream_link];
@@ -179,6 +210,8 @@ static void gs101_csis_hw_stop(struct gs101_csis *c)
 	writel(gs101_csis_phy_cmn_ctrl(c->stream_lanes, false), base + CSIS_PHY_CMN_CTRL);
 	writel(0, base + CSIS_INT_MSK0);
 	writel(0, base + CSIS_INT_MSK1);
+	writel(0, base + CSIS_FS_INT_MSK);
+	writel(0, base + CSIS_FE_INT_MSK);
 	writel(readl(c->sysreg + SYSREG_CSIS_PHY_RESET) & ~rst,
 	       c->sysreg + SYSREG_CSIS_PHY_RESET);
 	regmap_update_bits(c->pmu, GS101_PMU_PHY_CTRL_MIPI_CSIS,
@@ -194,6 +227,7 @@ static int gs101_csis_stream_on(struct gs101_csis *c)
 	void __iomem *base;
 	struct media_pad *src;
 	s64 freq;
+	u32 cfg;
 	int n, ret;
 
 	if (!c->sensor)
@@ -242,12 +276,18 @@ static int gs101_csis_stream_on(struct gs101_csis *c)
 		dev_err(c->dev, "Link %u: SW-Reset hängt\n", c->stream_link);
 		goto err_hw;
 	}
-	writel(gs101_csis_isp_config(readl(base + CSIS_ISP_CONFIG_CH(0)), 0,
-				     CSIS_DATAFORMAT_RAW10), base + CSIS_ISP_CONFIG_CH(0));
-	writel(gs101_csis_isp_resol(fmt.format.width, fmt.format.height),
+	cfg = gs101_csis_isp_config(readl(base + CSIS_ISP_CONFIG_CH(0)), 0,
+				    CSIS_DATAFORMAT_RAW10);
+	cfg = (cfg & ~CSIS_ISP_CONFIG_PIXEL_MODE) |
+	      FIELD_PREP(CSIS_ISP_CONFIG_PIXEL_MODE, pixel_mode);
+	writel(cfg, base + CSIS_ISP_CONFIG_CH(0));
+	writel(gs101_csis_isp_resol(hresol ?: fmt.format.width, vresol ?: fmt.format.height),
 	       base + CSIS_ISP_RESOL_CH(0));
-	writel(~0u, base + CSIS_INT_MSK0);
-	writel(~0u, base + CSIS_INT_MSK1);
+	writel(CSIS_INT0_ERRORS, base + CSIS_INT_MSK0);
+	writel(CSIS_INT1_ERRORS | CSIS_INT1_FRAME_START | CSIS_INT1_FRAME_END,
+	       base + CSIS_INT_MSK1);
+	writel(BIT(0), base + CSIS_FS_INT_MSK);
+	writel(BIT(0), base + CSIS_FE_INT_MSK);
 	writel(gs101_csis_phy_cmn_ctrl(c->stream_lanes, true), base + CSIS_PHY_CMN_CTRL);
 	writel(gs101_csis_cmn_ctrl(readl(base + CSIS_CMN_CTRL), c->stream_lanes, true),
 	       base + CSIS_CMN_CTRL);

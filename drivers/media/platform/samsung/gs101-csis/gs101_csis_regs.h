@@ -24,12 +24,24 @@
 #define  CSIS_CMN_CTRL_UPDATE_SHADOW	GENMASK(19, 16)
 #define  CSIS_CMN_CTRL_PHY_SEL		BIT(21)		/* 0 = D-PHY */
 #define CSIS_UPD_SDW			0x000c		/* gs101, nicht in v5.2 */
-#define CSIS_INT_MSK0			0x0010		/* v5.2; in der HAL nicht gelistet */
-#define CSIS_INT_SRC0			0x0014
-#define  CSIS_INT0_FRAMESTART		GENMASK(27, 24)	/* v5.2, je Kanal ein Bit */
-#define  CSIS_INT0_FRAMEEND		GENMASK(23, 20)
+/*
+ * Interrupts (gs101, CSIS v5.4): Bitlage aus Androids DT (csi-event-info,
+ * vendor_boot) und Googles dt-bindings/lwis/platform/gs101/csi.h – weicht
+ * von v5.2 ab. Quelle W1C, Maske 1 = Interrupt an.
+ */
+#define CSIS_INT_MSK0			0x0010
+#define CSIS_INT_SRC0			0x0014		/* Fehler: Bits siehe gs101_csis_int0_name */
+#define  CSIS_INT0_ERRORS		(GENMASK(6, 0) | GENMASK(23, 12))
 #define CSIS_INT_MSK1			0x0018
 #define CSIS_INT_SRC1			0x001c
+#define  CSIS_INT1_LINE_END		BIT(0)
+#define  CSIS_INT1_FRAME_END		BIT(1)
+#define  CSIS_INT1_FRAME_START		BIT(2)
+#define  CSIS_INT1_ERRORS		GENMASK(6, 3)	/* LOST_FE/FS, H/VRESOL_MISMATCH */
+#define CSIS_FS_INT_MSK			0x0020		/* Bit n = Frame-Start Kanal n */
+#define CSIS_FS_INT_SRC			0x0024
+#define CSIS_FE_INT_MSK			0x0028		/* Bit n = Frame-Ende Kanal n */
+#define CSIS_FE_INT_SRC			0x002c
 #define CSIS_ISP_CONFIG_CH(n)		(0x0040 + (n) * 0x10)
 #define  CSIS_ISP_CONFIG_VC		GENMASK(1, 0)
 #define  CSIS_ISP_CONFIG_DATAFORMAT	GENMASK(7, 2)

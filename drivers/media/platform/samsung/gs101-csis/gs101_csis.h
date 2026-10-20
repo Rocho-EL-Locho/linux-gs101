@@ -34,6 +34,9 @@ struct gs101_csis {
 	void __iomem *ebuf;			/* CSIS-EBUF, 0x100 (K.3) */
 	void __iomem *dma;			/* CSIS-DMA, 0x10000 (K.3) */
 	void __iomem *cmu;			/* CMU_CSIS, 0x2000 (K.3) */
+	void __iomem *sysmmu;			/* SYSMMU_CSIS0, nur lesen */
+	void __iomem *s2mpu;			/* S2MPU_CSIS0, nur lesen */
+	u32 mmu_snap[15];			/* nach der Aufnahme gelesen */
 	u32 cmu_mux_seen;			/* BUS_USER beim letzten Einschalten */
 	struct regmap *pmu;			/* PHY-Isolation über SMC */
 	struct clk *bus_clk;			/* CMU_TOP CSIS_BUS */
@@ -105,6 +108,7 @@ void gs101_csis_detach_sensor(struct gs101_csis *c);
 /* gs101_csis_dma.c – Aufrufer hält c->lock */
 int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height);
 void gs101_csis_dma_disarm(struct gs101_csis *c);
+void gs101_csis_mmu_snapshot(struct gs101_csis *c);
 void gs101_csis_show_dma_counters(struct gs101_csis *c, struct seq_file *s);
 
 #endif /* __GS101_CSIS_H__ */

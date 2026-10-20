@@ -51,6 +51,38 @@ static const u16 gs101_csis_dma_dump[] = {
 static_assert(ARRAY_SIZE(gs101_csis_dma_dump) ==
 	      ARRAY_SIZE(((struct gs101_csis *)0)->dma_reset));
 
+/*
+ * SysMMU/S2MPU der CSIS (beide in pd_csis): nur Register, die auch Androids
+ * Fehlerbehandlung liest (samsung-iommu-fault.c, s2mpu). S2MPU-STATUS
+ * (+0x68) nie lesen – hängte bei HSI2 das Gerät auf (C.1).
+ */
+static const struct {
+	bool s2mpu;
+	u16 off;
+	const char *name;
+} gs101_csis_mmu_regs[] = {
+	{ false, 0x0000, "MMU_CTRL" }, { false, 0x0004, "MMU_CFG" },
+	{ false, 0x0008, "MMU_STATUS" }, { false, 0x0034, "MMU_VERSION" },
+	{ false, 0x0060, "MMU_INT_STATUS" }, { false, 0x8000, "MMU_CTRL_VM0" },
+	{ false, 0x8004, "MMU_CFG_VM0" }, { false, 0x1000, "MMU_FAULT_VA0" },
+	{ false, 0x1004, "MMU_FAULT_INFO0" },
+	{ true, 0x0000, "S2MPU_CTRL0" }, { true, 0x0004, "S2MPU_CTRL1" },
+	{ true, 0x0010, "S2MPU_CFG" }, { true, 0x2000, "S2MPU_FAULT_STATUS" },
+	{ true, 0x2004, "S2MPU_FAULT_PA0" }, { true, 0x2010, "S2MPU_FAULT_INFO0" },
+};
+static_assert(ARRAY_SIZE(gs101_csis_mmu_regs) ==
+	      ARRAY_SIZE(((struct gs101_csis *)0)->mmu_snap));
+
+/* Aufrufer hält c->lock, Domäne an */
+void gs101_csis_mmu_snapshot(struct gs101_csis *c)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(gs101_csis_mmu_regs); i++)
+		c->mmu_snap[i] = readl((gs101_csis_mmu_regs[i].s2mpu ? c->s2mpu : c->sysmmu) +
+				       gs101_csis_mmu_regs[i].off);
+}
+
 static void __iomem *gs101_csis_wdma_base(struct gs101_csis *c)
 {
 	return c->dma + DMA_CSIS_WDMA(c->dma_inst);
@@ -195,6 +227,10 @@ void gs101_csis_show_dma_counters(struct gs101_csis *c, struct seq_file *s)
 	seq_puts(s, "Reset-Werte:");
 	for (n = 0; n < ARRAY_SIZE(gs101_csis_dma_dump); n++)
 		seq_printf(s, " +0x%03x=0x%08x", gs101_csis_dma_dump[n], c->dma_reset[n]);
+	seq_putc(s, '\n');
+	seq_puts(s, "Nach der Aufnahme:");
+	for (n = 0; n < ARRAY_SIZE(gs101_csis_mmu_regs); n++)
+		seq_printf(s, " %s=0x%08x", gs101_csis_mmu_regs[n].name, c->mmu_snap[n]);
 	seq_putc(s, '\n');
 	spin_lock_irqsave(&c->cnt_lock, flags);
 	seq_printf(s, "DMA-IRQs %llu%s\n", c->dma_irqs,

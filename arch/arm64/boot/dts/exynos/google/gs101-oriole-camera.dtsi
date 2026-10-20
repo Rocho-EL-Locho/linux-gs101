@@ -133,10 +133,12 @@
 		      <0x1a4a0000 0x1000>, <0x1a4b0000 0x1000>,
 		      <0x1a4f0000 0x10000>, <0x1a420000 0x1000>,
 		      <0x1a4c0000 0x100>, <0x1a4d0000 0x10000>,
-		      <0x1a400000 0x2000>;
+		      <0x1a400000 0x2000>,
+		      <0x1a510000 0x10000>, <0x1a520000 0x3000>;
 		reg-names = "link0", "link1", "link2", "link3",
 			    "link4", "link5", "link6", "link7",
-			    "phy", "sysreg", "ebuf", "dma", "cmu";
+			    "phy", "sysreg", "ebuf", "dma", "cmu",
+			    "sysmmu", "s2mpu";	/* nur gelesen (Diagnose K.3) */
 		interrupts = <GIC_SPI 294 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 295 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 296 IRQ_TYPE_LEVEL_HIGH 0>,

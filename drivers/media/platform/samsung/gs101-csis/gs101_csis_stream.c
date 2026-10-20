@@ -511,6 +511,7 @@ int gs101_csis_capture(struct gs101_csis *c)
 	if (ret)
 		goto out;
 	left = wait_for_completion_timeout(&c->dma_done, HZ);
+	gs101_csis_mmu_snapshot(c);			/* vor dem Abschalten */
 	gs101_csis_stream_off(c);
 	/* Auch ein abgebrochenes Bild lesbar lassen (Diagnose), DMA steht jetzt */
 	c->frame_complete = left;

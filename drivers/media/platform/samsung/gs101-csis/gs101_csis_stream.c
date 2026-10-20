@@ -12,6 +12,7 @@
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/math64.h>
 #include <linux/module.h>
@@ -320,10 +321,31 @@ err_power:
 	return ret;
 }
 
+/*
+ * Der Sensor beendet nach dem Stopp noch das laufende Bild und bleibt so
+ * lange in HS. Startet der Empfänger in diesem Fenster neu, verpasst er
+ * den LP-11 -> HS-Übergang und synchronisiert nie (Gerätetest K.2: ohne
+ * Pause scheiterte fast jeder zweite Start). Daher warten, bis Takt und
+ * alle benutzten Datenlanes im Stop-State sind.
+ */
+static void gs101_csis_wait_lp11(struct gs101_csis *c)
+{
+	void __iomem *base = c->link[c->stream_link];
+	u32 want = CSIS_PHY_STATUS_STOP_CLK |
+		   FIELD_PREP(CSIS_PHY_STATUS_STOP_DAT, (1 << c->stream_lanes) - 1);
+	u32 st;
+
+	if (readl_poll_timeout(base + CSIS_PHY_STATUS, st, (st & want) == want,
+			       1000, 200000))
+		dev_warn(c->dev, "Link %u: Sensor nicht in LP-11 (PHY_STATUS 0x%08x)\n",
+			 c->stream_link, st);
+}
+
 static void gs101_csis_stream_off(struct gs101_csis *c)
 {
 	if (c->sensor)
 		v4l2_subdev_call(c->sensor, video, s_stream, 0);
+	gs101_csis_wait_lp11(c);
 	free_irq(c->irq[c->stream_link], c);
 	gs101_csis_hw_stop(c);
 	gs101_csis_power(c, false);

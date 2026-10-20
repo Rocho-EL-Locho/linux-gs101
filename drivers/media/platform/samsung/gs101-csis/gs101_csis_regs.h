@@ -103,10 +103,14 @@
 #define DMA_CH_CTRL			0x0000
 #define  DMA_CH_CTRL_ENABLE		BIT(0)
 #define  DMA_CH_CTRL_UPDT_PTR_EN	BIT(1)
+#define  DMA_CH_CTRL_UPDT_FRAMEPTR	GENMASK(6, 2)
+#define  DMA_CH_CTRL_UPDT_SKIPPTR	GENMASK(11, 7)	/* HAL bei einem Puffer: 0x1f */
 #define DMA_CH_FMT			0x0004		/* [4:0] Datentyp, RAW10 = 7 */
 #define  DMA_FMT_RAW10			7
 #define DMA_CH_SKIP			0x0008
-#define DMA_CH_SKIP_SEQ			0x000c
+#define  DMA_CH_SKIP_EN			BIT(31)
+#define DMA_CH_SKIP_SEQ			0x000c		/* Puffermaske, 16-Bit-Hälften getauscht */
+#define  DMA_CH_SKIP_SEQ_ONE		0x00010000	/* HAL bei einem Puffer */
 #define DMA_CH_ADDR(n)			(0x0010 + (n) * 4)	/* ADDR1..32 */
 #define DMA_CH_ADDRS			32
 #define DMA_CH_RESOL			0x00a4		/* [14:0] Zeilen */

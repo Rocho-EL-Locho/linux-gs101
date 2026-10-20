@@ -102,12 +102,16 @@ static void dcphy_0504_vier_lanes(struct kunit *test)
 	}
 }
 
-/* DMA (REA K.3): Stride = RAW10-Bytes je Zeile, auf 16 Byte; CTRL ENABLE|UPDT_PTR_EN */
+/*
+ * DMA (REA K.3): Stride = RAW10-Bytes je Zeile, auf 16 Byte; CTRL wie die HAL
+ * für einen Puffer (csi_wdma.cc): ENABLE|UPDT_PTR_EN, UPDT_FRAMEPTR [6:2] = 0,
+ * UPDT_SKIPPTR [11:7] = 0x1f.
+ */
 static void dma_werte(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, gs101_csis_dma_stride(3280), 4112);
 	KUNIT_EXPECT_EQ(test, gs101_csis_dma_stride(1640), 2064);
-	KUNIT_EXPECT_EQ(test, gs101_csis_dma_ctrl(true), 0x3);
+	KUNIT_EXPECT_EQ(test, gs101_csis_dma_ctrl(true), 0xf83);
 	KUNIT_EXPECT_EQ(test, gs101_csis_dma_ctrl(false), 0x0);
 }
 

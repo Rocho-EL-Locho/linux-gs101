@@ -123,7 +123,11 @@ u32 gs101_csis_dma_stride(u32 width)
 
 u32 gs101_csis_dma_ctrl(bool enable)
 {
-	return enable ? (DMA_CH_CTRL_ENABLE | DMA_CH_CTRL_UPDT_PTR_EN) : 0;
+	if (!enable)
+		return 0;
+	return DMA_CH_CTRL_ENABLE | DMA_CH_CTRL_UPDT_PTR_EN |
+	       FIELD_PREP(DMA_CH_CTRL_UPDT_FRAMEPTR, 0) |
+	       FIELD_PREP(DMA_CH_CTRL_UPDT_SKIPPTR, 0x1f);
 }
 
 u32 gs101_csis_phy_cmn_ctrl(unsigned int lanes, bool on)

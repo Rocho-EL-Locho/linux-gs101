@@ -173,8 +173,9 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 	for (i = 0; i < 3; i++)
 		writel(0, b + DMA_BW_LIMIT(i));
 	writel(stride, b + DMA_CH_STRIDE);
-	writel(0, b + DMA_CH_SKIP);
-	writel(0, b + DMA_CH_SKIP_SEQ);
+	/* skip/skip_seq wie die HAL für einen Puffer (csi_wdma.cc) */
+	writel(DMA_CH_SKIP_EN, b + DMA_CH_SKIP);
+	writel(DMA_CH_SKIP_SEQ_ONE, b + DMA_CH_SKIP_SEQ);
 	writel(DMA_FMT_RAW10, b + DMA_CH_FMT);
 	writel(height, b + DMA_CH_RESOL);
 	/* Alle Plätze auf den Puffer: ein Platzwechsel schreibt nie nach 0 */

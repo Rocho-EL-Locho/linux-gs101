@@ -145,7 +145,9 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 	writel(0, b + DMA_CH_SKIP_SEQ);
 	writel(DMA_FMT_RAW10, b + DMA_CH_FMT);
 	writel(height, b + DMA_CH_RESOL);
-	writel(lower_32_bits(c->buf_dma), b + DMA_CH_ADDR(0));
+	/* Alle Plätze auf den Puffer: ein Platzwechsel schreibt nie nach 0 */
+	for (i = 0; i < DMA_CH_ADDRS; i++)
+		writel(lower_32_bits(c->buf_dma), b + DMA_CH_ADDR(i));
 	writel(BIT(0), b + DMA_CH_FCNTSEQ);
 	writel(~0u, b + DMA_INT_MSK);
 	writel(~0u, b + DMA_INT_SRC);
@@ -185,10 +187,11 @@ void gs101_csis_show_dma_counters(struct gs101_csis *c, struct seq_file *s)
 	unsigned int n;
 
 	mutex_lock(&c->lock);
-	seq_printf(s, "Link %u -> EBUF %u -> WDMA %u, Puffer %pad, %ux%u, Stride %u, Bild %zu Byte%s\n",
+	seq_printf(s, "Link %u -> EBUF %u -> WDMA %u, Puffer %pad, %ux%u, Stride %u, Bild %zu Byte%s%s\n",
 		   c->stream_link, c->stream_ebuf, c->dma_inst, &c->buf_dma,
-		   c->frame_width, c->frame_height,
-		   c->frame_stride, c->blob.size, c->dma_armed ? ", scharf" : "");
+		   c->frame_width, c->frame_height, c->frame_stride, c->blob.size,
+		   c->blob.size && !c->frame_complete ? " (unvollständig)" : "",
+		   c->dma_armed ? ", scharf" : "");
 	seq_puts(s, "Reset-Werte:");
 	for (n = 0; n < ARRAY_SIZE(gs101_csis_dma_dump); n++)
 		seq_printf(s, " +0x%03x=0x%08x", gs101_csis_dma_dump[n], c->dma_reset[n]);

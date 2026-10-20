@@ -108,6 +108,7 @@
 #define DMA_CH_SKIP			0x0008
 #define DMA_CH_SKIP_SEQ			0x000c
 #define DMA_CH_ADDR(n)			(0x0010 + (n) * 4)	/* ADDR1..32 */
+#define DMA_CH_ADDRS			32
 #define DMA_CH_RESOL			0x00a4		/* [14:0] Zeilen */
 #define DMA_CH_STRIDE			0x00a8
 #define DMA_CH_FCNTSEQ			0x00b0		/* Bit n = Puffer n gültig */

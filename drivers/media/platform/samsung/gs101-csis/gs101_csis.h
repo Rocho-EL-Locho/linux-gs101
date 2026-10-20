@@ -78,7 +78,7 @@ struct gs101_csis {
 	dma_addr_t buf_dma;
 	struct debugfs_blob_wrapper blob;	/* debugfs „frame" */
 	struct completion dma_done;
-	bool capture_req, dma_armed, dma_storm;
+	bool capture_req, dma_armed, dma_storm, frame_complete;
 	unsigned int dma_inst;
 	u32 frame_stride, frame_width, frame_height;
 	u64 dma_irqs, dma_bits[32];

@@ -511,9 +511,10 @@ int gs101_csis_capture(struct gs101_csis *c)
 	if (ret)
 		goto out;
 	left = wait_for_completion_timeout(&c->dma_done, HZ);
-	if (left)
-		c->blob.size = (size_t)c->frame_stride * c->frame_height;
 	gs101_csis_stream_off(c);
+	/* Auch ein abgebrochenes Bild lesbar lassen (Diagnose), DMA steht jetzt */
+	c->frame_complete = left;
+	c->blob.size = (size_t)c->frame_stride * c->frame_height;
 	ret = left ? 0 : -ETIMEDOUT;
 	dev_info(c->dev, "Aufnahme WDMA %u: %s\n", c->dma_inst,
 		 left ? "Bild fertig" : "kein FRAME_END der DMA");

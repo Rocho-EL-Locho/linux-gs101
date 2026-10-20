@@ -148,7 +148,8 @@ static void wr(struct gs101_csis_wr_list *l, u8 region, u16 off, u32 mask, u32 v
 
 /*
  * DC-PHY im D-PHY-Modus, Takt-Lane am Fensteranfang, Daten-Lanes bei
- * +0x100 * i (Googles 0504_0000). Für 4 Lanes auf den Links 2/4/6 ist das
+ * +0x100 * i (Googles 0504_0000, ergänzt um die Werte der Kamera-HAL,
+ * csi_context.cc FUN_01035a10, REA K.3). Für 4 Lanes auf den Links 2/4/6 ist das
  * Fenster das Paar ab der geraden Hälfte. Rückgabe: Anzahl Schritte oder
  * -ENOSPC, wenn max zu klein ist.
  */
@@ -179,22 +180,35 @@ int gs101_csis_dcphy_seq(struct gs101_csis_wr *out, int max, unsigned int lanes,
 	wr(&l, GS101_CSIS_RG_BIAS, 0x0000, 0, 0x10);			/* M_BIAS_CON0 */
 	wr(&l, GS101_CSIS_RG_BIAS, 0x0004, 0, 0x110);			/* M_BIAS_CON1 */
 	wr(&l, GS101_CSIS_RG_BIAS, 0x0008, 0, 0x3223);			/* M_BIAS_CON2 */
+	wr(&l, GS101_CSIS_RG_BIAS, 0x000c, 0, 0);			/* M_BIAS_CON3 */
+	wr(&l, GS101_CSIS_RG_BIAS, 0x0010, 0, 0x200);			/* M_BIAS_CON4 */
 
 	/* Takt-Lane */
 	wr(&l, GS101_CSIS_RG_PHY, 0x0004, 0, 0x1450);			/* SC_GNR_CON1 */
+	wr(&l, GS101_CSIS_RG_PHY, 0x0008, 0, 0x9);			/* SC_ANA_CON0 */
+	wr(&l, GS101_CSIS_RG_PHY, 0x000c, 0, 0xea40);			/* SC_ANA_CON1 */
 	wr(&l, GS101_CSIS_RG_PHY, 0x0010, 0, 0x2);			/* SC_ANA_CON2 */
-	wr(&l, GS101_CSIS_RG_PHY, 0x0014, 0, 0x600);			/* SC_ANA_CON3 */
+	wr(&l, GS101_CSIS_RG_PHY, 0x0014, 0, 0x8600);			/* SC_ANA_CON3 */
+	wr(&l, GS101_CSIS_RG_PHY, 0x0018, 0, 0x4000);			/* SC_ANA_CON4 */
+	wr(&l, GS101_CSIS_RG_PHY, 0x001c, 0, 0);			/* SC_ANA_CON5 */
 	wr(&l, GS101_CSIS_RG_PHY, 0x0030, 0, 0x301);			/* SC_TIME_CON0 */
+	wr(&l, GS101_CSIS_RG_PHY, 0x0040, 0, 0x1);			/* SC_DATA_CON0 */
 	wr(&l, GS101_CSIS_RG_PHY, 0x0000, 0, 0x1);			/* SC_GNR_CON0: an */
 
 	/* Daten-Lanes */
 	for (i = 1; i <= lanes; i++) {
 		u16 b = i * 0x100;
 
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x00, 0, 0);		/* SD_GNR_CON0: aus */
 		wr(&l, GS101_CSIS_RG_PHY, b + 0x04, 0, 0x1450);		/* SD_GNR_CON1 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x08, 0, 0x9);		/* SD_ANA_CON0 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x0c, 0, 0xea40);		/* SD_ANA_CON1 */
 		wr(&l, GS101_CSIS_RG_PHY, b + 0x10, 0, 0x2);		/* SD_ANA_CON2 */
 		wr(&l, GS101_CSIS_RG_PHY, b + 0x10, 0x300, skew_delay_sel << 8);
-		wr(&l, GS101_CSIS_RG_PHY, b + 0x14, 0, 0x600);		/* SD_ANA_CON3 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x14, 0, 0x8600);		/* SD_ANA_CON3 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x18, 0, 0x4000);		/* SD_ANA_CON4 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x1c, 0, 0);		/* SD_ANA_CON5 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x20, 0, 0);		/* SD_ANA_CON6 */
 		wr(&l, GS101_CSIS_RG_PHY, b + 0x24, 0, 0x40);		/* SD_ANA_CON7 */
 		wr(&l, GS101_CSIS_RG_PHY, b + 0x30, 0xff, settle);	/* SD_TIME_CON0 */
 		wr(&l, GS101_CSIS_RG_PHY, b + 0x30, 0x100, settle_clk_sel << 8);

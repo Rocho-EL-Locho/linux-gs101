@@ -27,7 +27,7 @@ struct gs101_csis_wr {
 	u32 val;
 };
 
-#define GS101_CSIS_DCPHY_MAX_WR	64
+#define GS101_CSIS_DCPHY_MAX_WR	96
 
 u32 gs101_csis_settle(u32 mbps, u32 settle_override);
 u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool enable);

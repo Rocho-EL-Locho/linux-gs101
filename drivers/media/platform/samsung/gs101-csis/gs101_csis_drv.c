@@ -17,6 +17,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/suspend.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
@@ -314,6 +315,22 @@ static void gs101_csis_media_cleanup(struct gs101_csis *c)
 	media_device_cleanup(&c->mdev);
 }
 
+/*
+ * Vor dem System-Suspend den Stream beenden: PM_SUSPEND_PREPARE kommt vor
+ * dem Einfrieren und vor allen Geräte-Suspends, der Sensor ist dann noch
+ * ansprechbar (Muster wie der GPS-PM-Notifier). Kein automatisches
+ * Wiederaufnehmen in K.2.
+ */
+static int gs101_csis_pm_notify(struct notifier_block *nb, unsigned long action,
+				void *data)
+{
+	struct gs101_csis *c = container_of(nb, struct gs101_csis, pm_nb);
+
+	if (action == PM_SUSPEND_PREPARE || action == PM_HIBERNATION_PREPARE)
+		gs101_csis_stream(c, false);
+	return NOTIFY_DONE;
+}
+
 static int gs101_csis_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -370,6 +387,13 @@ static int gs101_csis_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "V4L2/Media\n");
 
+	c->pm_nb.notifier_call = gs101_csis_pm_notify;
+	ret = register_pm_notifier(&c->pm_nb);
+	if (ret) {
+		gs101_csis_media_cleanup(c);
+		return dev_err_probe(dev, ret, "PM-Notifier\n");
+	}
+
 	c->dbg = debugfs_create_dir("gs101-csis", NULL);
 	debugfs_create_file("status", 0400, c->dbg, c, &gs101_csis_status_fops);
 	debugfs_create_file("power", 0200, c->dbg, c, &gs101_csis_power_fops);
@@ -388,6 +412,7 @@ static void gs101_csis_remove(struct platform_device *pdev)
 {
 	struct gs101_csis *c = platform_get_drvdata(pdev);
 
+	unregister_pm_notifier(&c->pm_nb);
 	gs101_csis_stream(c, false);
 	debugfs_remove_recursive(c->dbg);
 	gs101_csis_media_cleanup(c);

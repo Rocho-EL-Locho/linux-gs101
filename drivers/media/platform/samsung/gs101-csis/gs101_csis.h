@@ -8,6 +8,7 @@
 #define __GS101_CSIS_H__
 
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <media/media-device.h>
@@ -60,6 +61,8 @@ struct gs101_csis {
 	unsigned long win_start;		/* Sturmerkennung: Fenster 1 s */
 	u32 win_irqs;
 	bool storm;
+
+	struct notifier_block pm_nb;		/* Stream vor System-Suspend stoppen */
 };
 
 int gs101_csis_power(struct gs101_csis *c, bool on);

@@ -147,6 +147,8 @@
 		clocks = <&cmu_top CLK_GOUT_CMU_CSIS_BUS>;
 		clock-names = "bus";
 		samsung,pmu-syscon = <&pmu_system_controller>;
+		/* Frontsensor IMX355 hängt an Link 4 (Link-Suche K.2, 2026-10-20) */
+		google,csis-link = <4>;
 
 		port {
 			csis_in: endpoint {

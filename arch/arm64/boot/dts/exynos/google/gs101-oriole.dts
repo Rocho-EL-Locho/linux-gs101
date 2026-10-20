@@ -44,6 +44,15 @@
 				regulator-name = "nfc";
 				regulator-min-microvolt = <1600000>;
 				regulator-max-microvolt = <1950000>;
+				/*
+				 * Lokal (Kamera K.1r): wie Android (L31M_DISP_VDDI,
+				 * regulator-always-on). Der NFC-Chip st21nfc hängt am
+				 * selben Bus hsi2c_7 wie der Kamera-PMIC SLG51000;
+				 * schaltet der Regler-Kern die Schiene nach 30 s als
+				 * unbenutzt ab, belastet der stromlose Chip den Bus und
+				 * SLG51000-Zugriffe laufen in Timeouts.
+				 */
+				regulator-always-on;
 			};
 		};
 	};

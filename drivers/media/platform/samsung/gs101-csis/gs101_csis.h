@@ -72,5 +72,6 @@ extern unsigned int gs101_csis_link_param;
 int gs101_csis_stream(struct gs101_csis *c, bool on);	/* nimmt c->lock */
 void gs101_csis_reset_counters(struct gs101_csis *c);
 void gs101_csis_show_counters(struct gs101_csis *c, struct seq_file *s);
+int gs101_csis_reg_write(struct gs101_csis *c, u32 off, u32 val);
 
 #endif /* __GS101_CSIS_H__ */

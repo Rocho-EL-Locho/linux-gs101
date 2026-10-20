@@ -182,6 +182,10 @@ void gs101_csis_show_counters(struct gs101_csis *c, struct seq_file *s)
 		seq_printf(s, "FRM_CNT_CH0 %u PHY_STATUS 0x%08x CMN_CTRL 0x%08x PHY_CMN_CTRL 0x%08x\n",
 			   readl(base + CSIS_FRM_CNT_CH0), readl(base + CSIS_PHY_STATUS),
 			   readl(base + CSIS_CMN_CTRL), readl(base + CSIS_PHY_CMN_CTRL));
+		for (b = 0; b < 4; b++)
+			seq_printf(s, "CH%u ISP_CONFIG 0x%08x ISP_RESOL 0x%08x\n", b,
+				   readl(base + CSIS_ISP_CONFIG_CH(b)),
+				   readl(base + CSIS_ISP_RESOL_CH(b)));
 	} else {
 		seq_puts(s, "Domäne aus – keine Registerzugriffe\n");
 	}
@@ -351,6 +355,25 @@ static void gs101_csis_stream_off(struct gs101_csis *c)
 	gs101_csis_power(c, false);
 	c->streaming = false;
 	dev_info(c->dev, "Stream aus: FS %llu FE %llu IRQs %llu\n", c->fs, c->fe, c->irqs);
+}
+
+/*
+ * Versuchszugang (K.2): Register des benutzten Links schreiben, nur bei
+ * eingeschalteter Domäne, ausgerichtet und innerhalb des 4-KiB-Fensters.
+ */
+int gs101_csis_reg_write(struct gs101_csis *c, u32 off, u32 val)
+{
+	int ret = 0;
+
+	if (off >= 0x1000 || off & 3)
+		return -EINVAL;
+	mutex_lock(&c->lock);
+	if (!gs101_csis_powered(c))
+		ret = -EIO;
+	else
+		writel(val, c->link[c->streaming ? c->stream_link : c->link_id] + off);
+	mutex_unlock(&c->lock);
+	return ret;
 }
 
 int gs101_csis_stream(struct gs101_csis *c, bool on)

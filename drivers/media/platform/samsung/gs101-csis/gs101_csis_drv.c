@@ -20,6 +20,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
+#include <linux/uaccess.h>
 #include <linux/soc/samsung/exynos-pmu.h>
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-mc.h>
@@ -157,6 +158,31 @@ static const struct file_operations gs101_csis_reset_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = gs101_csis_reset_write,
+	.llseek = noop_llseek,
+};
+
+static ssize_t gs101_csis_regw_write(struct file *f, const char __user *ubuf,
+				     size_t len, loff_t *ppos)
+{
+	char buf[32];
+	u32 off, val;
+	int ret;
+
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = 0;
+	if (sscanf(buf, "%x %x", &off, &val) != 2)
+		return -EINVAL;
+	ret = gs101_csis_reg_write(f->private_data, off, val);
+	return ret ?: len;
+}
+
+static const struct file_operations gs101_csis_regw_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = gs101_csis_regw_write,
 	.llseek = noop_llseek,
 };
 
@@ -350,6 +376,8 @@ static int gs101_csis_probe(struct platform_device *pdev)
 	debugfs_create_file("stream", 0200, c->dbg, c, &gs101_csis_stream_fops);
 	debugfs_create_file("counters", 0400, c->dbg, c, &gs101_csis_counters_fops);
 	debugfs_create_file("reset_counters", 0200, c->dbg, c, &gs101_csis_reset_fops);
+	/* Versuchszugang: "<offset> <wert>" hexadezimal, Link-Register */
+	debugfs_create_file("regw", 0200, c->dbg, c, &gs101_csis_regw_fops);
 
 	dev_info(dev, "CSIS: 8 Links, benutzt Link %u (IRQ %d), Domäne aus\n",
 		 c->link_id, c->irq[c->link_id]);

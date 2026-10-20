@@ -10,6 +10,7 @@
 
 #include <linux/media-bus-format.h>
 #include <linux/types.h>
+#include <linux/v4l2-mediabus.h>
 #include <linux/videodev2.h>
 
 #include "gs101_csis_regs.h"
@@ -64,6 +65,17 @@ struct gs101_csis_ring_step {
 };
 
 struct gs101_csis_ring_step gs101_csis_ring_fs(struct gs101_csis_ring *r, void *free);
+
+/*
+ * Die WDMA hat keine Zeilengrenze (SysMMU im Durchlass): Puffer tragen eine
+ * Schutzzone hinter dem Bild, die DMA-Maße müssen zum Videoformat passen.
+ */
+#define GS101_CSIS_GUARD_LINES	64
+u32 gs101_csis_buf_size(const struct v4l2_pix_format *pix);
+int gs101_csis_video_fmt_check(const struct v4l2_mbus_framefmt *mf,
+			       const struct v4l2_pix_format *pix);
+bool gs101_csis_mbus_same(const struct v4l2_mbus_framefmt *a,
+			  const struct v4l2_mbus_framefmt *b);
 
 #define GS101_CSIS_MIN_SIZE	64
 #define GS101_CSIS_MAX_SIZE	8192

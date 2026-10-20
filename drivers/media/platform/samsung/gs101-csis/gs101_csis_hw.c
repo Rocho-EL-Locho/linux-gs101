@@ -237,6 +237,35 @@ struct gs101_csis_ring_step gs101_csis_ring_fs(struct gs101_csis_ring *r, void *
 	return s;
 }
 
+/* Mindestgröße jedes Videopuffers: Bild plus Schutzzone */
+u32 gs101_csis_buf_size(const struct v4l2_pix_format *pix)
+{
+	return pix->sizeimage + GS101_CSIS_GUARD_LINES * pix->bytesperline;
+}
+
+/*
+ * Passt das Busformat, mit dem die DMA programmiert wird, zum Videoformat,
+ * gegen das die Puffer bemessen sind? 0 oder -EPIPE.
+ */
+int gs101_csis_video_fmt_check(const struct v4l2_mbus_framefmt *mf,
+			       const struct v4l2_pix_format *pix)
+{
+	u32 pixfmt, stride = gs101_csis_dma_stride(mf->width);
+
+	if (gs101_csis_fmt_info(mf->code, &pixfmt) || pixfmt != pix->pixelformat ||
+	    mf->width != pix->width || mf->height != pix->height ||
+	    stride != pix->bytesperline || (u64)stride * mf->height > pix->sizeimage)
+		return -EPIPE;
+	return 0;
+}
+
+/* Gleiche Bildmaße und gleicher Bus-Code (Sensor gegen gespeichertes Format) */
+bool gs101_csis_mbus_same(const struct v4l2_mbus_framefmt *a,
+			  const struct v4l2_mbus_framefmt *b)
+{
+	return a->width == b->width && a->height == b->height && a->code == b->code;
+}
+
 struct gs101_csis_wr_list {
 	struct gs101_csis_wr *out;
 	int max, n;

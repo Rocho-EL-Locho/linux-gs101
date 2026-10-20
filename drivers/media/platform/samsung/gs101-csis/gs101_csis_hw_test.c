@@ -312,7 +312,73 @@ static void ring_gibt_nie_dma_ziel_ab(struct kunit *test)
 	KUNIT_EXPECT_GT(test, abgaben, 150U);
 }
 
+/*
+ * Sicherheits-Review K.4: Die WDMA hat keine Hardware-Grenze (SysMMU im
+ * Durchlass). Jeder Puffer braucht die Schutzzone, und die DMA-Maße müssen
+ * zum Videoformat passen, gegen das die Puffer bemessen sind.
+ */
+static void buf_size_mit_schutzzone(struct kunit *test)
+{
+	struct v4l2_pix_format pix = { .bytesperline = 2432, .sizeimage = 2432 * 1096 };
+
+	KUNIT_EXPECT_EQ(test, gs101_csis_buf_size(&pix), 2432U * (1096 + GS101_CSIS_GUARD_LINES));
+	KUNIT_EXPECT_EQ(test, GS101_CSIS_GUARD_LINES, 64);
+}
+
+static void video_fmt_passt(struct kunit *test)
+{
+	struct v4l2_pix_format pix = {
+		.width = 1936, .height = 1096, .pixelformat = V4L2_PIX_FMT_SRGGB10P,
+		.bytesperline = 2432, .sizeimage = 2432 * 1096,
+	};
+	struct v4l2_mbus_framefmt mf = {
+		.width = 1936, .height = 1096, .code = MEDIA_BUS_FMT_SRGGB10_1X10,
+	};
+
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), 0);
+	mf.height = 1097;				/* eine Zeile zu viel */
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), -EPIPE);
+	mf.height = 1095;
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), -EPIPE);
+	mf.height = 1096;
+	mf.width = 3280;
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), -EPIPE);
+	mf.width = 1936;
+	mf.code = MEDIA_BUS_FMT_SBGGR10_1X10;
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), -EPIPE);
+	mf.code = MEDIA_BUS_FMT_SRGGB8_1X8;		/* nicht unterstützt */
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), -EPIPE);
+	mf.code = MEDIA_BUS_FMT_SRGGB10_1X10;
+	pix.sizeimage--;				/* Videoformat zu klein */
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), -EPIPE);
+	pix.sizeimage++;
+	pix.bytesperline = 2448;			/* DMA-Zeilenabstand weicht ab */
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), -EPIPE);
+}
+
+static void mbus_gleich(struct kunit *test)
+{
+	struct v4l2_mbus_framefmt a = {
+		.width = 1936, .height = 1096, .code = MEDIA_BUS_FMT_SRGGB10_1X10,
+	};
+	struct v4l2_mbus_framefmt b = a;
+
+	b.field = V4L2_FIELD_NONE;			/* Nebenfelder zählen nicht */
+	KUNIT_EXPECT_TRUE(test, gs101_csis_mbus_same(&a, &b));
+	b.height = 2464;
+	KUNIT_EXPECT_FALSE(test, gs101_csis_mbus_same(&a, &b));
+	b = a;
+	b.width = 3280;
+	KUNIT_EXPECT_FALSE(test, gs101_csis_mbus_same(&a, &b));
+	b = a;
+	b.code = MEDIA_BUS_FMT_SGRBG10_1X10;
+	KUNIT_EXPECT_FALSE(test, gs101_csis_mbus_same(&a, &b));
+}
+
 static struct kunit_case gs101_csis_hw_cases[] = {
+	KUNIT_CASE(buf_size_mit_schutzzone),
+	KUNIT_CASE(video_fmt_passt),
+	KUNIT_CASE(mbus_gleich),
 	KUNIT_CASE(ring_start_behaelt_ersten),
 	KUNIT_CASE(ring_zweites_fs_verwirft_startbild),
 	KUNIT_CASE(ring_gibt_vorigen_ab),

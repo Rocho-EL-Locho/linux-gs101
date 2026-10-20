@@ -61,7 +61,9 @@ static int gs101_csis_set_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *
 	/* Die Quelle folgt der Senke */
 	if (fmt->pad == GS101_CSIS_PAD_SOURCE)
 		return v4l2_subdev_get_fmt(sd, state, fmt);
-	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && READ_ONCE(c->streaming))
+	/* stream_on prüft die Maße noch einmal gegen Puffer und Sensor */
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
+	    (READ_ONCE(c->streaming) || READ_ONCE(c->video_on)))
 		return -EBUSY;
 
 	gs101_csis_fmt_adjust(&f->code, &f->width, &f->height);
@@ -128,7 +130,6 @@ void gs101_csis_subdev_cleanup(struct gs101_csis *c)
 /* ------------------------------------------------------------------ */
 /* Videoknoten                                                         */
 
-#define GS101_CSIS_GUARD_LINES	64
 
 static struct gs101_csis_buffer *to_csis_buf(struct vb2_buffer *vb)
 {
@@ -168,11 +169,11 @@ static int gs101_csis_queue_setup(struct vb2_queue *q, unsigned int *nbuffers,
 	if (q->memory == VB2_MEMORY_MMAP)
 		q->non_coherent_mem = 1;
 
-	if (*nplanes)
-		return *nplanes != 1 || sizes[0] < c->vfmt.sizeimage ? -EINVAL : 0;
-	*nplanes = 1;
 	/* Schutzzone: kleine Überläufe bleiben im eigenen Puffer (Review K.3 I1) */
-	sizes[0] = c->vfmt.sizeimage + GS101_CSIS_GUARD_LINES * c->vfmt.bytesperline;
+	if (*nplanes)
+		return *nplanes != 1 || sizes[0] < gs101_csis_buf_size(&c->vfmt) ? -EINVAL : 0;
+	*nplanes = 1;
+	sizes[0] = gs101_csis_buf_size(&c->vfmt);
 	return 0;
 }
 
@@ -180,7 +181,8 @@ static int gs101_csis_buf_prepare(struct vb2_buffer *vb)
 {
 	struct gs101_csis *c = vb2_get_drv_priv(vb->vb2_queue);
 
-	if (vb2_plane_size(vb, 0) < c->vfmt.sizeimage)
+	/* Auch DMABUF/CREATE_BUFS nur mit Schutzzone (Sicherheits-Review K.4) */
+	if (vb2_plane_size(vb, 0) < gs101_csis_buf_size(&c->vfmt))
 		return -EINVAL;
 	/* Die WDMA adressiert 32 Bit (SysMMU im Durchlass) */
 	if (upper_32_bits(vb2_dma_contig_plane_dma_addr(vb, 0)))

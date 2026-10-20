@@ -375,6 +375,23 @@ static int gs101_csis_stream_on(struct gs101_csis *c, const struct v4l2_mbus_fra
 	if (!src)
 		return -ENOLINK;
 	if (mf) {
+		/*
+		 * Die WDMA schreibt ohne Grenze, bis FRAME_END: Die Maße müssen
+		 * zu den Puffern passen, und der Sensor muss genau dieses Format
+		 * liefern (auch nach dem Suspend, Sicherheits-Review K.4).
+		 */
+		if (gs101_csis_video_fmt_check(mf, &c->vfmt))
+			return -EPIPE;
+		fmt.pad = src->index;
+		ret = v4l2_subdev_call_state_active(c->sensor, pad, get_fmt, &fmt);
+		if (ret)
+			return ret;
+		if (!gs101_csis_mbus_same(&fmt.format, mf)) {
+			dev_err(c->dev, "Sensor liefert %ux%u/0x%x statt %ux%u/0x%x\n",
+				fmt.format.width, fmt.format.height, fmt.format.code,
+				mf->width, mf->height, mf->code);
+			return -EPIPE;
+		}
 		fmt.format = *mf;
 	} else {
 		ret = v4l2_subdev_call_state_active(c->sensor, pad, get_fmt, &fmt);
@@ -615,7 +632,9 @@ int gs101_csis_stream_video(struct gs101_csis *c, const struct v4l2_mbus_framefm
 void gs101_csis_video_resume(struct gs101_csis *c)
 {
 	mutex_lock(&c->lock);
-	if (c->video_on && !c->streaming && gs101_csis_stream_on(c, &c->video_mfmt))
+	if (c->video_on && !c->streaming && gs101_csis_stream_on(c, &c->video_mfmt)) {
 		dev_err(c->dev, "Videostrom nach dem Aufwachen nicht wieder gestartet\n");
+		vb2_queue_error(&c->queue);		/* DQBUF meldet -EIO */
+	}
 	mutex_unlock(&c->lock);
 }

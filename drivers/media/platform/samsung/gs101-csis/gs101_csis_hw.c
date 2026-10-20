@@ -134,6 +134,12 @@ u32 gs101_csis_phy_cmn_ctrl(unsigned int lanes, bool on)
 	       CSIS_PHY_CMN_ENABLE_CLK;
 }
 
+/* User-Mux auf CLKCMU_CSIS_BUS (CMU_TOP) statt OSCCLK; BUSY ist nur lesbar */
+u32 gs101_csis_cmu_user_mux(u32 old)
+{
+	return (old & ~CMU_CSIS_BUS_USER_BUSY) | CMU_CSIS_BUS_USER_MUX_SEL;
+}
+
 struct gs101_csis_wr_list {
 	struct gs101_csis_wr *out;
 	int max, n;

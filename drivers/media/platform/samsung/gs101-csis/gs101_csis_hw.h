@@ -37,6 +37,7 @@ u32 gs101_csis_ebuf_size(u32 width, u32 height);
 u32 gs101_csis_dma_stride(u32 width);
 u32 gs101_csis_dma_ctrl(bool enable);
 u32 gs101_csis_phy_cmn_ctrl(unsigned int lanes, bool on);
+u32 gs101_csis_cmu_user_mux(u32 old);
 int gs101_csis_dcphy_seq(struct gs101_csis_wr *out, int max, unsigned int lanes,
 			 u32 mbps, u32 settle);
 int gs101_csis_route(struct gs101_csis_wr *out, int max, unsigned int link,

@@ -13,6 +13,7 @@
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/kstrtox.h>
 #include <linux/lockdep.h>
 #include <linux/module.h>
@@ -28,6 +29,7 @@
 #include <media/v4l2-mc.h>
 
 #include "gs101_csis.h"
+#include "gs101_csis_hw.h"
 
 unsigned int gs101_csis_link_param = UINT_MAX;
 module_param_named(link, gs101_csis_link_param, uint, 0644);
@@ -36,6 +38,7 @@ MODULE_PARM_DESC(link, "benutzter CSIS-Link 0..7 (Vorgabe: DT google,csis-link, 
 /* Aufrufer hält c->lock. Referenzgezählt: jedes „an" braucht ein „aus". */
 int gs101_csis_power(struct gs101_csis *c, bool on)
 {
+	u32 v;
 	int ret;
 
 	lockdep_assert_held(&c->lock);
@@ -54,6 +57,21 @@ int gs101_csis_power(struct gs101_csis *c, bool on)
 		return ret;
 	ret = clk_prepare_enable(c->bus_clk);
 	if (ret) {
+		pm_runtime_put_sync(c->dev);
+		return ret;
+	}
+	/*
+	 * CMU_CSIS liegt in pd_csis und startet nach jedem Einschalten mit
+	 * OSCCLK als Bustakt – zu langsam für den Link (K.3: ~39 % jeder
+	 * Zeile). Auf CLKCMU_CSIS_BUS umschalten.
+	 */
+	c->cmu_mux_seen = readl(c->cmu + CMU_CSIS_BUS_USER);
+	writel(gs101_csis_cmu_user_mux(c->cmu_mux_seen), c->cmu + CMU_CSIS_BUS_USER);
+	ret = readl_poll_timeout(c->cmu + CMU_CSIS_BUS_USER, v,
+				 !(v & CMU_CSIS_BUS_USER_BUSY), 1, 1000);
+	if (ret) {
+		dev_err(c->dev, "CMU_CSIS: Mux bleibt beschäftigt (0x%08x)\n", v);
+		clk_disable_unprepare(c->bus_clk);
 		pm_runtime_put_sync(c->dev);
 		return ret;
 	}
@@ -94,6 +112,9 @@ static int gs101_csis_status_show(struct seq_file *s, void *data)
 	for (n = 0; n < 3; n++)
 		seq_printf(s, "SYSREG +0x%03x (SC_CON%u): 0x%08x\n", SYSREG_CSIS_SC_CON(n),
 			   n, readl(c->sysreg + SYSREG_CSIS_SC_CON(n)));
+	seq_printf(s, "CMU_CSIS BUS_USER 0x%08x (beim Einschalten 0x%08x) DIV_BUSP 0x%08x\n",
+		   readl(c->cmu + CMU_CSIS_BUS_USER), c->cmu_mux_seen,
+		   readl(c->cmu + CMU_CSIS_DIV_BUSP));
 out:
 	mutex_unlock(&c->lock);
 	return 0;
@@ -408,6 +429,9 @@ static int gs101_csis_probe(struct platform_device *pdev)
 	c->dma = devm_platform_ioremap_resource_byname(pdev, "dma");
 	if (IS_ERR(c->dma))
 		return dev_err_probe(dev, PTR_ERR(c->dma), "dma\n");
+	c->cmu = devm_platform_ioremap_resource_byname(pdev, "cmu");
+	if (IS_ERR(c->cmu))
+		return dev_err_probe(dev, PTR_ERR(c->cmu), "cmu\n");
 
 	c->bus_clk = devm_clk_get(dev, "bus");
 	if (IS_ERR(c->bus_clk))

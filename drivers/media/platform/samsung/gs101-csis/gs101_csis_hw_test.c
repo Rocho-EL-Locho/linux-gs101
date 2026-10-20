@@ -137,8 +137,18 @@ static void route_link_ebuf_wdma(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_csis_route(w, 1, 4, 0, 0), -ENOSPC);
 }
 
+/* CMU_CSIS PLL_CON0_MUX_CLKCMU_CSIS_BUS_USER (cal-if gs101): MUX_SEL Bit 4, BUSY Bit 16 (nur lesbar) */
+static void cmu_user_mux(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_csis_cmu_user_mux(0x0), 0x10);
+	KUNIT_EXPECT_EQ(test, gs101_csis_cmu_user_mux(0x10000), 0x10);
+	KUNIT_EXPECT_EQ(test, gs101_csis_cmu_user_mux(0x10), 0x10);
+	KUNIT_EXPECT_EQ(test, gs101_csis_cmu_user_mux(0x20000004), 0x20000014);
+}
+
 static struct kunit_case gs101_csis_hw_cases[] = {
 	KUNIT_CASE(settle_tabelle),
+	KUNIT_CASE(cmu_user_mux),
 	KUNIT_CASE(route_link_ebuf_wdma),
 	KUNIT_CASE(cmn_ctrl_vier_lanes),
 	KUNIT_CASE(isp_config_raw10),

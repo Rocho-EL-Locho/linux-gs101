@@ -119,6 +119,16 @@
 #define  DMA_INT_FRAME_START0		BIT(4)
 #define  DMA_INT_FRAME_END0		BIT(8)
 
+/*
+ * CMU_CSIS (0x1A400000, in pd_csis): User-Mux des Bustakts. Nach dem
+ * Einschalten der Domäne steht er auf OSCCLK (24,576 MHz); Android schaltet
+ * auf CLKCMU_CSIS_BUS aus CMU_TOP (cal-if gs101 cmucal-sfr.c).
+ */
+#define CMU_CSIS_BUS_USER		0x0600		/* PLL_CON0_MUX_CLKCMU_CSIS_BUS_USER */
+#define  CMU_CSIS_BUS_USER_MUX_SEL	BIT(4)
+#define  CMU_CSIS_BUS_USER_BUSY		BIT(16)
+#define CMU_CSIS_DIV_BUSP		0x1800		/* CLK_CON_DIV_DIV_CLK_CSIS_BUSP */
+
 /* SYSREG_CSIS (0x1A420000) */
 #define SYSREG_CSIS_PHY_RESET		0x0500		/* Bit n = Link n, Polarität siehe Ledger */
 #define SYSREG_CSIS_SC_CON(n)		(0x0408 + (n) * 4)	/* HAL „CSIS_SC_CON0..2", Wert 7 */

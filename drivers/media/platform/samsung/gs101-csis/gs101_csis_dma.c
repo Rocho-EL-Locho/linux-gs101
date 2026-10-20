@@ -52,35 +52,50 @@ static_assert(ARRAY_SIZE(gs101_csis_dma_dump) ==
 	      ARRAY_SIZE(((struct gs101_csis *)0)->dma_reset));
 
 /*
- * SysMMU/S2MPU der CSIS (beide in pd_csis): nur Register, die auch Androids
- * Fehlerbehandlung liest (samsung-iommu-fault.c, s2mpu). S2MPU-STATUS
- * (+0x68) nie lesen – hängte bei HSI2 das Gerät auf (C.1).
+ * Momentaufnahme nach der Aufnahme (Domäne noch an): EBUF-Status, die
+ * tatsächlich stehenden WDMA-/DMA-/SYSREG-Werte und SysMMU/S2MPU. Bei
+ * SysMMU/S2MPU nur Register, die auch Androids Fehlerbehandlung liest;
+ * S2MPU-STATUS (+0x68) nie – hängte bei HSI2 das Gerät auf (C.1).
  */
+enum { SN_EBUF, SN_WDMA, SN_DMA, SN_SYSREG, SN_SYSMMU, SN_S2MPU };
+
 static const struct {
-	bool s2mpu;
+	u8 region;
 	u16 off;
 	const char *name;
-} gs101_csis_mmu_regs[] = {
-	{ false, 0x0000, "MMU_CTRL" }, { false, 0x0004, "MMU_CFG" },
-	{ false, 0x0008, "MMU_STATUS" }, { false, 0x0034, "MMU_VERSION" },
-	{ false, 0x0060, "MMU_INT_STATUS" }, { false, 0x8000, "MMU_CTRL_VM0" },
-	{ false, 0x8004, "MMU_CFG_VM0" }, { false, 0x1000, "MMU_FAULT_VA0" },
-	{ false, 0x1004, "MMU_FAULT_INFO0" },
-	{ true, 0x0000, "S2MPU_CTRL0" }, { true, 0x0004, "S2MPU_CTRL1" },
-	{ true, 0x0010, "S2MPU_CFG" }, { true, 0x2000, "S2MPU_FAULT_STATUS" },
-	{ true, 0x2004, "S2MPU_FAULT_PA0" }, { true, 0x2010, "S2MPU_FAULT_INFO0" },
+} gs101_csis_snap_regs[] = {
+	{ SN_EBUF, EBUF_CTRL, "EBUF_CTRL" }, { SN_EBUF, EBUF_NUM_OF_CAMERAS, "EBUF_NUM" },
+	{ SN_EBUF, EBUF_CTRL_EN(0), "EBUF0_EN" }, { SN_EBUF, EBUF_OUT_SYNC_CTRL(0), "EBUF0_SYNC" },
+	{ SN_EBUF, EBUF_BUF_LEVEL_THRESHOLD(0), "EBUF0_THR" }, { SN_EBUF, EBUF_CHID0_SIZE(0), "EBUF0_SIZE" },
+	{ SN_EBUF, EBUF_INT_SRC, "EBUF_INT_SRC" }, { SN_EBUF, EBUF_INT_MSK, "EBUF_INT_MSK" },
+	{ SN_WDMA, DMA_CH_CTRL, "CTRL" }, { SN_WDMA, DMA_CH_FMT, "FMT" },
+	{ SN_WDMA, DMA_CH_SKIP, "SKIP" }, { SN_WDMA, DMA_CH_SKIP_SEQ, "SKIP_SEQ" },
+	{ SN_WDMA, DMA_CH_ADDR(0), "ADDR1" }, { SN_WDMA, DMA_CH_RESOL, "RESOL" },
+	{ SN_WDMA, DMA_CH_STRIDE, "STRIDE" }, { SN_WDMA, DMA_CH_FCNTSEQ, "FCNTSEQ" },
+	{ SN_WDMA, DMA_DATA_CTRL, "DATA_CTRL" }, { SN_WDMA, DMA_INT_SRC, "INT_SRC" },
+	{ SN_WDMA, DMA_FRO_INT_FRAME_NUM, "FRO" },
+	{ SN_DMA, DMA_CMN_CTRL, "CMN_CTRL" }, { SN_DMA, DMA_CMN_CLK_CTRL, "CMN_CLK" },
+	{ SN_DMA, DMA_CMN_CFG_CSIS1, "CMN_CFG_CSIS1" }, { SN_DMA, DMA_CMN_QURGENT_EN, "CMN_QURGENT" },
+	{ SN_SYSREG, SYSREG_CSIS_WDMA_IN(0), "SYS_WDMA_IN0" }, { SN_SYSREG, SYSREG_CSIS_EBUF_IN(0), "SYS_EBUF_IN0" },
+	{ SN_SYSMMU, 0x0000, "MMU_CTRL" }, { SN_SYSMMU, 0x0060, "MMU_INT_STATUS" },
+	{ SN_S2MPU, 0x0000, "S2MPU_CTRL0" }, { SN_S2MPU, 0x2000, "S2MPU_FAULT_STATUS" },
 };
-static_assert(ARRAY_SIZE(gs101_csis_mmu_regs) ==
+static_assert(ARRAY_SIZE(gs101_csis_snap_regs) ==
 	      ARRAY_SIZE(((struct gs101_csis *)0)->mmu_snap));
 
 /* Aufrufer hält c->lock, Domäne an */
 void gs101_csis_mmu_snapshot(struct gs101_csis *c)
 {
+	void __iomem *base[] = {
+		[SN_EBUF] = c->ebuf, [SN_WDMA] = c->dma + DMA_CSIS_WDMA(c->dma_inst),
+		[SN_DMA] = c->dma, [SN_SYSREG] = c->sysreg,
+		[SN_SYSMMU] = c->sysmmu, [SN_S2MPU] = c->s2mpu,
+	};
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(gs101_csis_mmu_regs); i++)
-		c->mmu_snap[i] = readl((gs101_csis_mmu_regs[i].s2mpu ? c->s2mpu : c->sysmmu) +
-				       gs101_csis_mmu_regs[i].off);
+	for (i = 0; i < ARRAY_SIZE(gs101_csis_snap_regs); i++)
+		c->mmu_snap[i] = readl(base[gs101_csis_snap_regs[i].region] +
+				       gs101_csis_snap_regs[i].off);
 }
 
 static void __iomem *gs101_csis_wdma_base(struct gs101_csis *c)
@@ -230,8 +245,8 @@ void gs101_csis_show_dma_counters(struct gs101_csis *c, struct seq_file *s)
 		seq_printf(s, " +0x%03x=0x%08x", gs101_csis_dma_dump[n], c->dma_reset[n]);
 	seq_putc(s, '\n');
 	seq_puts(s, "Nach der Aufnahme:");
-	for (n = 0; n < ARRAY_SIZE(gs101_csis_mmu_regs); n++)
-		seq_printf(s, " %s=0x%08x", gs101_csis_mmu_regs[n].name, c->mmu_snap[n]);
+	for (n = 0; n < ARRAY_SIZE(gs101_csis_snap_regs); n++)
+		seq_printf(s, " %s=0x%08x", gs101_csis_snap_regs[n].name, c->mmu_snap[n]);
 	seq_putc(s, '\n');
 	spin_lock_irqsave(&c->cnt_lock, flags);
 	seq_printf(s, "DMA-IRQs %llu%s\n", c->dma_irqs,

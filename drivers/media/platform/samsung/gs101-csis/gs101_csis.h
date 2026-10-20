@@ -36,7 +36,7 @@ struct gs101_csis {
 	void __iomem *cmu;			/* CMU_CSIS, 0x2000 (K.3) */
 	void __iomem *sysmmu;			/* SYSMMU_CSIS0, nur lesen */
 	void __iomem *s2mpu;			/* S2MPU_CSIS0, nur lesen */
-	u32 mmu_snap[15];			/* nach der Aufnahme gelesen */
+	u32 mmu_snap[29];			/* nach der Aufnahme gelesen */
 	u32 cmu_mux_seen;			/* BUS_USER beim letzten Einschalten */
 	struct regmap *pmu;			/* PHY-Isolation über SMC */
 	struct clk *bus_clk;			/* CMU_TOP CSIS_BUS */

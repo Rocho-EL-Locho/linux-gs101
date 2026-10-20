@@ -86,6 +86,8 @@
 #define EBUF_GEN_FAKE_SIGNAL(i)		(0x0020 + (i) * 0x20)
 #define EBUF_CHID0_SIZE(i)		(0x0024 + (i) * 0x20)
 #define EBUF_CHID1_SIZE(i)		(0x0028 + (i) * 0x20)
+#define EBUF_INT_SRC			0x00d0		/* Bit i FULL, Bit 4+i FAKE_FRAME_DONE */
+#define EBUF_INT_MSK			0x00d4
 
 /* CSIS-DMA (0x1A4D0000): gemeinsamer Teil (REA K.3) */
 #define DMA_CMN_CTRL			0x0008		/* Bit 0 SW-Reset, Bit 1 IP_PROCESSING */
@@ -121,6 +123,7 @@
 #define DMA_BW_LIMIT(n)			(0x0560 + (n) * 4)	/* HAL ConfigureDmaBwLimiter, 0 = aus */
 #define DMA_INT_MSK			0x0404		/* Android-DT csi-event-info */
 #define DMA_INT_SRC			0x0408
+#define DMA_FRO_INT_FRAME_NUM		0x0420
 #define  DMA_INT_FRAME_START0		BIT(4)
 #define  DMA_INT_FRAME_END0		BIT(8)
 

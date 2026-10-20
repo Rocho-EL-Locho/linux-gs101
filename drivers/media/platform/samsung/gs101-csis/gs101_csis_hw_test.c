@@ -159,8 +159,68 @@ static void cmu_busp_div(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_csis_cmu_busp_div(0x10000010), 0x10000011);
 }
 
+/* K.4: Bus-Code des Sensors -> gepacktes RAW10 am Videoknoten (WDMA fmt 7) */
+static void fmt_info_raw10(struct kunit *test)
+{
+	u32 pix = 0;
+
+	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_info(MEDIA_BUS_FMT_SRGGB10_1X10, &pix), 0);
+	KUNIT_EXPECT_EQ(test, pix, V4L2_PIX_FMT_SRGGB10P);
+	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_info(MEDIA_BUS_FMT_SGRBG10_1X10, &pix), 0);
+	KUNIT_EXPECT_EQ(test, pix, V4L2_PIX_FMT_SGRBG10P);
+	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_info(MEDIA_BUS_FMT_SGBRG10_1X10, &pix), 0);
+	KUNIT_EXPECT_EQ(test, pix, V4L2_PIX_FMT_SGBRG10P);
+	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_info(MEDIA_BUS_FMT_SBGGR10_1X10, &pix), 0);
+	KUNIT_EXPECT_EQ(test, pix, V4L2_PIX_FMT_SBGGR10P);
+	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_info(MEDIA_BUS_FMT_SRGGB8_1X8, &pix), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_info(MEDIA_BUS_FMT_SRGGB10_1X10, NULL), 0);
+}
+
+/* K.4: Pixelformat -> Bus-Code (Gegenrichtung für den Videoknoten) */
+static void fmt_code_raw10(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_code(V4L2_PIX_FMT_SGBRG10P), MEDIA_BUS_FMT_SGBRG10_1X10);
+	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_code(V4L2_PIX_FMT_SBGGR10P), MEDIA_BUS_FMT_SBGGR10_1X10);
+	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_code(V4L2_PIX_FMT_SRGGB10), 0);
+}
+
+/* K.4: Aufzählung für enum_mbus_code/enum_fmt, 0 nach dem letzten Eintrag */
+static void fmt_enum_raw10(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_enum(0), MEDIA_BUS_FMT_SRGGB10_1X10);
+	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_enum(3), MEDIA_BUS_FMT_SBGGR10_1X10);
+	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_enum(4), 0);
+}
+
+/* K.4: Subdev/Video normalisieren: RAW10-Code, Breite Vielfaches von 4 (EBUF W/4), 64…8192 */
+static void fmt_adjust(struct kunit *test)
+{
+	u32 code = MEDIA_BUS_FMT_SRGGB8_1X8, w = 3281, h = 2464;
+
+	gs101_csis_fmt_adjust(&code, &w, &h);
+	KUNIT_EXPECT_EQ(test, code, MEDIA_BUS_FMT_SRGGB10_1X10);
+	KUNIT_EXPECT_EQ(test, w, 3280);
+	KUNIT_EXPECT_EQ(test, h, 2464);
+	code = MEDIA_BUS_FMT_SBGGR10_1X10; w = 10; h = 10;
+	gs101_csis_fmt_adjust(&code, &w, &h);
+	KUNIT_EXPECT_EQ(test, code, MEDIA_BUS_FMT_SBGGR10_1X10);
+	KUNIT_EXPECT_EQ(test, w, 64);
+	KUNIT_EXPECT_EQ(test, h, 64);
+	w = 9000; h = 9000;
+	gs101_csis_fmt_adjust(&code, &w, &h);
+	KUNIT_EXPECT_EQ(test, w, 8192);
+	KUNIT_EXPECT_EQ(test, h, 8192);
+	w = 1641; h = 1232;
+	gs101_csis_fmt_adjust(&code, &w, &h);
+	KUNIT_EXPECT_EQ(test, w, 1640);
+}
+
 static struct kunit_case gs101_csis_hw_cases[] = {
 	KUNIT_CASE(settle_tabelle),
+	KUNIT_CASE(fmt_info_raw10),
+	KUNIT_CASE(fmt_code_raw10),
+	KUNIT_CASE(fmt_enum_raw10),
+	KUNIT_CASE(fmt_adjust),
 	KUNIT_CASE(cmu_user_mux),
 	KUNIT_CASE(cmu_busp_div),
 	KUNIT_CASE(route_link_ebuf_wdma),

@@ -26,6 +26,12 @@ struct device;
 struct regmap;
 struct seq_file;
 
+enum {
+	GS101_CSIS_PAD_SINK,
+	GS101_CSIS_PAD_SOURCE,
+	GS101_CSIS_PADS,
+};
+
 struct gs101_csis {
 	struct device *dev;
 	void __iomem *link[GS101_CSIS_LINKS];	/* je 0x1000 */
@@ -52,7 +58,7 @@ struct gs101_csis {
 	struct media_device mdev;
 	struct v4l2_device v4l2_dev;
 	struct v4l2_subdev sd;
-	struct media_pad pad;			/* Senke vom Sensor */
+	struct media_pad pads[GS101_CSIS_PADS];	/* Senke Sensor, Quelle Video */
 	struct v4l2_async_notifier notifier;
 	struct v4l2_subdev *sensor;		/* NULL: kein Sensor gebunden */
 	unsigned int dt_lanes;			/* data-lanes aus dem DT, 0 = unbekannt */
@@ -104,6 +110,10 @@ int gs101_csis_reg_write(struct gs101_csis *c, u32 off, u32 val);
 int gs101_csis_capture(struct gs101_csis *c);
 void gs101_csis_attach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd);
 void gs101_csis_detach_sensor(struct gs101_csis *c);
+
+/* gs101_csis_video.c */
+int gs101_csis_subdev_init(struct gs101_csis *c);
+void gs101_csis_subdev_cleanup(struct gs101_csis *c);
 
 /* gs101_csis_dma.c – Aufrufer hält c->lock */
 int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height);

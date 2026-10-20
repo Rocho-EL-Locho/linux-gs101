@@ -245,8 +245,6 @@ static int gs101_csis_counters_show(struct seq_file *s, void *data)
 }
 DEFINE_SHOW_ATTRIBUTE(gs101_csis_counters);
 
-static const struct v4l2_subdev_ops gs101_csis_sd_ops = {};
-
 static int gs101_csis_bound(struct v4l2_async_notifier *nf, struct v4l2_subdev *sd,
 			    struct v4l2_async_connection *asc)
 {
@@ -255,7 +253,8 @@ static int gs101_csis_bound(struct v4l2_async_notifier *nf, struct v4l2_subdev *
 
 	/* Erst nach erfolgreicher Link-Erzeugung merken: bei Fehler ruft
 	 * v4l2-async kein unbind, der Zeiger bliebe sonst hängen. */
-	ret = v4l2_create_fwnode_links_to_pad(sd, &c->pad, MEDIA_LNK_FL_ENABLED |
+	ret = v4l2_create_fwnode_links_to_pad(sd, &c->pads[GS101_CSIS_PAD_SINK],
+					      MEDIA_LNK_FL_ENABLED |
 					      MEDIA_LNK_FL_IMMUTABLE);
 	if (ret)
 		return ret;
@@ -325,14 +324,7 @@ static int gs101_csis_media_init(struct gs101_csis *c)
 	if (ret)
 		goto err_media;
 
-	v4l2_subdev_init(&c->sd, &gs101_csis_sd_ops);
-	c->sd.owner = THIS_MODULE;
-	c->sd.dev = c->dev;
-	strscpy(c->sd.name, "gs101-csis", sizeof(c->sd.name));
-	c->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
-	c->sd.entity.function = MEDIA_ENT_F_VID_IF_BRIDGE;
-	c->pad.flags = MEDIA_PAD_FL_SINK;
-	ret = media_entity_pads_init(&c->sd.entity, 1, &c->pad);
+	ret = gs101_csis_subdev_init(c);
 	if (ret)
 		goto err_v4l2;
 	ret = v4l2_device_register_subdev(&c->v4l2_dev, &c->sd);
@@ -352,7 +344,7 @@ err_nf:
 err_sd:
 	v4l2_device_unregister_subdev(&c->sd);
 err_entity:
-	media_entity_cleanup(&c->sd.entity);
+	gs101_csis_subdev_cleanup(c);
 err_v4l2:
 	v4l2_device_unregister(&c->v4l2_dev);
 err_media:
@@ -366,7 +358,7 @@ static void gs101_csis_media_cleanup(struct gs101_csis *c)
 	v4l2_async_nf_unregister(&c->notifier);
 	v4l2_async_nf_cleanup(&c->notifier);
 	v4l2_device_unregister_subdev(&c->sd);
-	media_entity_cleanup(&c->sd.entity);
+	gs101_csis_subdev_cleanup(c);
 	v4l2_device_unregister(&c->v4l2_dev);
 	media_device_cleanup(&c->mdev);
 }

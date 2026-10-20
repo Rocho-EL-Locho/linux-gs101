@@ -8,7 +8,9 @@
 #ifndef __GS101_CSIS_HW_H__
 #define __GS101_CSIS_HW_H__
 
+#include <linux/media-bus-format.h>
 #include <linux/types.h>
+#include <linux/videodev2.h>
 
 #include "gs101_csis_regs.h"
 
@@ -39,6 +41,13 @@ u32 gs101_csis_dma_ctrl(bool enable);
 u32 gs101_csis_phy_cmn_ctrl(unsigned int lanes, bool on);
 u32 gs101_csis_cmu_user_mux(u32 old);
 u32 gs101_csis_cmu_busp_div(u32 old);
+int gs101_csis_fmt_info(u32 mbus_code, u32 *pixfmt);
+u32 gs101_csis_fmt_code(u32 pixfmt);
+u32 gs101_csis_fmt_enum(unsigned int index);
+void gs101_csis_fmt_adjust(u32 *code, u32 *width, u32 *height);
+
+#define GS101_CSIS_MIN_SIZE	64
+#define GS101_CSIS_MAX_SIZE	8192
 int gs101_csis_dcphy_seq(struct gs101_csis_wr *out, int max, unsigned int lanes,
 			 u32 mbps, u32 settle);
 int gs101_csis_route(struct gs101_csis_wr *out, int max, unsigned int link,

@@ -8,6 +8,7 @@
  */
 
 #include <linux/align.h>
+#include <linux/array_size.h>
 #include <linux/bitfield.h>
 #include <linux/errno.h>
 #include <linux/math.h>
@@ -149,6 +150,61 @@ u32 gs101_csis_cmu_busp_div(u32 old)
 {
 	return (old & ~(CMU_CSIS_DIV_BUSP_RATIO | CMU_CSIS_DIV_BUSP_BUSY)) |
 	       FIELD_PREP(CMU_CSIS_DIV_BUSP_RATIO, 1);
+}
+
+/* Bus-Code des Sensors <-> gepacktes RAW10 (MIPI-Packung, WDMA fmt 7) */
+static const struct {
+	u32 code;
+	u32 pixfmt;
+} gs101_csis_fmts[] = {
+	{ MEDIA_BUS_FMT_SRGGB10_1X10, V4L2_PIX_FMT_SRGGB10P },
+	{ MEDIA_BUS_FMT_SGRBG10_1X10, V4L2_PIX_FMT_SGRBG10P },
+	{ MEDIA_BUS_FMT_SGBRG10_1X10, V4L2_PIX_FMT_SGBRG10P },
+	{ MEDIA_BUS_FMT_SBGGR10_1X10, V4L2_PIX_FMT_SBGGR10P },
+};
+
+/* 0 bei unterstütztem Code (pixfmt darf NULL sein), sonst -EINVAL */
+int gs101_csis_fmt_info(u32 mbus_code, u32 *pixfmt)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(gs101_csis_fmts); i++) {
+		if (gs101_csis_fmts[i].code != mbus_code)
+			continue;
+		if (pixfmt)
+			*pixfmt = gs101_csis_fmts[i].pixfmt;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/* Bus-Code zum Pixelformat, 0 wenn nicht unterstützt */
+u32 gs101_csis_fmt_code(u32 pixfmt)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(gs101_csis_fmts); i++)
+		if (gs101_csis_fmts[i].pixfmt == pixfmt)
+			return gs101_csis_fmts[i].code;
+	return 0;
+}
+
+/* Bus-Code Nummer index, 0 nach dem letzten */
+u32 gs101_csis_fmt_enum(unsigned int index)
+{
+	return index < ARRAY_SIZE(gs101_csis_fmts) ? gs101_csis_fmts[index].code : 0;
+}
+
+/*
+ * Format auf das Unterstützte bringen: RAW10-Bayer (sonst RGGB), Breite
+ * Vielfaches von 4 (EBUF zählt Breite/4), beide Maße 64…8192.
+ */
+void gs101_csis_fmt_adjust(u32 *code, u32 *width, u32 *height)
+{
+	if (gs101_csis_fmt_info(*code, NULL))
+		*code = MEDIA_BUS_FMT_SRGGB10_1X10;
+	*width = ALIGN_DOWN(clamp(*width, GS101_CSIS_MIN_SIZE, GS101_CSIS_MAX_SIZE), 4);
+	*height = clamp(*height, GS101_CSIS_MIN_SIZE, GS101_CSIS_MAX_SIZE);
 }
 
 struct gs101_csis_wr_list {

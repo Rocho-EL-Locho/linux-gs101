@@ -352,7 +352,7 @@ static int gs101_csis_stream_on(struct gs101_csis *c)
 	if (c->stream_lanes != 4 && c->stream_lanes != 2)
 		return -EINVAL;
 
-	src = media_pad_remote_pad_first(&c->pad);
+	src = media_pad_remote_pad_first(&c->pads[GS101_CSIS_PAD_SINK]);
 	if (!src)
 		return -ENOLINK;
 	ret = v4l2_subdev_call_state_active(c->sensor, pad, get_fmt, &fmt);

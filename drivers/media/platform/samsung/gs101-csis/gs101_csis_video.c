@@ -157,6 +157,17 @@ static int gs101_csis_queue_setup(struct vb2_queue *q, unsigned int *nbuffers,
 {
 	struct gs101_csis *c = vb2_get_drv_priv(q);
 
+	/*
+	 * Gecachte CPU-Abbildung, vb2 pflegt den Cache bei QBUF/DQBUF: Die
+	 * Software-ISP von libcamera liest das Rohbild mit der CPU, aus
+	 * ungecachtem Speicher brauchte ihre Statistik 116 ms je Bild (r140,
+	 * GPU-Debayer nur ~20 fps). Ohne IOMMU bleibt der Puffer ein Block
+	 * (dma_alloc_noncontiguous). CREATE_BUFS ohne NON_COHERENT-Flag zu
+	 * vorhandenen Puffern lehnt vb2 damit ab (libcamera nutzt REQBUFS).
+	 */
+	if (q->memory == VB2_MEMORY_MMAP)
+		q->non_coherent_mem = 1;
+
 	if (*nplanes)
 		return *nplanes != 1 || sizes[0] < c->vfmt.sizeimage ? -EINVAL : 0;
 	*nplanes = 1;

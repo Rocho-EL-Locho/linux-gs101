@@ -32,9 +32,12 @@ module_param(lanes, uint, 0644);
 MODULE_PARM_DESC(lanes, "MIPI-Lanes (0 = aus dem DT, sonst 4)");
 
 /* Versuchsschalter für die Fehlersuche (K.2), Vorgabe = Normalbetrieb */
-static unsigned int pixel_mode = CSIS_PIXEL_MODE_DUAL;
+static unsigned int pixel_mode = CSIS_PIXEL_MODE_QUAD;
 module_param(pixel_mode, uint, 0644);
 MODULE_PARM_DESC(pixel_mode, "ISP_CONFIG PIXEL_MODE (0 einfach, 1 dual, 2 quad)");
+static unsigned int ebuf;
+module_param(ebuf, uint, 0644);
+MODULE_PARM_DESC(ebuf, "EBUF-Kamera-Index 0..3");
 static unsigned int hresol, vresol;
 module_param(hresol, uint, 0644);
 MODULE_PARM_DESC(hresol, "ISP_RESOL Breite (0 = Sensorformat)");
@@ -227,6 +230,81 @@ static int gs101_csis_sw_reset(void __iomem *base)
 	return -ETIMEDOUT;
 }
 
+/*
+ * Einschaltablauf wie Googles HAL (REA K.3, „CsiDriver-PowerUpLocked"):
+ * alle Links und die DMA zurücksetzen, SYSREG SC_CON0..2 = 7, dann den
+ * gemeinsamen DMA-Teil einrichten.
+ */
+static int gs101_csis_hal_power_up(struct gs101_csis *c)
+{
+	unsigned int n;
+	u32 v;
+	int ret;
+
+	for (n = 0; n < GS101_CSIS_LINKS; n++) {
+		writel(CSIS_CMN_CTRL_SW_RESET, c->link[n] + CSIS_CMN_CTRL);
+		ret = readl_poll_timeout(c->link[n] + CSIS_CMN_CTRL, v,
+					 !(v & CSIS_CMN_CTRL_SW_RESET), 10, 20000);
+		if (ret) {
+			dev_err(c->dev, "Link %u: SW-Reset hängt\n", n);
+			return ret;
+		}
+	}
+	writel(BIT(0), c->dma + DMA_CMN_CTRL);
+	ret = readl_poll_timeout(c->dma + DMA_CMN_CTRL, v, !(v & BIT(0)), 10, 20000);
+	if (ret) {
+		dev_err(c->dev, "DMA: SW-Reset hängt\n");
+		return ret;
+	}
+	for (n = 0; n < 3; n++)
+		writel(7, c->sysreg + SYSREG_CSIS_SC_CON(n));
+
+	writel(1, c->dma + DMA_CMN_CLK_CTRL);
+	writel(BIT(1), c->dma + DMA_CMN_CTRL);		/* IP_PROCESSING */
+	writel(0x100, c->dma + DMA_CMN_CFG_CSIS1);
+	writel(3, c->dma + DMA_CMN_QURGENT_EN);
+	return 0;
+}
+
+/* Link-Register wie die HAL (csi_context.cc): alle vier Kanäle, LRTE, Debug */
+static void gs101_csis_link_config(struct gs101_csis *c, void __iomem *base,
+				   u32 width, u32 height)
+{
+	unsigned int ch;
+	u32 cfg;
+
+	writel(readl(base + CSIS_DBG_OPTION_SUITE) | CSIS_DBG_OPTION_BIT23,
+	       base + CSIS_DBG_OPTION_SUITE);
+	writel(0, base + CSIS_INT_SRC0);
+	writel(0, base + CSIS_INT_SRC1);
+	cfg = gs101_csis_isp_config(readl(base + CSIS_ISP_CONFIG_CH(0)), 0,
+				    CSIS_DATAFORMAT_RAW10);
+	cfg = (cfg & ~CSIS_ISP_CONFIG_PIXEL_MODE) |
+	      FIELD_PREP(CSIS_ISP_CONFIG_PIXEL_MODE, pixel_mode);
+	writel(cfg, base + CSIS_ISP_CONFIG_CH(0));
+	for (ch = 1; ch < 4; ch++)
+		writel(gs101_csis_isp_config(readl(base + CSIS_ISP_CONFIG_CH(ch)), ch,
+					     CSIS_DATAFORMAT_UNUSED),
+		       base + CSIS_ISP_CONFIG_CH(ch));
+	writel(gs101_csis_isp_resol(width, height), base + CSIS_ISP_RESOL_CH(0));
+	writel(0x7fff7fff, base + CSIS_LRTE_CONFIG);
+	writel(0xf, base + CSIS_UPD_SDW);
+}
+
+/* EBUF-Kamera wie die HAL; Index per Modulparameter (Zuordnung unbekannt) */
+static void gs101_csis_ebuf_config(struct gs101_csis *c, u32 width, u32 height)
+{
+	unsigned int i = ebuf & 3;
+
+	writel(1, c->ebuf + EBUF_NUM_OF_CAMERAS);
+	writel(gs101_csis_ebuf_size(width, height), c->ebuf + EBUF_CHID0_SIZE(i));
+	writel(0, c->ebuf + EBUF_CHID1_SIZE(i));
+	writel(0x2c, c->ebuf + EBUF_OUT_SYNC_CTRL(i));
+	writel(1, c->ebuf + EBUF_CTRL_EN(i));
+	writel(0x42, c->ebuf + EBUF_BUF_LEVEL_THRESHOLD(i));
+	writel(0, c->ebuf + EBUF_GEN_FAKE_SIGNAL(i));
+}
+
 static void gs101_csis_hw_stop(struct gs101_csis *c)
 {
 	void __iomem *base = c->link[c->stream_link];
@@ -254,7 +332,6 @@ static int gs101_csis_stream_on(struct gs101_csis *c)
 	void __iomem *base;
 	struct media_pad *src;
 	s64 freq;
-	u32 cfg;
 	int n, ret;
 
 	if (!c->sensor)
@@ -288,6 +365,9 @@ static int gs101_csis_stream_on(struct gs101_csis *c)
 		return ret;
 	base = c->link[c->stream_link];
 
+	ret = gs101_csis_hal_power_up(c);
+	if (ret)
+		goto err_power;
 	ret = regmap_update_bits(c->pmu, GS101_PMU_PHY_CTRL_MIPI_CSIS,
 				 GS101_PMU_MIPI_PHY_ISO_BYPASS,
 				 GS101_PMU_MIPI_PHY_ISO_BYPASS);
@@ -303,13 +383,9 @@ static int gs101_csis_stream_on(struct gs101_csis *c)
 		dev_err(c->dev, "Link %u: SW-Reset hängt\n", c->stream_link);
 		goto err_hw;
 	}
-	cfg = gs101_csis_isp_config(readl(base + CSIS_ISP_CONFIG_CH(0)), 0,
-				    CSIS_DATAFORMAT_RAW10);
-	cfg = (cfg & ~CSIS_ISP_CONFIG_PIXEL_MODE) |
-	      FIELD_PREP(CSIS_ISP_CONFIG_PIXEL_MODE, pixel_mode);
-	writel(cfg, base + CSIS_ISP_CONFIG_CH(0));
-	writel(gs101_csis_isp_resol(hresol ?: fmt.format.width, vresol ?: fmt.format.height),
-	       base + CSIS_ISP_RESOL_CH(0));
+	gs101_csis_link_config(c, base, hresol ?: fmt.format.width,
+			       vresol ?: fmt.format.height);
+	gs101_csis_ebuf_config(c, fmt.format.width, fmt.format.height);
 	writel(CSIS_INT0_ERRORS, base + CSIS_INT_MSK0);
 	writel(CSIS_INT1_ERRORS | CSIS_INT1_FRAME_START | CSIS_INT1_FRAME_END,
 	       base + CSIS_INT_MSK1);

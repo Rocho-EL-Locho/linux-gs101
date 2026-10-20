@@ -19,15 +19,24 @@ static void settle_tabelle(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_csis_settle(740, 12), 12);
 }
 
+/* HAL-Werte (REA, docs/kamera/2026-10-20-k3-rea-hal.md): Interleave 3, Deskew 2 */
 static void cmn_ctrl_vier_lanes(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test, gs101_csis_cmn_ctrl(0, 4, true), 0x000F0301);
-	KUNIT_EXPECT_EQ(test, gs101_csis_cmn_ctrl(0x000F0301, 4, false), 0x000F0300);
+	KUNIT_EXPECT_EQ(test, gs101_csis_cmn_ctrl(0x4000, 4, true), 0x000F4F01);
+	KUNIT_EXPECT_EQ(test, gs101_csis_cmn_ctrl(0x000F4F01, 4, false), 0x000F4F00);
 }
 
+/* v5.4: VC in [20:16], Pixel-Modus quad (2) wie die HAL */
 static void isp_config_raw10(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test, gs101_csis_isp_config(0, 0, 0x2B), 0x10AC);
+	KUNIT_EXPECT_EQ(test, gs101_csis_isp_config(0, 0, 0x2B), 0x000020AC);
+	KUNIT_EXPECT_EQ(test, gs101_csis_isp_config(0, 1, 0x3F), 0x000120FC);
+}
+
+/* EBUF chid0_size: Breite/4 (quad) | Höhe << 16 */
+static void ebuf_size(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_csis_ebuf_size(3280, 2464), 0x09A00334);
 }
 
 static void isp_resol(struct kunit *test)
@@ -87,6 +96,7 @@ static struct kunit_case gs101_csis_hw_cases[] = {
 	KUNIT_CASE(settle_tabelle),
 	KUNIT_CASE(cmn_ctrl_vier_lanes),
 	KUNIT_CASE(isp_config_raw10),
+	KUNIT_CASE(ebuf_size),
 	KUNIT_CASE(isp_resol),
 	KUNIT_CASE(phy_cmn_ctrl),
 	KUNIT_CASE(dcphy_0504_vier_lanes),

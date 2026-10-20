@@ -370,6 +370,12 @@ static int gs101_csis_probe(struct platform_device *pdev)
 	c->sysreg = devm_platform_ioremap_resource_byname(pdev, "sysreg");
 	if (IS_ERR(c->sysreg))
 		return dev_err_probe(dev, PTR_ERR(c->sysreg), "sysreg\n");
+	c->ebuf = devm_platform_ioremap_resource_byname(pdev, "ebuf");
+	if (IS_ERR(c->ebuf))
+		return dev_err_probe(dev, PTR_ERR(c->ebuf), "ebuf\n");
+	c->dma = devm_platform_ioremap_resource_byname(pdev, "dma");
+	if (IS_ERR(c->dma))
+		return dev_err_probe(dev, PTR_ERR(c->dma), "dma\n");
 
 	c->bus_clk = devm_clk_get(dev, "bus");
 	if (IS_ERR(c->bus_clk))

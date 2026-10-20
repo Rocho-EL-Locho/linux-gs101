@@ -30,6 +30,7 @@ u32 gs101_csis_settle(u32 mbps, u32 settle_override);
 u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool enable);
 u32 gs101_csis_isp_config(u32 old, u32 vc, u32 dataformat);
 u32 gs101_csis_isp_resol(u32 width, u32 height);
+u32 gs101_csis_ebuf_size(u32 width, u32 height);
 u32 gs101_csis_phy_cmn_ctrl(unsigned int lanes, bool on);
 int gs101_csis_dcphy_seq(struct gs101_csis_wr *out, int max, unsigned int lanes,
 			 u32 mbps, u32 settle);

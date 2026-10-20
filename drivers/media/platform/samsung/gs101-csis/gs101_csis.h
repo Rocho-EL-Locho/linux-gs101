@@ -29,6 +29,8 @@ struct gs101_csis {
 	void __iomem *link[GS101_CSIS_LINKS];	/* je 0x1000 */
 	void __iomem *phy;			/* CSIS-PHY-Block, 0x10000 */
 	void __iomem *sysreg;			/* SYSREG_CSIS, 0x1000 */
+	void __iomem *ebuf;			/* CSIS-EBUF, 0x100 (K.3) */
+	void __iomem *dma;			/* CSIS-DMA, 0x10000 (K.3) */
 	struct regmap *pmu;			/* PHY-Isolation über SMC */
 	struct clk *bus_clk;			/* CMU_TOP CSIS_BUS */
 	int irq[GS101_CSIS_LINKS];

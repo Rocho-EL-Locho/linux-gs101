@@ -21,6 +21,8 @@
 #define  CSIS_CMN_CTRL_SW_RESET		BIT(1)
 #define  CSIS_CMN_CTRL_UPD_SDW_CTRL	BIT(2)
 #define  CSIS_CMN_CTRL_LANE_NUMBER	GENMASK(9, 8)	/* Lanes - 1 */
+#define  CSIS_CMN_CTRL_INTERLEAVE	GENMASK(11, 10)	/* HAL: 3 (VC und DT) */
+#define  CSIS_CMN_CTRL_DESKEW_LEVEL	GENMASK(15, 13)	/* HAL: 2 */
 #define  CSIS_CMN_CTRL_UPDATE_SHADOW	GENMASK(19, 16)
 #define  CSIS_CMN_CTRL_PHY_SEL		BIT(21)		/* 0 = D-PHY */
 #define CSIS_UPD_SDW			0x000c		/* gs101, nicht in v5.2 */
@@ -43,11 +45,14 @@
 #define CSIS_FE_INT_MSK			0x0028		/* Bit n = Frame-Ende Kanal n */
 #define CSIS_FE_INT_SRC			0x002c
 #define CSIS_ISP_CONFIG_CH(n)		(0x0040 + (n) * 0x10)
-#define  CSIS_ISP_CONFIG_VC		GENMASK(1, 0)
+/* v5.4 laut HAL-Settern: VC in [20:16] (Resetwerte CH1..3 = VC 1..3) */
 #define  CSIS_ISP_CONFIG_DATAFORMAT	GENMASK(7, 2)
 #define  CSIS_ISP_CONFIG_DECOMP_EN	BIT(8)
-#define  CSIS_ISP_CONFIG_POTF_ONLY	BIT(11)
+#define  CSIS_ISP_CONFIG_DECOMP_PREDICT	BIT(9)
+#define  CSIS_ISP_CONFIG_RGB_SWAP	BIT(10)
 #define  CSIS_ISP_CONFIG_PIXEL_MODE	GENMASK(13, 12)
+#define  CSIS_ISP_CONFIG_BIT15_14	GENMASK(15, 14)	/* HAL: 0, Bedeutung unbekannt */
+#define  CSIS_ISP_CONFIG_VC		GENMASK(20, 16)
 #define CSIS_ISP_RESOL_CH(n)		(0x0044 + (n) * 0x10)
 #define  CSIS_ISP_RESOL_HRESOL		GENMASK(15, 0)
 #define  CSIS_ISP_RESOL_VRESOL		GENMASK(31, 16)
@@ -61,12 +66,34 @@
 #define  CSIS_PHY_CMN_ENABLE_CLK	BIT(0)
 #define  CSIS_PHY_CMN_ENABLE_DAT	GENMASK(4, 1)
 
+#define CSIS_LRTE_CONFIG		0x0600		/* HAL: 0x7FFF7FFF (EPD aus) */
+#define CSIS_DBG_OPTION_SUITE		0x0690		/* HAL: Bit 23 setzen */
+#define  CSIS_DBG_OPTION_BIT23		BIT(23)
+
 #define CSIS_DATAFORMAT_RAW10		0x2b
+#define CSIS_DATAFORMAT_UNUSED		0x3f
 #define CSIS_PIXEL_MODE_DUAL		1
+#define CSIS_PIXEL_MODE_QUAD		2
+
+/* CSIS-EBUF (0x1A4C0000), Kamera i ab i * 0x20 (REA K.3) */
+#define EBUF_CTRL			0x0000
+#define EBUF_NUM_OF_CAMERAS		0x0004
+#define EBUF_CTRL_EN(i)			(0x0014 + (i) * 0x20)
+#define EBUF_OUT_SYNC_CTRL(i)		(0x0018 + (i) * 0x20)
+#define EBUF_BUF_LEVEL_THRESHOLD(i)	(0x001c + (i) * 0x20)
+#define EBUF_GEN_FAKE_SIGNAL(i)		(0x0020 + (i) * 0x20)
+#define EBUF_CHID0_SIZE(i)		(0x0024 + (i) * 0x20)
+#define EBUF_CHID1_SIZE(i)		(0x0028 + (i) * 0x20)
+
+/* CSIS-DMA (0x1A4D0000): gemeinsamer Teil (REA K.3) */
+#define DMA_CMN_CTRL			0x0008		/* Bit 0 SW-Reset, Bit 1 IP_PROCESSING */
+#define DMA_CMN_CLK_CTRL		0x0014
+#define DMA_CMN_CFG_CSIS1		0x0048		/* HAL: 0x100 */
+#define DMA_CMN_QURGENT_EN		0x00a0		/* HAL: 3 */
 
 /* SYSREG_CSIS (0x1A420000) */
 #define SYSREG_CSIS_PHY_RESET		0x0500		/* Bit n = Link n, Polarität siehe Ledger */
-#define SYSREG_CSIS_SC_CON(n)		(0x0408 + (n) * 4)	/* HAL „CSIS_SC_CON0..2" */
+#define SYSREG_CSIS_SC_CON(n)		(0x0408 + (n) * 4)	/* HAL „CSIS_SC_CON0..2", Wert 7 */
 
 /* PMU: Isolation der CSIS-DC-PHYs, Bit 0 = Bypass (Isolation aufgehoben) */
 #define GS101_PMU_PHY_CTRL_MIPI_CSIS	0x3ebc

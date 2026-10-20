@@ -75,12 +75,16 @@ u32 gs101_csis_settle(u32 mbps, u32 settle_override)
 	return gs101_csis_settle_tab[idx];
 }
 
+/* Werte wie Googles HAL (REA K.3): Interleave 3 (VC und DT), Deskew 2 */
 u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool enable)
 {
 	u32 v = old & ~(CSIS_CMN_CTRL_LANE_NUMBER | CSIS_CMN_CTRL_PHY_SEL |
-			CSIS_CMN_CTRL_CSI_EN);
+			CSIS_CMN_CTRL_CSI_EN | CSIS_CMN_CTRL_INTERLEAVE |
+			CSIS_CMN_CTRL_DESKEW_LEVEL);
 
-	v |= FIELD_PREP(CSIS_CMN_CTRL_LANE_NUMBER, lanes - 1);
+	v |= FIELD_PREP(CSIS_CMN_CTRL_LANE_NUMBER, lanes - 1) |
+	     FIELD_PREP(CSIS_CMN_CTRL_INTERLEAVE, 3) |
+	     FIELD_PREP(CSIS_CMN_CTRL_DESKEW_LEVEL, 2);
 	if (enable)
 		v |= FIELD_PREP(CSIS_CMN_CTRL_UPDATE_SHADOW, 0xf) | CSIS_CMN_CTRL_CSI_EN;
 	return v;
@@ -89,18 +93,25 @@ u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool enable)
 u32 gs101_csis_isp_config(u32 old, u32 vc, u32 dataformat)
 {
 	u32 v = old & ~(CSIS_ISP_CONFIG_VC | CSIS_ISP_CONFIG_DATAFORMAT |
-			CSIS_ISP_CONFIG_DECOMP_EN | CSIS_ISP_CONFIG_POTF_ONLY |
-			CSIS_ISP_CONFIG_PIXEL_MODE);
+			CSIS_ISP_CONFIG_DECOMP_EN | CSIS_ISP_CONFIG_DECOMP_PREDICT |
+			CSIS_ISP_CONFIG_RGB_SWAP | CSIS_ISP_CONFIG_PIXEL_MODE |
+			CSIS_ISP_CONFIG_BIT15_14);
 
 	return v | FIELD_PREP(CSIS_ISP_CONFIG_VC, vc) |
 	       FIELD_PREP(CSIS_ISP_CONFIG_DATAFORMAT, dataformat) |
-	       FIELD_PREP(CSIS_ISP_CONFIG_PIXEL_MODE, CSIS_PIXEL_MODE_DUAL);
+	       FIELD_PREP(CSIS_ISP_CONFIG_PIXEL_MODE, CSIS_PIXEL_MODE_QUAD);
 }
 
 u32 gs101_csis_isp_resol(u32 width, u32 height)
 {
 	return FIELD_PREP(CSIS_ISP_RESOL_VRESOL, height) |
 	       FIELD_PREP(CSIS_ISP_RESOL_HRESOL, width);
+}
+
+/* EBUF chid0_size: Breite in Quad-Pixeln | Höhe << 16 (HAL) */
+u32 gs101_csis_ebuf_size(u32 width, u32 height)
+{
+	return (width / 4) | (height << 16);
 }
 
 u32 gs101_csis_phy_cmn_ctrl(unsigned int lanes, bool on)

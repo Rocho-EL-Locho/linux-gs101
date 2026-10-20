@@ -15,6 +15,7 @@
 enum gs101_csis_wr_region {
 	GS101_CSIS_RG_PHY = 0,		/* PHY-Fenster des Links (S0 0x1300, S1 0x1B00, …) */
 	GS101_CSIS_RG_BIAS = 1,		/* Bias, CSIS-PHY-Block + 0x1000 */
+	GS101_CSIS_RG_SYSREG = 2,	/* SYSREG_CSIS */
 	GS101_CSIS_RG_PAUSE = 0xff,	/* usleep_range(200, 201) */
 };
 
@@ -38,5 +39,7 @@ u32 gs101_csis_dma_ctrl(bool enable);
 u32 gs101_csis_phy_cmn_ctrl(unsigned int lanes, bool on);
 int gs101_csis_dcphy_seq(struct gs101_csis_wr *out, int max, unsigned int lanes,
 			 u32 mbps, u32 settle);
+int gs101_csis_route(struct gs101_csis_wr *out, int max, unsigned int link,
+		     unsigned int ebuf_ch, unsigned int wdma);
 
 #endif /* __GS101_CSIS_HW_H__ */

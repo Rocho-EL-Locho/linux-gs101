@@ -8,6 +8,7 @@
  * Lokal für das Pixel 6, nicht für upstream.
  */
 
+#include <linux/array_size.h>
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -88,12 +89,15 @@ static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
 int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 {
 	u32 stride = gs101_csis_dma_stride(width);
+	struct gs101_csis_wr route[2];
 	void __iomem *b;
 	unsigned long flags;
-	int ret;
+	int i, n, ret;
 
-	if (wdma >= GS101_CSIS_WDMAS)
-		return -EINVAL;
+	n = gs101_csis_route(route, ARRAY_SIZE(route), c->stream_link,
+			     c->stream_ebuf, wdma);
+	if (n < 0)
+		return n;
 	if (!c->buf) {
 		c->buf = dmam_alloc_coherent(c->dev, GS101_CSIS_BUF_SIZE, &c->buf_dma,
 					     GFP_KERNEL);
@@ -130,6 +134,8 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 	writel(BIT(0), b + DMA_CH_FCNTSEQ);
 	writel(~0u, b + DMA_INT_MSK);
 	writel(~0u, b + DMA_INT_SRC);
+	for (i = 0; i < n; i++)
+		writel(route[i].val, c->sysreg + route[i].off);
 
 	ret = request_irq(c->irq_dma[c->dma_inst], gs101_csis_dma_irq, 0,
 			  dev_name(c->dev), c);
@@ -164,8 +170,9 @@ void gs101_csis_show_dma_counters(struct gs101_csis *c, struct seq_file *s)
 	unsigned int n;
 
 	mutex_lock(&c->lock);
-	seq_printf(s, "WDMA %u, Puffer %pad, %ux%u, Stride %u, Bild %zu Byte%s\n",
-		   c->dma_inst, &c->buf_dma, c->frame_width, c->frame_height,
+	seq_printf(s, "Link %u -> EBUF %u -> WDMA %u, Puffer %pad, %ux%u, Stride %u, Bild %zu Byte%s\n",
+		   c->stream_link, c->stream_ebuf, c->dma_inst, &c->buf_dma,
+		   c->frame_width, c->frame_height,
 		   c->frame_stride, c->blob.size, c->dma_armed ? ", scharf" : "");
 	spin_lock_irqsave(&c->cnt_lock, flags);
 	seq_printf(s, "DMA-IRQs %llu%s\n", c->dma_irqs,

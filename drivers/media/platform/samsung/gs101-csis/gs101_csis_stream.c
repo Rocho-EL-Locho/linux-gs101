@@ -250,6 +250,8 @@ static int gs101_csis_hal_power_up(struct gs101_csis *c)
 			return ret;
 		}
 	}
+	for (n = 0; n < GS101_CSIS_LINKS; n++)
+		writel(CSIS_CMN_CTRL_QCHANNEL_EN, c->link[n] + CSIS_CMN_CTRL);
 	writel(BIT(0), c->dma + DMA_CMN_CTRL);
 	ret = readl_poll_timeout(c->dma + DMA_CMN_CTRL, v, !(v & BIT(0)), 10, 20000);
 	if (ret) {
@@ -258,6 +260,7 @@ static int gs101_csis_hal_power_up(struct gs101_csis *c)
 	}
 	for (n = 0; n < 3; n++)
 		writel(7, c->sysreg + SYSREG_CSIS_SC_CON(n));
+	writel(0, c->ebuf + EBUF_CTRL);
 
 	writel(1, c->dma + DMA_CMN_CLK_CTRL);
 	writel(BIT(1), c->dma + DMA_CMN_CTRL);		/* IP_PROCESSING */
@@ -291,12 +294,18 @@ static void gs101_csis_link_config(struct gs101_csis *c, void __iomem *base,
 	writel(0xf, base + CSIS_UPD_SDW);
 }
 
-/* EBUF-Kamera wie die HAL; Index per Modulparameter (Zuordnung unbekannt) */
+/*
+ * EBUF-Kanal wie die HAL (FUN_0102fa60/FUN_01036dc0): Qactive, ein aktiver
+ * Kanal (num_of_cameras = Anzahl - 1), Kanal per Modulparameter. Die
+ * Zuordnung Link -> Kanal steht in SYSREG (gs101_csis_route).
+ */
 static void gs101_csis_ebuf_config(struct gs101_csis *c, u32 width, u32 height)
 {
 	unsigned int i = ebuf & 3;
 
-	writel(1, c->ebuf + EBUF_NUM_OF_CAMERAS);
+	c->stream_ebuf = i;
+	writel(EBUF_CTRL_QACTIVE, c->ebuf + EBUF_CTRL);
+	writel(0, c->ebuf + EBUF_NUM_OF_CAMERAS);
 	writel(gs101_csis_ebuf_size(width, height), c->ebuf + EBUF_CHID0_SIZE(i));
 	writel(0, c->ebuf + EBUF_CHID1_SIZE(i));
 	writel(0x2c, c->ebuf + EBUF_OUT_SYNC_CTRL(i));

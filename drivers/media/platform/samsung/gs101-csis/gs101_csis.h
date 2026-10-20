@@ -56,6 +56,7 @@ struct gs101_csis {
 	bool streaming;
 	unsigned int stream_link;
 	unsigned int stream_lanes;
+	unsigned int stream_ebuf;	/* EBUF-Kanal des Streams */
 	u32 stream_mbps, stream_settle;
 
 	/* Zähler, im Interrupt geschrieben */

@@ -24,6 +24,7 @@
 #define  CSIS_CMN_CTRL_INTERLEAVE	GENMASK(11, 10)	/* HAL: 3 (VC und DT) */
 #define  CSIS_CMN_CTRL_DESKEW_LEVEL	GENMASK(15, 13)	/* HAL: 2 */
 #define  CSIS_CMN_CTRL_UPDATE_SHADOW	GENMASK(19, 16)
+#define  CSIS_CMN_CTRL_QCHANNEL_EN	BIT(20)		/* HAL nach dem Reset */
 #define  CSIS_CMN_CTRL_PHY_SEL		BIT(21)		/* 0 = D-PHY */
 #define CSIS_UPD_SDW			0x000c		/* gs101, nicht in v5.2 */
 /*
@@ -77,6 +78,7 @@
 
 /* CSIS-EBUF (0x1A4C0000), Kamera i ab i * 0x20 (REA K.3) */
 #define EBUF_CTRL			0x0000
+#define  EBUF_CTRL_QACTIVE		BIT(1)		/* HAL „EBUF Qactive" */
 #define EBUF_NUM_OF_CAMERAS		0x0004
 #define EBUF_CTRL_EN(i)			(0x0014 + (i) * 0x20)
 #define EBUF_OUT_SYNC_CTRL(i)		(0x0018 + (i) * 0x20)
@@ -96,6 +98,7 @@
  * CSIS-WDMA 0..3 = 0x7000..0xA000 (HAL-Offsettabelle + DT-IRQ-Namen).
  */
 #define GS101_CSIS_WDMAS		4
+#define GS101_CSIS_EBUFS		4
 #define DMA_CSIS_WDMA(n)		(0x7000 + (n) * 0x1000)
 #define DMA_CH_CTRL			0x0000
 #define  DMA_CH_CTRL_ENABLE		BIT(0)
@@ -117,6 +120,8 @@
 /* SYSREG_CSIS (0x1A420000) */
 #define SYSREG_CSIS_PHY_RESET		0x0500		/* Bit n = Link n, Polarität siehe Ledger */
 #define SYSREG_CSIS_SC_CON(n)		(0x0408 + (n) * 4)	/* HAL „CSIS_SC_CON0..2", Wert 7 */
+#define SYSREG_CSIS_WDMA_IN(n)		(0x0414 + (n) * 4)	/* CSIS-WDMA n <- EBUF-Kanal */
+#define SYSREG_CSIS_EBUF_IN(n)		(0x0430 + (n) * 4)	/* EBUF-Kanal n <- Link */
 
 /* PMU: Isolation der CSIS-DC-PHYs, Bit 0 = Bypass (Isolation aufgehoben) */
 #define GS101_PMU_PHY_CTRL_MIPI_CSIS	0x3ebc

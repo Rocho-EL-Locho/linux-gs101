@@ -207,3 +207,23 @@ int gs101_csis_dcphy_seq(struct gs101_csis_wr *out, int max, unsigned int lanes,
 
 	return l.n <= max ? l.n : -ENOSPC;
 }
+
+/*
+ * Datenweg Link -> EBUF-Kanal -> CSIS-WDMA in SYSREG_CSIS (REA K.3,
+ * csi_context.cc: Start schreibt 0x430 + 4 * EBUF-Kanal = Link, die
+ * Kontext-Einrichtung 0x414 + 4 * WDMA = EBUF-Kanal). Rückgabe: Anzahl
+ * Schritte, -EINVAL bei ungültiger Nummer, -ENOSPC bei zu kleinem max.
+ */
+int gs101_csis_route(struct gs101_csis_wr *out, int max, unsigned int link,
+		     unsigned int ebuf_ch, unsigned int wdma)
+{
+	struct gs101_csis_wr_list l = { .out = out, .max = max };
+
+	if (link >= GS101_CSIS_LINKS || ebuf_ch >= GS101_CSIS_EBUFS ||
+	    wdma >= GS101_CSIS_WDMAS)
+		return -EINVAL;
+	wr(&l, GS101_CSIS_RG_SYSREG, SYSREG_CSIS_EBUF_IN(ebuf_ch), 0, link);
+	wr(&l, GS101_CSIS_RG_SYSREG, SYSREG_CSIS_WDMA_IN(wdma), 0, ebuf_ch);
+
+	return l.n <= max ? l.n : -ENOSPC;
+}

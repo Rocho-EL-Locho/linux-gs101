@@ -101,8 +101,35 @@ static void dma_werte(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_csis_dma_ctrl(false), 0x0);
 }
 
+/*
+ * SYSREG-Route (REA K.3, csi_context.cc FUN_01034b40/FUN_010347b0):
+ * 0x430 + 4 * EBUF-Kanal = Link, 0x414 + 4 * CSIS-WDMA = EBUF-Kanal.
+ */
+static void route_link_ebuf_wdma(struct kunit *test)
+{
+	struct gs101_csis_wr w[4];
+
+	KUNIT_ASSERT_EQ(test, gs101_csis_route(w, ARRAY_SIZE(w), 4, 0, 0), 2);
+	KUNIT_EXPECT_EQ(test, w[0].off, 0x430);
+	KUNIT_EXPECT_EQ(test, w[0].val, 4);
+	KUNIT_EXPECT_EQ(test, w[1].off, 0x414);
+	KUNIT_EXPECT_EQ(test, w[1].val, 0);
+	KUNIT_ASSERT_EQ(test, gs101_csis_route(w, ARRAY_SIZE(w), 7, 3, 3), 2);
+	KUNIT_EXPECT_EQ(test, w[0].off, 0x43c);
+	KUNIT_EXPECT_EQ(test, w[0].val, 7);
+	KUNIT_EXPECT_EQ(test, w[1].off, 0x420);
+	KUNIT_EXPECT_EQ(test, w[1].val, 3);
+	KUNIT_EXPECT_EQ(test, w[0].mask, 0);
+	KUNIT_EXPECT_EQ(test, w[0].region, GS101_CSIS_RG_SYSREG);
+	KUNIT_EXPECT_EQ(test, gs101_csis_route(w, ARRAY_SIZE(w), 8, 0, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_csis_route(w, ARRAY_SIZE(w), 4, 4, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_csis_route(w, ARRAY_SIZE(w), 4, 0, 4), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_csis_route(w, 1, 4, 0, 0), -ENOSPC);
+}
+
 static struct kunit_case gs101_csis_hw_cases[] = {
 	KUNIT_CASE(settle_tabelle),
+	KUNIT_CASE(route_link_ebuf_wdma),
 	KUNIT_CASE(cmn_ctrl_vier_lanes),
 	KUNIT_CASE(isp_config_raw10),
 	KUNIT_CASE(ebuf_size),

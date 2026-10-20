@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_GS101_CSIS
+	tristate "MIPI-CSI2-Empfänger CSIS für Google gs101 (Pixel 6)"
+	depends on VIDEO_DEV && MEDIA_CONTROLLER && VIDEO_V4L2_SUBDEV_API
+	depends on OF && COMMON_CLK
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	select V4L2_FWNODE
+	help
+	  Lokaler Treiber (Pixel 6, Kamera K.2): CSIS-Empfänger und DC-PHY
+	  des gs101. Nimmt den Bildstrom eines Sensors entgegen und zählt
+	  Bilder; Start/Stopp und Diagnose über debugfs. Nicht für upstream.

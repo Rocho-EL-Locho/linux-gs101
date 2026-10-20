@@ -1,0 +1,63 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Register des CSIS-Empfängers und der DC-PHY im gs101 (Kamera K.2).
+ * Offsets aus Googles Kamera-HAL (Registertabellen in liblyric_hwl.so,
+ * docs/kamera/2026-10-20-k2-hal-csis-register.txt), Bitfelder aus
+ * Samsungs CSIS v5.2 (fimc-is-hw-csi-v5_2.h, GPL).
+ *
+ * Lokal für das Pixel 6, nicht für upstream.
+ */
+#ifndef __GS101_CSIS_REGS_H__
+#define __GS101_CSIS_REGS_H__
+
+#include <linux/bits.h>
+
+#define GS101_CSIS_LINKS		8
+
+/* CSIS-Link (je 0x1000 ab 0x1A440000 + n * 0x10000) */
+#define CSIS_VERSION			0x0000
+#define CSIS_CMN_CTRL			0x0004
+#define  CSIS_CMN_CTRL_CSI_EN		BIT(0)
+#define  CSIS_CMN_CTRL_SW_RESET		BIT(1)
+#define  CSIS_CMN_CTRL_UPD_SDW_CTRL	BIT(2)
+#define  CSIS_CMN_CTRL_LANE_NUMBER	GENMASK(9, 8)	/* Lanes - 1 */
+#define  CSIS_CMN_CTRL_UPDATE_SHADOW	GENMASK(19, 16)
+#define  CSIS_CMN_CTRL_PHY_SEL		BIT(21)		/* 0 = D-PHY */
+#define CSIS_UPD_SDW			0x000c		/* gs101, nicht in v5.2 */
+#define CSIS_INT_MSK0			0x0010		/* v5.2; in der HAL nicht gelistet */
+#define CSIS_INT_SRC0			0x0014
+#define  CSIS_INT0_FRAMESTART		GENMASK(27, 24)	/* v5.2, je Kanal ein Bit */
+#define  CSIS_INT0_FRAMEEND		GENMASK(23, 20)
+#define CSIS_INT_MSK1			0x0018
+#define CSIS_INT_SRC1			0x001c
+#define CSIS_ISP_CONFIG_CH(n)		(0x0040 + (n) * 0x10)
+#define  CSIS_ISP_CONFIG_VC		GENMASK(1, 0)
+#define  CSIS_ISP_CONFIG_DATAFORMAT	GENMASK(7, 2)
+#define  CSIS_ISP_CONFIG_DECOMP_EN	BIT(8)
+#define  CSIS_ISP_CONFIG_POTF_ONLY	BIT(11)
+#define  CSIS_ISP_CONFIG_PIXEL_MODE	GENMASK(13, 12)
+#define CSIS_ISP_RESOL_CH(n)		(0x0044 + (n) * 0x10)
+#define  CSIS_ISP_RESOL_HRESOL		GENMASK(15, 0)
+#define  CSIS_ISP_RESOL_VRESOL		GENMASK(31, 16)
+#define CSIS_FRM_CNT_CH0		0x0500		/* gs101 (v5.2: 0x0100) */
+#define CSIS_PHY_STATUS			0x0700		/* v5.2 */
+#define  CSIS_PHY_STATUS_STOP_CLK	BIT(0)
+#define  CSIS_PHY_STATUS_ULPS_CLK	BIT(1)
+#define  CSIS_PHY_STATUS_STOP_DAT	GENMASK(7, 4)
+#define  CSIS_PHY_STATUS_ULPS_DAT	GENMASK(11, 8)
+#define CSIS_PHY_CMN_CTRL		0x0704
+#define  CSIS_PHY_CMN_ENABLE_CLK	BIT(0)
+#define  CSIS_PHY_CMN_ENABLE_DAT	GENMASK(4, 1)
+
+#define CSIS_DATAFORMAT_RAW10		0x2b
+#define CSIS_PIXEL_MODE_DUAL		1
+
+/* SYSREG_CSIS (0x1A420000) */
+#define SYSREG_CSIS_PHY_RESET		0x0500		/* Bit n = Link n, Polarität siehe Ledger */
+#define SYSREG_CSIS_SC_CON(n)		(0x0408 + (n) * 4)	/* HAL „CSIS_SC_CON0..2" */
+
+/* PMU: Isolation der CSIS-DC-PHYs, Bit 0 = Bypass (Isolation aufgehoben) */
+#define GS101_PMU_PHY_CTRL_MIPI_CSIS	0x3ebc
+#define GS101_PMU_MIPI_PHY_ISO_BYPASS	BIT(0)
+
+#endif /* __GS101_CSIS_REGS_H__ */

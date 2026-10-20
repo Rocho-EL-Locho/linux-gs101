@@ -116,3 +116,36 @@
 		};
 	};
 };
+
+/*
+ * Kamera K.2: CSIS-Empfänger (8 Links) + DC-PHY-Block + SYSREG_CSIS.
+ * Adressen/IRQs aus Androids lwis_csi (vendor_boot-DT). Alle Register
+ * liegen in pd_csis; der Treiber greift nur bei eingeschalteter Domäne zu.
+ * SYSREG_CSIS bewusst als eigenes reg statt syscon: eine syscon-Regmap
+ * wäre per regmap-debugfs auch bei Domäne aus lesbar (Hänger).
+ */
+&soc {
+	csis: csis@1a440000 {
+		compatible = "google,gs101-csis";
+		reg = <0x1a440000 0x1000>, <0x1a450000 0x1000>,
+		      <0x1a460000 0x1000>, <0x1a470000 0x1000>,
+		      <0x1a480000 0x1000>, <0x1a490000 0x1000>,
+		      <0x1a4a0000 0x1000>, <0x1a4b0000 0x1000>,
+		      <0x1a4f0000 0x10000>, <0x1a420000 0x1000>;
+		reg-names = "link0", "link1", "link2", "link3",
+			    "link4", "link5", "link6", "link7",
+			    "phy", "sysreg";
+		interrupts = <GIC_SPI 294 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 295 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 296 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 297 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 298 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 299 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 300 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 301 IRQ_TYPE_LEVEL_HIGH 0>;
+		power-domains = <&pd_csis>;
+		clocks = <&cmu_top CLK_GOUT_CMU_CSIS_BUS>;
+		clock-names = "bus";
+		samsung,pmu-syscon = <&pmu_system_controller>;
+	};
+};

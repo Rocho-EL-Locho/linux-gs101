@@ -192,7 +192,7 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 	writel(DMA_CH_SKIP_EN, b + DMA_CH_SKIP);
 	writel(DMA_CH_SKIP_SEQ_ONE, b + DMA_CH_SKIP_SEQ);
 	writel(DMA_FMT_RAW10, b + DMA_CH_FMT);
-	writel(height, b + DMA_CH_RESOL);
+	writel(width, b + DMA_CH_RESOL);		/* Breite, nicht Zeilen (PN9-Test r133) */
 	/* Alle Plätze auf den Puffer: ein Platzwechsel schreibt nie nach 0 */
 	for (i = 0; i < DMA_CH_ADDRS; i++)
 		writel(lower_32_bits(c->buf_dma), b + DMA_CH_ADDR(i));

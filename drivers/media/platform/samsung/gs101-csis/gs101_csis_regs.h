@@ -115,7 +115,7 @@
 #define  DMA_CH_SKIP_SEQ_ONE		0x00010000	/* HAL bei einem Puffer */
 #define DMA_CH_ADDR(n)			(0x0010 + (n) * 4)	/* ADDR1..32 */
 #define DMA_CH_ADDRS			32
-#define DMA_CH_RESOL			0x00a4		/* [14:0] Zeilen */
+#define DMA_CH_RESOL			0x00a4		/* [14:0] Breite in Pixeln (Gerätetest r133) */
 #define DMA_CH_STRIDE			0x00a8
 #define DMA_CH_FCNTSEQ			0x00b0		/* Bit n = Puffer n gültig */
 #define DMA_DATA_CTRL			0x0400

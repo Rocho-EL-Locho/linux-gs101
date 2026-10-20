@@ -386,6 +386,11 @@ static int gs101_csis_stream_on(struct gs101_csis *c)
 	gs101_csis_link_config(c, base, hresol ?: fmt.format.width,
 			       vresol ?: fmt.format.height);
 	gs101_csis_ebuf_config(c, fmt.format.width, fmt.format.height);
+	if (c->capture_req) {
+		ret = gs101_csis_dma_arm(c, fmt.format.width, fmt.format.height);
+		if (ret)
+			goto err_hw;
+	}
 	writel(CSIS_INT0_ERRORS, base + CSIS_INT_MSK0);
 	writel(CSIS_INT1_ERRORS | CSIS_INT1_FRAME_START | CSIS_INT1_FRAME_END,
 	       base + CSIS_INT_MSK1);
@@ -417,6 +422,7 @@ static int gs101_csis_stream_on(struct gs101_csis *c)
 err_irq:
 	free_irq(c->irq[c->stream_link], c);
 err_hw:
+	gs101_csis_dma_disarm(c);
 	gs101_csis_hw_stop(c);
 err_power:
 	gs101_csis_power(c, false);
@@ -448,6 +454,7 @@ static void gs101_csis_stream_off(struct gs101_csis *c)
 	if (c->sensor)
 		v4l2_subdev_call(c->sensor, video, s_stream, 0);
 	gs101_csis_wait_lp11(c);
+	gs101_csis_dma_disarm(c);
 	free_irq(c->irq[c->stream_link], c);
 	gs101_csis_hw_stop(c);
 	gs101_csis_power(c, false);
@@ -470,6 +477,38 @@ int gs101_csis_reg_write(struct gs101_csis *c, u32 off, u32 val)
 		ret = -EIO;
 	else
 		writel(val, c->link[c->streaming ? c->stream_link : c->link_id] + off);
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
+/*
+ * Ein Bild aufnehmen: Stream mit scharfer DMA starten, auf FRAME_END der
+ * DMA warten (≤ 1 s), Stream stoppen. Das Bild liegt danach in debugfs
+ * „frame" (gepacktes RAW10, Zeilen im Abstand frame_stride).
+ */
+int gs101_csis_capture(struct gs101_csis *c)
+{
+	unsigned long left;
+	int ret;
+
+	mutex_lock(&c->lock);
+	if (c->streaming) {
+		ret = -EBUSY;
+		goto out;
+	}
+	c->capture_req = true;
+	ret = gs101_csis_stream_on(c);
+	c->capture_req = false;
+	if (ret)
+		goto out;
+	left = wait_for_completion_timeout(&c->dma_done, HZ);
+	if (left)
+		c->blob.size = (size_t)c->frame_stride * c->frame_height;
+	gs101_csis_stream_off(c);
+	ret = left ? 0 : -ETIMEDOUT;
+	dev_info(c->dev, "Aufnahme WDMA %u: %s\n", c->dma_inst,
+		 left ? "Bild fertig" : "kein FRAME_END der DMA");
+out:
 	mutex_unlock(&c->lock);
 	return ret;
 }

@@ -91,6 +91,29 @@
 #define DMA_CMN_CFG_CSIS1		0x0048		/* HAL: 0x100 */
 #define DMA_CMN_QURGENT_EN		0x00a0		/* HAL: 3 */
 
+/*
+ * CSIS-DMA-Instanzen: ZSL 0..2 = 0x1000..0x3000, STRP 0..2 = 0x4000..0x6000,
+ * CSIS-WDMA 0..3 = 0x7000..0xA000 (HAL-Offsettabelle + DT-IRQ-Namen).
+ */
+#define GS101_CSIS_WDMAS		4
+#define DMA_CSIS_WDMA(n)		(0x7000 + (n) * 0x1000)
+#define DMA_CH_CTRL			0x0000
+#define  DMA_CH_CTRL_ENABLE		BIT(0)
+#define  DMA_CH_CTRL_UPDT_PTR_EN	BIT(1)
+#define DMA_CH_FMT			0x0004		/* [4:0] Datentyp, RAW10 = 7 */
+#define  DMA_FMT_RAW10			7
+#define DMA_CH_SKIP			0x0008
+#define DMA_CH_SKIP_SEQ			0x000c
+#define DMA_CH_ADDR(n)			(0x0010 + (n) * 4)	/* ADDR1..32 */
+#define DMA_CH_RESOL			0x00a4		/* [14:0] Zeilen */
+#define DMA_CH_STRIDE			0x00a8
+#define DMA_CH_FCNTSEQ			0x00b0		/* Bit n = Puffer n gültig */
+#define DMA_DATA_CTRL			0x0400
+#define DMA_INT_MSK			0x0404		/* Android-DT csi-event-info */
+#define DMA_INT_SRC			0x0408
+#define  DMA_INT_FRAME_START0		BIT(4)
+#define  DMA_INT_FRAME_END0		BIT(8)
+
 /* SYSREG_CSIS (0x1A420000) */
 #define SYSREG_CSIS_PHY_RESET		0x0500		/* Bit n = Link n, Polarität siehe Ledger */
 #define SYSREG_CSIS_SC_CON(n)		(0x0408 + (n) * 4)	/* HAL „CSIS_SC_CON0..2", Wert 7 */

@@ -143,7 +143,12 @@
 			     <GIC_SPI 298 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 299 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 300 IRQ_TYPE_LEVEL_HIGH 0>,
-			     <GIC_SPI 301 IRQ_TYPE_LEVEL_HIGH 0>;
+			     <GIC_SPI 301 IRQ_TYPE_LEVEL_HIGH 0>,
+			     /* CSIS-WDMA 0..3 (Android: csis-dma0..3) */
+			     <GIC_SPI 302 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 303 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 304 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 305 IRQ_TYPE_LEVEL_HIGH 0>;
 		power-domains = <&pd_csis>;
 		clocks = <&cmu_top CLK_GOUT_CMU_CSIS_BUS>;
 		clock-names = "bus";

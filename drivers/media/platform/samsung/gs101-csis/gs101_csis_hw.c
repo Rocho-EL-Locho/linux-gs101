@@ -10,6 +10,7 @@
 #include <linux/align.h>
 #include <linux/bitfield.h>
 #include <linux/errno.h>
+#include <linux/math.h>
 #include <linux/minmax.h>
 
 #include "gs101_csis_hw.h"
@@ -112,6 +113,17 @@ u32 gs101_csis_isp_resol(u32 width, u32 height)
 u32 gs101_csis_ebuf_size(u32 width, u32 height)
 {
 	return (width / 4) | (height << 16);
+}
+
+/* Gepacktes RAW10: 4 Pixel in 5 Byte; Zeilen auf 16 Byte ausgerichtet */
+u32 gs101_csis_dma_stride(u32 width)
+{
+	return ALIGN(DIV_ROUND_UP(width * 10, 8), 16);
+}
+
+u32 gs101_csis_dma_ctrl(bool enable)
+{
+	return enable ? (DMA_CH_CTRL_ENABLE | DMA_CH_CTRL_UPDT_PTR_EN) : 0;
 }
 
 u32 gs101_csis_phy_cmn_ctrl(unsigned int lanes, bool on)

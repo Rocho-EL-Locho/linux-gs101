@@ -92,11 +92,21 @@ static void dcphy_0504_vier_lanes(struct kunit *test)
 	}
 }
 
+/* DMA (REA K.3): Stride = RAW10-Bytes je Zeile, auf 16 Byte; CTRL ENABLE|UPDT_PTR_EN */
+static void dma_werte(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_csis_dma_stride(3280), 4112);
+	KUNIT_EXPECT_EQ(test, gs101_csis_dma_stride(1640), 2064);
+	KUNIT_EXPECT_EQ(test, gs101_csis_dma_ctrl(true), 0x3);
+	KUNIT_EXPECT_EQ(test, gs101_csis_dma_ctrl(false), 0x0);
+}
+
 static struct kunit_case gs101_csis_hw_cases[] = {
 	KUNIT_CASE(settle_tabelle),
 	KUNIT_CASE(cmn_ctrl_vier_lanes),
 	KUNIT_CASE(isp_config_raw10),
 	KUNIT_CASE(ebuf_size),
+	KUNIT_CASE(dma_werte),
 	KUNIT_CASE(isp_resol),
 	KUNIT_CASE(phy_cmn_ctrl),
 	KUNIT_CASE(dcphy_0504_vier_lanes),

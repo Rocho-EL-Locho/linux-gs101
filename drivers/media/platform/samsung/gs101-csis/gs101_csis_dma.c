@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * CSIS-WDMA (Kamera K.3): ein Bild per DMA in einen kohärenten Puffer.
+ * Registerlage und Werte per REA aus Googles HAL (docs/kamera/
+ * 2026-10-20-k3-rea-hal.md). Die SysMMU der CSIS ist nach dem Einschalten
+ * im Reset (Bypass), deshalb ein Puffer unter 4 GiB (32-Bit-DMA-Maske).
+ *
+ * Lokal für das Pixel 6, nicht für upstream.
+ */
+
+#include <linux/bitops.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/jiffies.h>
+#include <linux/module.h>
+#include <linux/seq_file.h>
+#include <linux/sizes.h>
+#include <linux/string.h>
+
+#include "gs101_csis.h"
+#include "gs101_csis_hw.h"
+
+static unsigned int wdma;
+module_param(wdma, uint, 0644);
+MODULE_PARM_DESC(wdma, "CSIS-WDMA-Instanz 0..3 für die Aufnahme");
+
+#define GS101_CSIS_BUF_SIZE	SZ_16M
+#define GS101_CSIS_DMA_STORM	10000		/* IRQs je Sekunde */
+
+static const char * const gs101_csis_dma_int_name[32] = {
+	[0] = "LINE_END0", [1] = "LINE_END1", [2] = "LINE_END2", [3] = "LINE_END3",
+	[4] = "FRAME_START0", [5] = "FRAME_START1", [6] = "FRAME_START2",
+	[7] = "FRAME_START3", [8] = "FRAME_END0", [9] = "FRAME_END1",
+	[10] = "FRAME_END2", [11] = "FRAME_END3", [12] = "FIFO_FULL", [13] = "QREQN_P",
+	[14] = "LASTDATA_ERROR", [15] = "LASTADDR_ERROR", [16] = "ABORT_DONE",
+	[17] = "FSTART_IN_FLUSH_CH0", [18] = "FSTART_IN_FLUSH_CH1",
+	[20] = "OVERLAP0", [21] = "OVERLAP1", [22] = "OVERLAP2", [23] = "OVERLAP3",
+	[24] = "FRAME_DROP0", [25] = "FRAME_DROP1", [26] = "FRAME_DROP2",
+	[27] = "FRAME_DROP3", [28] = "C2COM_LOST_FLUSH_CH0",
+	[29] = "C2COM_LOST_FLUSH_CH1", [30] = "C2COM_SLOW_RING",
+};
+
+static void __iomem *gs101_csis_wdma_base(struct gs101_csis *c)
+{
+	return c->dma + DMA_CSIS_WDMA(c->dma_inst);
+}
+
+static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
+{
+	struct gs101_csis *c = data;
+	void __iomem *b = gs101_csis_wdma_base(c);
+	unsigned long bits;
+	unsigned int n;
+	u32 src;
+
+	src = readl(b + DMA_INT_SRC);
+	if (!src)
+		return IRQ_NONE;
+	writel(src, b + DMA_INT_SRC);			/* W1C */
+
+	spin_lock(&c->cnt_lock);
+	c->dma_irqs++;
+	bits = src;
+	for_each_set_bit(n, &bits, 32)
+		c->dma_bits[n]++;
+	if (time_after(jiffies, c->dma_win_start + HZ)) {
+		c->dma_win_start = jiffies;
+		c->dma_win_irqs = 0;
+	}
+	if (++c->dma_win_irqs > GS101_CSIS_DMA_STORM && !c->dma_storm) {
+		c->dma_storm = true;
+		writel(0, b + DMA_INT_MSK);
+		disable_irq_nosync(irq);
+	}
+	spin_unlock(&c->cnt_lock);
+
+	if (src & DMA_INT_FRAME_END0) {
+		/* Einzelbild: Kanal sofort aus, sonst überschreibt das nächste Bild */
+		writel(gs101_csis_dma_ctrl(false), b + DMA_CH_CTRL);
+		complete(&c->dma_done);
+	}
+	return IRQ_HANDLED;
+}
+
+/* Aufrufer hält c->lock, Domäne an. Vor dem Sensorstart aufrufen. */
+int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
+{
+	u32 stride = gs101_csis_dma_stride(width);
+	void __iomem *b;
+	unsigned long flags;
+	int ret;
+
+	if (wdma >= GS101_CSIS_WDMAS)
+		return -EINVAL;
+	if (!c->buf) {
+		c->buf = dmam_alloc_coherent(c->dev, GS101_CSIS_BUF_SIZE, &c->buf_dma,
+					     GFP_KERNEL);
+		if (!c->buf)
+			return -ENOMEM;
+		c->blob.data = c->buf;
+	}
+	if ((size_t)stride * height > GS101_CSIS_BUF_SIZE)
+		return -EINVAL;
+
+	c->dma_inst = wdma;
+	b = gs101_csis_wdma_base(c);
+	memset(c->buf, 0, (size_t)stride * height);
+	c->blob.size = 0;
+	c->frame_stride = stride;
+	c->frame_width = width;
+	c->frame_height = height;
+
+	spin_lock_irqsave(&c->cnt_lock, flags);
+	c->dma_irqs = 0;
+	memset(c->dma_bits, 0, sizeof(c->dma_bits));
+	c->dma_win_start = jiffies;
+	c->dma_win_irqs = 0;
+	c->dma_storm = false;
+	spin_unlock_irqrestore(&c->cnt_lock, flags);
+	reinit_completion(&c->dma_done);
+
+	writel(stride, b + DMA_CH_STRIDE);
+	writel(0, b + DMA_CH_SKIP);
+	writel(0, b + DMA_CH_SKIP_SEQ);
+	writel(DMA_FMT_RAW10, b + DMA_CH_FMT);
+	writel(height, b + DMA_CH_RESOL);
+	writel(lower_32_bits(c->buf_dma), b + DMA_CH_ADDR(0));
+	writel(BIT(0), b + DMA_CH_FCNTSEQ);
+	writel(~0u, b + DMA_INT_MSK);
+	writel(~0u, b + DMA_INT_SRC);
+
+	ret = request_irq(c->irq_dma[c->dma_inst], gs101_csis_dma_irq, 0,
+			  dev_name(c->dev), c);
+	if (ret)
+		return ret;
+	writel(gs101_csis_dma_ctrl(true), b + DMA_CH_CTRL);
+	c->dma_armed = true;
+	return 0;
+}
+
+/*
+ * Aufrufer hält c->lock, Domäne an. Kanal aus, ein Bild abwarten (ein
+ * laufender Burst darf nicht in einen Puffer gehen, der danach frei ist).
+ */
+void gs101_csis_dma_disarm(struct gs101_csis *c)
+{
+	void __iomem *b;
+
+	if (!c->dma_armed)
+		return;
+	b = gs101_csis_wdma_base(c);
+	writel(gs101_csis_dma_ctrl(false), b + DMA_CH_CTRL);
+	writel(0, b + DMA_INT_MSK);
+	msleep(50);					/* > 1 Bild bei 30 fps */
+	free_irq(c->irq_dma[c->dma_inst], c);
+	c->dma_armed = false;
+}
+
+void gs101_csis_show_dma_counters(struct gs101_csis *c, struct seq_file *s)
+{
+	unsigned long flags;
+	unsigned int n;
+
+	mutex_lock(&c->lock);
+	seq_printf(s, "WDMA %u, Puffer %pad, %ux%u, Stride %u, Bild %zu Byte%s\n",
+		   c->dma_inst, &c->buf_dma, c->frame_width, c->frame_height,
+		   c->frame_stride, c->blob.size, c->dma_armed ? ", scharf" : "");
+	spin_lock_irqsave(&c->cnt_lock, flags);
+	seq_printf(s, "DMA-IRQs %llu%s\n", c->dma_irqs,
+		   c->dma_storm ? " (Sturm: gesperrt)" : "");
+	for (n = 0; n < 32; n++)
+		if (c->dma_bits[n])
+			seq_printf(s, "DMA %-22s %llu\n",
+				   gs101_csis_dma_int_name[n] ?: "?", c->dma_bits[n]);
+	spin_unlock_irqrestore(&c->cnt_lock, flags);
+	mutex_unlock(&c->lock);
+}

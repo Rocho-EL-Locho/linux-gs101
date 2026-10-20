@@ -11,6 +11,7 @@
 
 #include <linux/clk.h>
 #include <linux/debugfs.h>
+#include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/kstrtox.h>
 #include <linux/lockdep.h>
@@ -186,6 +187,28 @@ static const struct file_operations gs101_csis_regw_fops = {
 	.write = gs101_csis_regw_write,
 	.llseek = noop_llseek,
 };
+
+static ssize_t gs101_csis_capture_write(struct file *f, const char __user *buf,
+					size_t len, loff_t *ppos)
+{
+	int ret = gs101_csis_capture(f->private_data);
+
+	return ret ?: len;
+}
+
+static const struct file_operations gs101_csis_capture_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = gs101_csis_capture_write,
+	.llseek = noop_llseek,
+};
+
+static int gs101_csis_dma_counters_show(struct seq_file *s, void *data)
+{
+	gs101_csis_show_dma_counters(s->private, s);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(gs101_csis_dma_counters);
 
 static int gs101_csis_counters_show(struct seq_file *s, void *data)
 {
@@ -364,6 +387,15 @@ static int gs101_csis_probe(struct platform_device *pdev)
 		if (c->irq[n] < 0)
 			return c->irq[n];
 	}
+	for (n = 0; n < GS101_CSIS_WDMAS; n++) {
+		c->irq_dma[n] = platform_get_irq(pdev, GS101_CSIS_LINKS + n);
+		if (c->irq_dma[n] < 0)
+			return c->irq_dma[n];
+	}
+	init_completion(&c->dma_done);
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return dev_err_probe(dev, ret, "DMA-Maske\n");
 	c->phy = devm_platform_ioremap_resource_byname(pdev, "phy");
 	if (IS_ERR(c->phy))
 		return dev_err_probe(dev, PTR_ERR(c->phy), "phy\n");
@@ -413,6 +445,10 @@ static int gs101_csis_probe(struct platform_device *pdev)
 	debugfs_create_file("reset_counters", 0200, c->dbg, c, &gs101_csis_reset_fops);
 	/* Versuchszugang: "<offset> <wert>" hexadezimal, Link-Register */
 	debugfs_create_file("regw", 0200, c->dbg, c, &gs101_csis_regw_fops);
+	/* K.3: Einzelbild per DMA */
+	debugfs_create_file("capture", 0200, c->dbg, c, &gs101_csis_capture_fops);
+	debugfs_create_file("dma_counters", 0400, c->dbg, c, &gs101_csis_dma_counters_fops);
+	debugfs_create_blob("frame", 0400, c->dbg, &c->blob);
 
 	dev_info(dev, "CSIS: 8 Links, benutzt Link %u (IRQ %d), Domäne aus\n",
 		 c->link_id, c->irq[c->link_id]);

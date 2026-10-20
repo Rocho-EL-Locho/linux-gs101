@@ -7,6 +7,8 @@
 #ifndef __GS101_CSIS_H__
 #define __GS101_CSIS_H__
 
+#include <linux/completion.h>
+#include <linux/debugfs.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/spinlock.h>
@@ -66,6 +68,19 @@ struct gs101_csis {
 	bool storm_all;			/* zweite Stufe: Interrupt gesperrt */
 
 	struct notifier_block pm_nb;		/* Stream vor System-Suspend stoppen */
+
+	/* CSIS-WDMA, Einzelbild (K.3) */
+	int irq_dma[GS101_CSIS_WDMAS];
+	void *buf;				/* kohärent, 16 MiB, < 4 GiB */
+	dma_addr_t buf_dma;
+	struct debugfs_blob_wrapper blob;	/* debugfs „frame" */
+	struct completion dma_done;
+	bool capture_req, dma_armed, dma_storm;
+	unsigned int dma_inst;
+	u32 frame_stride, frame_width, frame_height;
+	u64 dma_irqs, dma_bits[32];
+	unsigned long dma_win_start;
+	u32 dma_win_irqs;
 };
 
 int gs101_csis_power(struct gs101_csis *c, bool on);
@@ -79,7 +94,13 @@ int gs101_csis_stream(struct gs101_csis *c, bool on);	/* nimmt c->lock */
 void gs101_csis_reset_counters(struct gs101_csis *c);
 void gs101_csis_show_counters(struct gs101_csis *c, struct seq_file *s);
 int gs101_csis_reg_write(struct gs101_csis *c, u32 off, u32 val);
+int gs101_csis_capture(struct gs101_csis *c);
 void gs101_csis_attach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd);
 void gs101_csis_detach_sensor(struct gs101_csis *c);
+
+/* gs101_csis_dma.c – Aufrufer hält c->lock */
+int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height);
+void gs101_csis_dma_disarm(struct gs101_csis *c);
+void gs101_csis_show_dma_counters(struct gs101_csis *c, struct seq_file *s);
 
 #endif /* __GS101_CSIS_H__ */

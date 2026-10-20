@@ -145,6 +145,12 @@ u32 gs101_csis_cmu_user_mux(u32 old)
 	return (old & ~CMU_CSIS_BUS_USER_BUSY) | CMU_CSIS_BUS_USER_MUX_SEL;
 }
 
+/* Zurück auf OSCCLK vor dem Abschalten (Review K.3 I2) */
+u32 gs101_csis_cmu_user_mux_osc(u32 old)
+{
+	return old & ~(CMU_CSIS_BUS_USER_MUX_SEL | CMU_CSIS_BUS_USER_BUSY);
+}
+
 /* APB-Takt BUSP = BUSD / 2 wie Android (cal-if blk_csis), vor dem Mux setzen */
 u32 gs101_csis_cmu_busp_div(u32 old)
 {

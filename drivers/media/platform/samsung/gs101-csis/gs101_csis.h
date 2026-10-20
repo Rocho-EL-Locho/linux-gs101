@@ -42,6 +42,7 @@ struct gs101_csis {
 	void __iomem *cmu;			/* CMU_CSIS, 0x2000 (K.3) */
 	void __iomem *sysmmu;			/* SYSMMU_CSIS0, nur lesen */
 	void __iomem *s2mpu;			/* S2MPU_CSIS0, nur lesen */
+	size_t canary_off;			/* 0 = Kanarienbereich unverändert */
 	u32 mmu_snap[29];			/* nach der Aufnahme gelesen */
 	u32 cmu_mux_seen;			/* BUS_USER beim letzten Einschalten */
 	struct regmap *pmu;			/* PHY-Isolation über SMC */
@@ -119,6 +120,7 @@ void gs101_csis_subdev_cleanup(struct gs101_csis *c);
 int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height);
 void gs101_csis_dma_disarm(struct gs101_csis *c);
 void gs101_csis_mmu_snapshot(struct gs101_csis *c);
+void gs101_csis_dma_check_canary(struct gs101_csis *c);
 void gs101_csis_show_dma_counters(struct gs101_csis *c, struct seq_file *s);
 
 #endif /* __GS101_CSIS_H__ */

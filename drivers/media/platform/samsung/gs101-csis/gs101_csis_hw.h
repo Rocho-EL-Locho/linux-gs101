@@ -40,6 +40,7 @@ u32 gs101_csis_dma_stride(u32 width);
 u32 gs101_csis_dma_ctrl(bool enable);
 u32 gs101_csis_phy_cmn_ctrl(unsigned int lanes, bool on);
 u32 gs101_csis_cmu_user_mux(u32 old);
+u32 gs101_csis_cmu_user_mux_osc(u32 old);
 u32 gs101_csis_cmu_busp_div(u32 old);
 int gs101_csis_fmt_info(u32 mbus_code, u32 *pixfmt);
 u32 gs101_csis_fmt_code(u32 pixfmt);

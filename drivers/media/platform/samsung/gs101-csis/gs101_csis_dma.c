@@ -9,6 +9,7 @@
  */
 
 #include <linux/array_size.h>
+#include <linux/bitfield.h>
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -27,8 +28,13 @@ static unsigned int wdma;
 module_param(wdma, uint, 0644);
 MODULE_PARM_DESC(wdma, "CSIS-WDMA-Instanz 0..3 für die Aufnahme");
 
+static unsigned int dbg_resol_h;
+module_param(dbg_resol_h, uint, 0644);
+MODULE_PARM_DESC(dbg_resol_h, "Diagnose: Zeilen in RESOL[29:16] (0 = wie die HAL)");
+
 #define GS101_CSIS_BUF_SIZE	SZ_16M
 #define GS101_CSIS_DMA_STORM	10000		/* IRQs je Sekunde */
+#define GS101_CSIS_CANARY	0xa5		/* hinter dem Bild, Review K.3 I1 */
 
 static const char * const gs101_csis_dma_int_name[32] = {
 	[0] = "LINE_END0", [1] = "LINE_END1", [2] = "LINE_END2", [3] = "LINE_END3",
@@ -127,6 +133,8 @@ static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
 	}
 	if (++c->dma_win_irqs > GS101_CSIS_DMA_STORM && !c->dma_storm) {
 		c->dma_storm = true;
+		/* Ohne IRQ gäbe es kein FRAME_END-Stopp mehr: Kanal sofort aus */
+		writel(gs101_csis_dma_ctrl(false), b + DMA_CH_CTRL);
 		writel(0, b + DMA_INT_MSK);
 		disable_irq_nosync(irq);
 	}
@@ -149,8 +157,10 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 	unsigned long flags;
 	int i, n, ret;
 
+	unsigned int inst = READ_ONCE(wdma);	/* einmal lesen (Review K.3 M1) */
+
 	n = gs101_csis_route(route, ARRAY_SIZE(route), c->stream_link,
-			     c->stream_ebuf, wdma);
+			     c->stream_ebuf, inst);
 	if (n < 0)
 		return n;
 	if (!c->buf) {
@@ -163,11 +173,13 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 	if ((size_t)stride * height > GS101_CSIS_BUF_SIZE)
 		return -EINVAL;
 
-	c->dma_inst = wdma;
+	c->dma_inst = inst;
 	b = gs101_csis_wdma_base(c);
 	for (i = 0; i < ARRAY_SIZE(gs101_csis_dma_dump); i++)
 		c->dma_reset[i] = readl(b + gs101_csis_dma_dump[i]);
 	memset(c->buf, 0, (size_t)stride * height);
+	memset(c->buf + (size_t)stride * height, GS101_CSIS_CANARY,
+	       GS101_CSIS_BUF_SIZE - (size_t)stride * height);
 	c->blob.size = 0;
 	c->frame_stride = stride;
 	c->frame_width = width;
@@ -192,7 +204,8 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 	writel(DMA_CH_SKIP_EN, b + DMA_CH_SKIP);
 	writel(DMA_CH_SKIP_SEQ_ONE, b + DMA_CH_SKIP_SEQ);
 	writel(DMA_FMT_RAW10, b + DMA_CH_FMT);
-	writel(width, b + DMA_CH_RESOL);		/* Breite, nicht Zeilen (PN9-Test r133) */
+	/* Breite, nicht Zeilen (PN9-Test r133); [29:16] lässt die HAL 0 */
+	writel(width | FIELD_PREP(GENMASK(29, 16), dbg_resol_h), b + DMA_CH_RESOL);
 	/* Alle Plätze auf den Puffer: ein Platzwechsel schreibt nie nach 0 */
 	for (i = 0; i < DMA_CH_ADDRS; i++)
 		writel(lower_32_bits(c->buf_dma), b + DMA_CH_ADDR(i));
@@ -229,6 +242,25 @@ void gs101_csis_dma_disarm(struct gs101_csis *c)
 	c->dma_armed = false;
 }
 
+/*
+ * Nach disarm (DMA steht): hat die DMA hinter das Bild geschrieben? Ohne
+ * Zeilengrenze im WDMA wäre das ein Überlauf in fremden Speicher, sobald
+ * der Puffer knapp bemessen ist (Review K.3 I1).
+ */
+void gs101_csis_dma_check_canary(struct gs101_csis *c)
+{
+	size_t fsize = (size_t)c->frame_stride * c->frame_height;
+	u8 *bad;
+
+	if (!c->buf || fsize >= GS101_CSIS_BUF_SIZE)
+		return;
+	bad = memchr_inv(c->buf + fsize, GS101_CSIS_CANARY, GS101_CSIS_BUF_SIZE - fsize);
+	c->canary_off = bad ? bad - (u8 *)c->buf : 0;
+	if (bad)
+		dev_err(c->dev, "WDMA schrieb hinter das Bild: ab Byte %zu (Bild %zu Byte)\n",
+			c->canary_off, fsize);
+}
+
 void gs101_csis_show_dma_counters(struct gs101_csis *c, struct seq_file *s)
 {
 	unsigned long flags;
@@ -240,6 +272,10 @@ void gs101_csis_show_dma_counters(struct gs101_csis *c, struct seq_file *s)
 		   c->frame_width, c->frame_height, c->frame_stride, c->blob.size,
 		   c->blob.size && !c->frame_complete ? " (unvollständig)" : "",
 		   c->dma_armed ? ", scharf" : "");
+	if (c->canary_off)
+		seq_printf(s, "ÜBERLAUF: Schreibzugriff hinter dem Bild ab Byte %zu\n", c->canary_off);
+	else
+		seq_puts(s, "Kanarienbereich hinter dem Bild unverändert\n");
 	seq_puts(s, "Reset-Werte:");
 	for (n = 0; n < ARRAY_SIZE(gs101_csis_dma_dump); n++)
 		seq_printf(s, " +0x%03x=0x%08x", gs101_csis_dma_dump[n], c->dma_reset[n]);

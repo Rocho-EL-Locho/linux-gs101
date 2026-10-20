@@ -35,6 +35,10 @@ MODULE_PARM_DESC(lanes, "MIPI-Lanes (0 = aus dem DT, sonst 4)");
 static unsigned int pixel_mode = CSIS_PIXEL_MODE_QUAD;
 module_param(pixel_mode, uint, 0644);
 MODULE_PARM_DESC(pixel_mode, "ISP_CONFIG PIXEL_MODE (0 einfach, 1 dual, 2 quad)");
+static unsigned int dbg_ebuf_h;
+module_param(dbg_ebuf_h, uint, 0644);
+MODULE_PARM_DESC(dbg_ebuf_h, "Diagnose: EBUF-Höhe statt Bildhöhe (0 = Bildhöhe)");
+
 static unsigned int ebuf;
 module_param(ebuf, uint, 0644);
 MODULE_PARM_DESC(ebuf, "EBUF-Kamera-Index 0..3");
@@ -306,7 +310,7 @@ static void gs101_csis_ebuf_config(struct gs101_csis *c, u32 width, u32 height)
 	c->stream_ebuf = i;
 	writel(EBUF_CTRL_QACTIVE, c->ebuf + EBUF_CTRL);
 	writel(0, c->ebuf + EBUF_NUM_OF_CAMERAS);
-	writel(gs101_csis_ebuf_size(width, height), c->ebuf + EBUF_CHID0_SIZE(i));
+	writel(gs101_csis_ebuf_size(width, dbg_ebuf_h ?: height), c->ebuf + EBUF_CHID0_SIZE(i));
 	writel(0, c->ebuf + EBUF_CHID1_SIZE(i));
 	writel(0x2c, c->ebuf + EBUF_OUT_SYNC_CTRL(i));
 	writel(1, c->ebuf + EBUF_CTRL_EN(i));
@@ -460,10 +464,11 @@ static void gs101_csis_wait_lp11(struct gs101_csis *c)
 
 static void gs101_csis_stream_off(struct gs101_csis *c)
 {
+	/* DMA zuerst anhalten: sie hat keine Zeilengrenze (Review K.3 I1) */
+	gs101_csis_dma_disarm(c);
 	if (c->sensor)
 		v4l2_subdev_call(c->sensor, video, s_stream, 0);
 	gs101_csis_wait_lp11(c);
-	gs101_csis_dma_disarm(c);
 	free_irq(c->irq[c->stream_link], c);
 	gs101_csis_hw_stop(c);
 	gs101_csis_power(c, false);
@@ -516,6 +521,7 @@ int gs101_csis_capture(struct gs101_csis *c)
 	/* Auch ein abgebrochenes Bild lesbar lassen (Diagnose), DMA steht jetzt */
 	c->frame_complete = left;
 	c->blob.size = (size_t)c->frame_stride * c->frame_height;
+	gs101_csis_dma_check_canary(c);
 	ret = left ? 0 : -ETIMEDOUT;
 	dev_info(c->dev, "Aufnahme WDMA %u: %s\n", c->dma_inst,
 		 left ? "Bild fertig" : "kein FRAME_END der DMA");

@@ -150,6 +150,14 @@ static void cmu_user_mux(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_csis_cmu_user_mux(0x20000004), 0x20000014);
 }
 
+/* Review K.3 I2: vor dem Abschalten zurück auf OSCCLK (MUX_SEL 0), BUSY nie schreiben */
+static void cmu_user_mux_osc(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_csis_cmu_user_mux_osc(0x10), 0x0);
+	KUNIT_EXPECT_EQ(test, gs101_csis_cmu_user_mux_osc(0x10011), 0x1);
+	KUNIT_EXPECT_EQ(test, gs101_csis_cmu_user_mux_osc(0x20000010), 0x20000000);
+}
+
 /* CLK_CON_DIV_DIV_CLK_CSIS_BUSP: DIVRATIO [2:0] = 1 (cal-if blk_csis), BUSY Bit 16 */
 static void cmu_busp_div(struct kunit *test)
 {
@@ -222,6 +230,7 @@ static struct kunit_case gs101_csis_hw_cases[] = {
 	KUNIT_CASE(fmt_enum_raw10),
 	KUNIT_CASE(fmt_adjust),
 	KUNIT_CASE(cmu_user_mux),
+	KUNIT_CASE(cmu_user_mux_osc),
 	KUNIT_CASE(cmu_busp_div),
 	KUNIT_CASE(route_link_ebuf_wdma),
 	KUNIT_CASE(cmn_ctrl_vier_lanes),

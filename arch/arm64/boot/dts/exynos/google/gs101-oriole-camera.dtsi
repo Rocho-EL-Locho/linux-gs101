@@ -107,6 +107,11 @@
 		dvdd-supply = <&slg51000_ldo_dummy>;
 		dovdd-supply = <&cam_dovdd>;
 		orientation = <0>;	/* Frontkamera (libcamera: Location) */
+		/*
+		 * Android SENSOR_ORIENTATION 270 (Uhrzeigersinn); libcamera/V4L2
+		 * zählen gegen den Uhrzeigersinn: (360 - 270) = 90.
+		 */
+		rotation = <90>;
 		/* MCLK-Pad wird am hsi2c_2-Controller gemuxt (s.o.) */
 
 		port {

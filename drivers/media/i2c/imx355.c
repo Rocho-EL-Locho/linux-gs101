@@ -721,6 +721,27 @@ static void imx355_update_pad_format(struct imx355 *imx355,
 	fmt->format.xfer_func = V4L2_XFER_FUNC_NONE;
 }
 
+/*
+ * Pixel 6 (lokal): Standard-Bildrate höchstens max_fps. libcamera stellt
+ * VBLANK nicht selbst; mit den 61-fps-Modi blieb die Belichtung bei 16 ms
+ * und das Vorschaubild dunkel (Kamera K.4).
+ */
+static unsigned int max_fps = 30;
+module_param(max_fps, uint, 0644);
+MODULE_PARM_DESC(max_fps, "Standard-Bildrate höchstens (0 = Vorgabe des Modus)");
+
+static u32 imx355_fll_default(struct imx355 *imx355, const struct imx355_mode *mode)
+{
+	u64 fll;
+
+	if (!max_fps)
+		return mode->fll_def;
+	/* fll = pixel_rate / (llp * fps), pixel_rate = link_freq * 2 * lanes / 10 */
+	fll = imx355->hwcfg->link_freq_menu * 2 * imx355->hwcfg->num_lanes;
+	do_div(fll, 10 * mode->llp * max_fps);
+	return clamp_t(u64, fll, mode->fll_def, IMX355_FLL_MAX);
+}
+
 static int
 imx355_set_pad_format(struct v4l2_subdev *sd,
 		      struct v4l2_subdev_state *sd_state,
@@ -755,10 +776,12 @@ imx355_set_pad_format(struct v4l2_subdev *sd,
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
 		/* Update limits and set FPS to default */
+		u32 fll = imx355_fll_default(imx355, mode);
+
 		__v4l2_ctrl_modify_range(imx355->vblank, IMX355_VBLANK_MIN,
 					 IMX355_FLL_MAX - mode->height, 1,
-					 mode->fll_def - mode->height);
-		__v4l2_ctrl_s_ctrl(imx355->vblank, mode->fll_def - mode->height);
+					 fll - mode->height);
+		__v4l2_ctrl_s_ctrl(imx355->vblank, fll - mode->height);
 
 		h_blank = mode->llp - mode->width;
 
@@ -1088,7 +1111,7 @@ static int imx355_init_controls(struct imx355 *imx355)
 			  pixel_rate, pixel_rate, 1, pixel_rate);
 
 	/* Initialize vblank/hblank/exposure parameters based on current mode */
-	vblank_def = mode->fll_def - mode->height;
+	vblank_def = imx355_fll_default(imx355, mode) - mode->height;
 	imx355->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &imx355_ctrl_ops,
 					   V4L2_CID_VBLANK, IMX355_VBLANK_MIN,
 					   IMX355_FLL_MAX - mode->height,
@@ -1101,7 +1124,7 @@ static int imx355_init_controls(struct imx355 *imx355)
 		imx355->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	/* fll >= exposure time + adjust parameter (default value is 10) */
-	exposure_max = mode->fll_def - IMX355_EXPOSURE_OFFSET;
+	exposure_max = imx355_fll_default(imx355, mode) - IMX355_EXPOSURE_OFFSET;
 	imx355->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &imx355_ctrl_ops,
 					     V4L2_CID_EXPOSURE,
 					     IMX355_EXPOSURE_MIN, exposure_max,

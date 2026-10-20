@@ -140,6 +140,13 @@ u32 gs101_csis_cmu_user_mux(u32 old)
 	return (old & ~CMU_CSIS_BUS_USER_BUSY) | CMU_CSIS_BUS_USER_MUX_SEL;
 }
 
+/* APB-Takt BUSP = BUSD / 2 wie Android (cal-if blk_csis), vor dem Mux setzen */
+u32 gs101_csis_cmu_busp_div(u32 old)
+{
+	return (old & ~(CMU_CSIS_DIV_BUSP_RATIO | CMU_CSIS_DIV_BUSP_BUSY)) |
+	       FIELD_PREP(CMU_CSIS_DIV_BUSP_RATIO, 1);
+}
+
 struct gs101_csis_wr_list {
 	struct gs101_csis_wr *out;
 	int max, n;

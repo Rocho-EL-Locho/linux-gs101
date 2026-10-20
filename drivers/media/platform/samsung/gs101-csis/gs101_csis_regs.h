@@ -128,6 +128,8 @@
 #define  CMU_CSIS_BUS_USER_MUX_SEL	BIT(4)
 #define  CMU_CSIS_BUS_USER_BUSY		BIT(16)
 #define CMU_CSIS_DIV_BUSP		0x1800		/* CLK_CON_DIV_DIV_CLK_CSIS_BUSP */
+#define  CMU_CSIS_DIV_BUSP_RATIO	GENMASK(2, 0)	/* Android: 1 (/2) */
+#define  CMU_CSIS_DIV_BUSP_BUSY		BIT(16)
 
 /* SYSREG_CSIS (0x1A420000) */
 #define SYSREG_CSIS_PHY_RESET		0x0500		/* Bit n = Link n, Polarität siehe Ledger */

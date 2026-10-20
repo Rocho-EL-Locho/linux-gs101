@@ -63,14 +63,21 @@ int gs101_csis_power(struct gs101_csis *c, bool on)
 	/*
 	 * CMU_CSIS liegt in pd_csis und startet nach jedem Einschalten mit
 	 * OSCCLK als Bustakt – zu langsam für den Link (K.3: ~39 % jeder
-	 * Zeile). Auf CLKCMU_CSIS_BUS umschalten.
+	 * Zeile). Erst den APB-Teiler auf /2 (sonst liefe BUSP mit vollen
+	 * 399 MHz), dann auf CLKCMU_CSIS_BUS umschalten.
 	 */
 	c->cmu_mux_seen = readl(c->cmu + CMU_CSIS_BUS_USER);
-	writel(gs101_csis_cmu_user_mux(c->cmu_mux_seen), c->cmu + CMU_CSIS_BUS_USER);
-	ret = readl_poll_timeout(c->cmu + CMU_CSIS_BUS_USER, v,
-				 !(v & CMU_CSIS_BUS_USER_BUSY), 1, 1000);
+	writel(gs101_csis_cmu_busp_div(readl(c->cmu + CMU_CSIS_DIV_BUSP)),
+	       c->cmu + CMU_CSIS_DIV_BUSP);
+	ret = readl_poll_timeout(c->cmu + CMU_CSIS_DIV_BUSP, v,
+				 !(v & CMU_CSIS_DIV_BUSP_BUSY), 1, 1000);
+	if (!ret) {
+		writel(gs101_csis_cmu_user_mux(c->cmu_mux_seen), c->cmu + CMU_CSIS_BUS_USER);
+		ret = readl_poll_timeout(c->cmu + CMU_CSIS_BUS_USER, v,
+					 !(v & CMU_CSIS_BUS_USER_BUSY), 1, 1000);
+	}
 	if (ret) {
-		dev_err(c->dev, "CMU_CSIS: Mux bleibt beschäftigt (0x%08x)\n", v);
+		dev_err(c->dev, "CMU_CSIS: Teiler/Mux bleibt beschäftigt (0x%08x)\n", v);
 		clk_disable_unprepare(c->bus_clk);
 		pm_runtime_put_sync(c->dev);
 		return ret;

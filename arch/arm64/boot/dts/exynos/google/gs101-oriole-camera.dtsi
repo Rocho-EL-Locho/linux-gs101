@@ -106,6 +106,7 @@
 		avdd-supply = <&slg51000_ldo1>;
 		dvdd-supply = <&slg51000_ldo_dummy>;
 		dovdd-supply = <&cam_dovdd>;
+		orientation = <0>;	/* Frontkamera (libcamera: Location) */
 		/* MCLK-Pad wird am hsi2c_2-Controller gemuxt (s.o.) */
 
 		port {

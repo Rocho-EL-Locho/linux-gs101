@@ -125,8 +125,11 @@ static irqreturn_t gs101_csis_irq(int irq, void *data)
 	writel(fs, base + CSIS_FS_INT_SRC);
 	writel(fe, base + CSIS_FE_INT_SRC);
 
-	if (fs & BIT(0))			/* Zeitstempel der Videopuffer (SOE) */
+	if (fs & BIT(0)) {			/* Zeitstempel der Videopuffer (SOE) */
 		WRITE_ONCE(c->frame_ts, ktime_get_ns());
+		if (READ_ONCE(c->dma_stream))
+			gs101_csis_video_frame_start(c);
+	}
 	/*
 	 * Bildfehler im Dauerbetrieb: Die WDMA hat keine Zeilengrenze, ein
 	 * verlorenes FS/FE könnte über den Puffer hinaus schreiben – sofort

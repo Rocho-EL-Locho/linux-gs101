@@ -109,6 +109,7 @@ struct gs101_csis {
 	spinlock_t buf_lock;			/* buf_list, buf_active, Bildzähler */
 	struct list_head buf_list;
 	struct gs101_csis_buffer *buf_active;	/* hierhin schreibt die DMA */
+	struct gs101_csis_buffer *buf_pending;	/* fertig, Abgabe beim nächsten FS */
 	u32 sequence;
 	u64 frames_done, frames_dropped;
 	bool video_on;				/* vb2 streamt (auch während Suspend) */
@@ -145,6 +146,7 @@ int gs101_csis_video_register(struct gs101_csis *c);
 void gs101_csis_video_unregister(struct gs101_csis *c);
 dma_addr_t gs101_csis_video_active_addr(struct gs101_csis *c);
 dma_addr_t gs101_csis_video_frame_done(struct gs101_csis *c, u64 ts);
+void gs101_csis_video_frame_start(struct gs101_csis *c);
 void gs101_csis_show_video_counters(struct gs101_csis *c, struct seq_file *s);
 
 /* gs101_csis_dma.c – Aufrufer hält c->lock */

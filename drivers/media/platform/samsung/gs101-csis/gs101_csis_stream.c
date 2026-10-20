@@ -104,6 +104,7 @@ static irqreturn_t gs101_csis_irq(int irq, void *data)
 	u32 src0, src1, fs, fe;
 	unsigned long bits;
 	unsigned int b;
+	int warn = 0;
 
 	src0 = readl(base + CSIS_INT_SRC0);
 	src1 = readl(base + CSIS_INT_SRC1);
@@ -137,14 +138,30 @@ static irqreturn_t gs101_csis_irq(int irq, void *data)
 		 * (Gerätetest r119).
 		 */
 		c->storm = true;
+		warn = 1;
 		writel(0, base + CSIS_INT_MSK0);
 		writel(CSIS_INT1_FRAME_START | CSIS_INT1_FRAME_END, base + CSIS_INT_MSK1);
+	} else if (c->win_irqs > 2 * GS101_CSIS_STORM_IRQS && !c->storm_all) {
+		/*
+		 * Zweite Stufe: trotz reduzierter Masken weiter Flut (z. B. eine
+		 * klebende Quelle) – alles aus und die Leitung sperren, sonst
+		 * droht ein Hardirq-Livelock. Freigabe beim Stopp (free_irq).
+		 */
+		c->storm_all = true;
+		warn = 2;
+		writel(0, base + CSIS_INT_MSK1);
+		writel(0, base + CSIS_FS_INT_MSK);
+		writel(0, base + CSIS_FE_INT_MSK);
+		disable_irq_nosync(irq);
 	}
 	spin_unlock(&c->cnt_lock);
 
-	if (c->storm)
-		dev_warn_ratelimited(c->dev, "Interrupt-Sturm auf Link %u: Fehlermasken aus\n",
-				     c->stream_link);
+	if (warn == 1)
+		dev_warn(c->dev, "Interrupt-Sturm auf Link %u: Fehlermasken aus\n",
+			 c->stream_link);
+	else if (warn == 2)
+		dev_err(c->dev, "Interrupt-Sturm auf Link %u hält an: Interrupt gesperrt\n",
+			c->stream_link);
 	return IRQ_HANDLED;
 }
 
@@ -158,6 +175,7 @@ void gs101_csis_reset_counters(struct gs101_csis *c)
 	memset(c->src1_bits, 0, sizeof(c->src1_bits));
 	c->win_irqs = 0;
 	c->storm = false;
+	c->storm_all = false;
 	spin_unlock_irqrestore(&c->cnt_lock, flags);
 }
 
@@ -378,6 +396,23 @@ int gs101_csis_reg_write(struct gs101_csis *c, u32 off, u32 val)
 		writel(val, c->link[c->streaming ? c->stream_link : c->link_id] + off);
 	mutex_unlock(&c->lock);
 	return ret;
+}
+
+/* Sensor-Unbind: Stopp und Freigabe in einem kritischen Abschnitt */
+void gs101_csis_detach_sensor(struct gs101_csis *c)
+{
+	mutex_lock(&c->lock);
+	if (c->streaming)
+		gs101_csis_stream_off(c);
+	c->sensor = NULL;
+	mutex_unlock(&c->lock);
+}
+
+void gs101_csis_attach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd)
+{
+	mutex_lock(&c->lock);
+	c->sensor = sd;
+	mutex_unlock(&c->lock);
 }
 
 int gs101_csis_stream(struct gs101_csis *c, bool on)

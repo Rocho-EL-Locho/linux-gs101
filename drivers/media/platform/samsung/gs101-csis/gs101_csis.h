@@ -61,6 +61,7 @@ struct gs101_csis {
 	unsigned long win_start;		/* Sturmerkennung: Fenster 1 s */
 	u32 win_irqs;
 	bool storm;
+	bool storm_all;			/* zweite Stufe: Interrupt gesperrt */
 
 	struct notifier_block pm_nb;		/* Stream vor System-Suspend stoppen */
 };
@@ -76,5 +77,7 @@ int gs101_csis_stream(struct gs101_csis *c, bool on);	/* nimmt c->lock */
 void gs101_csis_reset_counters(struct gs101_csis *c);
 void gs101_csis_show_counters(struct gs101_csis *c, struct seq_file *s);
 int gs101_csis_reg_write(struct gs101_csis *c, u32 off, u32 val);
+void gs101_csis_attach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd);
+void gs101_csis_detach_sensor(struct gs101_csis *c);
 
 #endif /* __GS101_CSIS_H__ */

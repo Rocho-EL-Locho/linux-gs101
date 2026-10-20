@@ -200,11 +200,17 @@ static int gs101_csis_bound(struct v4l2_async_notifier *nf, struct v4l2_subdev *
 			    struct v4l2_async_connection *asc)
 {
 	struct gs101_csis *c = container_of(nf, struct gs101_csis, notifier);
+	int ret;
 
-	c->sensor = sd;
+	/* Erst nach erfolgreicher Link-Erzeugung merken: bei Fehler ruft
+	 * v4l2-async kein unbind, der Zeiger bliebe sonst hängen. */
+	ret = v4l2_create_fwnode_links_to_pad(sd, &c->pad, MEDIA_LNK_FL_ENABLED |
+					      MEDIA_LNK_FL_IMMUTABLE);
+	if (ret)
+		return ret;
+	gs101_csis_attach_sensor(c, sd);
 	dev_info(c->dev, "Sensor %s gebunden\n", sd->name);
-	return v4l2_create_fwnode_links_to_pad(sd, &c->pad, MEDIA_LNK_FL_ENABLED |
-					       MEDIA_LNK_FL_IMMUTABLE);
+	return 0;
 }
 
 static void gs101_csis_unbind(struct v4l2_async_notifier *nf, struct v4l2_subdev *sd,
@@ -212,8 +218,7 @@ static void gs101_csis_unbind(struct v4l2_async_notifier *nf, struct v4l2_subdev
 {
 	struct gs101_csis *c = container_of(nf, struct gs101_csis, notifier);
 
-	gs101_csis_stream(c, false);
-	c->sensor = NULL;
+	gs101_csis_detach_sensor(c);
 }
 
 static int gs101_csis_complete(struct v4l2_async_notifier *nf)

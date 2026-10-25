@@ -212,15 +212,11 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
-			port@0 {
-				reg = <0>;
-
-				csis_in0: endpoint {
-					remote-endpoint = <&gn1_ep>;
-					bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
-					data-lanes = <1 2 3>;
-				};
-			};
+			/*
+			 * port@0: GN1 (C-PHY) – vorerst nicht verbunden. Die Kurz-
+			 * pakete kommen an, die Langpakete noch nicht (K.6b offen);
+			 * zum Testen per DT-Überlagerung csis_in0 <-> gn1_ep setzen.
+			 */
 
 			port@1 {
 				reg = <1>;
@@ -326,8 +322,4 @@
 
 &imx386_ep {
 	remote-endpoint = <&csis_in1>;
-};
-
-&gn1_ep {
-	remote-endpoint = <&csis_in0>;
 };

@@ -297,9 +297,9 @@ static int gs101_csis_bound(struct v4l2_async_notifier *nf, struct v4l2_subdev *
 					      c->sensor ? 0 : MEDIA_LNK_FL_ENABLED);
 	if (ret)
 		return ret;
-	gs101_csis_attach_sensor(c, sd, in->link, in->lanes);
-	dev_info(c->dev, "Sensor %s gebunden (Link %u, %u Lanes)\n", sd->name,
-		 in->link, in->lanes);
+	gs101_csis_attach_sensor(c, sd, in->link, in->lanes, in->cphy);
+	dev_info(c->dev, "Sensor %s gebunden (Link %u, %u %s)\n", sd->name,
+		 in->link, in->lanes, in->cphy ? "Trios C-PHY" : "Lanes");
 	return 0;
 }
 
@@ -336,7 +336,7 @@ static int gs101_csis_async(struct gs101_csis *c)
 
 	v4l2_async_nf_init(&c->notifier, &c->v4l2_dev);
 	fwnode_graph_for_each_endpoint(dev_fwnode(c->dev), ep) {
-		struct v4l2_fwnode_endpoint vep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
+		struct v4l2_fwnode_endpoint vep = { .bus_type = V4L2_MBUS_UNKNOWN };
 		struct fwnode_endpoint fep;
 		struct gs101_csis_asc *asc;
 
@@ -355,6 +355,7 @@ static int gs101_csis_async(struct gs101_csis *c)
 		}
 		asc->link = fep.port;
 		asc->lanes = vep.bus.mipi_csi2.num_data_lanes;
+		asc->cphy = vep.bus_type == V4L2_MBUS_CSI2_CPHY;
 		n++;
 	}
 	if (!n) {

@@ -22,8 +22,12 @@ static void settle_tabelle(struct kunit *test)
 /* HAL-Werte (REA, docs/kamera/2026-10-20-k3-rea-hal.md): Interleave 3, Deskew 2 */
 static void cmn_ctrl_vier_lanes(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test, gs101_csis_cmn_ctrl(0x4000, 4, true), 0x000F4F01);
-	KUNIT_EXPECT_EQ(test, gs101_csis_cmn_ctrl(0x000F4F01, 4, false), 0x000F4F00);
+	KUNIT_EXPECT_EQ(test, gs101_csis_cmn_ctrl(0x4000, 4, false, true), 0x000F4F01);
+	KUNIT_EXPECT_EQ(test, gs101_csis_cmn_ctrl(0x000F4F01, 4, false, false), 0x000F4F00);
+	/* C-PHY, 3 Trios (HAL, REA K.6b): PHY_SEL und Lane-Zahl 2 */
+	KUNIT_EXPECT_EQ(test, gs101_csis_cmn_ctrl(0, 3, true, true) & ~0xf0000u, 0x00204E01);
+	KUNIT_EXPECT_EQ(test, gs101_csis_cphy_settle(2715, 0), 7);
+	KUNIT_EXPECT_EQ(test, gs101_csis_cphy_settle(990, 0), 9);
 }
 
 /* v5.4: VC in [20:16], Pixel-Modus quad (2) wie die HAL */

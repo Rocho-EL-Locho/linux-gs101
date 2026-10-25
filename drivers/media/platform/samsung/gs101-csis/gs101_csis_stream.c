@@ -70,7 +70,7 @@ static const char * const gs101_csis_int1_name[32] = {
 
 /* PHY-Fenster je Link im CSIS-PHY-Block (HAL m1_dphy_sNc_gnr_con0) */
 static const u16 gs101_csis_phy_off[GS101_CSIS_LINKS] = {
-	0x1300, 0x1b00, 0x2300, 0x2600, 0x2b00, 0x3000, 0x3300, 0x3800,
+	0x1300, 0x1b00, 0x2300, 0x2800, 0x2b00, 0x3000, 0x3300, 0x3800,
 };
 #define GS101_CSIS_BIAS_OFF	0x1000
 
@@ -341,7 +341,8 @@ static void gs101_csis_hw_stop(struct gs101_csis *c)
 	void __iomem *base = c->link[c->stream_link];
 	u32 rst = gs101_csis_reset_bits(c->stream_link, c->stream_lanes);
 
-	writel(gs101_csis_cmn_ctrl(readl(base + CSIS_CMN_CTRL), c->stream_lanes, false),
+	writel(gs101_csis_cmn_ctrl(readl(base + CSIS_CMN_CTRL), c->stream_lanes,
+				   c->stream_cphy, false),
 	       base + CSIS_CMN_CTRL);
 	writel(gs101_csis_phy_cmn_ctrl(c->stream_lanes, false), base + CSIS_PHY_CMN_CTRL);
 	writel(0, base + CSIS_INT_MSK0);
@@ -375,7 +376,9 @@ static int gs101_csis_stream_on(struct gs101_csis *c, const struct v4l2_mbus_fra
 	c->stream_link = gs101_csis_link_param < GS101_CSIS_LINKS ?
 			 gs101_csis_link_param : c->link_id;
 	c->stream_lanes = lanes ?: (c->dt_lanes ?: 4);
-	if (c->stream_lanes != 4 && c->stream_lanes != 2)
+	c->stream_cphy = c->dt_cphy;
+	if (c->stream_cphy ? c->stream_lanes != 3 :
+	    c->stream_lanes != 4 && c->stream_lanes != 2)
 		return -EINVAL;
 
 	src = media_pad_remote_pad_first(&c->pads[GS101_CSIS_PAD_SINK]);
@@ -409,10 +412,15 @@ static int gs101_csis_stream_on(struct gs101_csis *c, const struct v4l2_mbus_fra
 	if (freq <= 0)
 		return freq ? freq : -EINVAL;
 	c->stream_mbps = div_u64(2 * freq, 1000000);
-	c->stream_settle = gs101_csis_settle(c->stream_mbps, settle);
-
-	n = gs101_csis_dcphy_seq(seq, ARRAY_SIZE(seq), c->stream_lanes,
-				 c->stream_mbps, c->stream_settle);
+	if (c->stream_cphy) {
+		c->stream_settle = gs101_csis_cphy_settle(c->stream_mbps, settle);
+		n = gs101_csis_cphy_seq(seq, ARRAY_SIZE(seq), c->stream_lanes,
+					c->stream_mbps, c->stream_settle);
+	} else {
+		c->stream_settle = gs101_csis_settle(c->stream_mbps, settle);
+		n = gs101_csis_dcphy_seq(seq, ARRAY_SIZE(seq), c->stream_lanes,
+					 c->stream_mbps, c->stream_settle);
+	}
 	if (n < 0)
 		return n;
 
@@ -454,8 +462,11 @@ static int gs101_csis_stream_on(struct gs101_csis *c, const struct v4l2_mbus_fra
 	       base + CSIS_INT_MSK1);
 	writel(BIT(0), base + CSIS_FS_INT_MSK);
 	writel(BIT(0), base + CSIS_FE_INT_MSK);
-	writel(gs101_csis_phy_cmn_ctrl(c->stream_lanes, true), base + CSIS_PHY_CMN_CTRL);
-	writel(gs101_csis_cmn_ctrl(readl(base + CSIS_CMN_CTRL), c->stream_lanes, true),
+	/* Bei C-PHY wie die HAL fest 0x1F */
+	writel(gs101_csis_phy_cmn_ctrl(c->stream_cphy ? 4 : c->stream_lanes, true),
+	       base + CSIS_PHY_CMN_CTRL);
+	writel(gs101_csis_cmn_ctrl(readl(base + CSIS_CMN_CTRL), c->stream_lanes,
+				   c->stream_cphy, true),
 	       base + CSIS_CMN_CTRL);
 	writel(0xf, base + CSIS_UPD_SDW);
 
@@ -589,6 +600,7 @@ static void gs101_csis_activate(struct gs101_csis *c, const struct gs101_csis_in
 	c->sensor = in->sd;
 	c->link_id = in->link;
 	c->dt_lanes = in->lanes;
+	c->dt_cphy = in->cphy;
 }
 
 /* Sensor-Unbind: Stopp und Freigabe in einem kritischen Abschnitt */
@@ -612,13 +624,13 @@ void gs101_csis_detach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd)
 
 /* Der erste gebundene Sensor wird aktiv */
 void gs101_csis_attach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd,
-			      unsigned int link, unsigned int lanes)
+			      unsigned int link, unsigned int lanes, bool cphy)
 {
 	mutex_lock(&c->lock);
 	if (c->n_inputs < ARRAY_SIZE(c->inputs)) {
 		struct gs101_csis_input *in = &c->inputs[c->n_inputs++];
 
-		*in = (struct gs101_csis_input){ sd, link, lanes };
+		*in = (struct gs101_csis_input){ sd, link, lanes, cphy };
 		if (!c->sensor)
 			gs101_csis_activate(c, in);
 	}

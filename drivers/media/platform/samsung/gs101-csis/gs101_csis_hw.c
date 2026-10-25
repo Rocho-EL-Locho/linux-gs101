@@ -77,8 +77,11 @@ u32 gs101_csis_settle(u32 mbps, u32 settle_override)
 	return gs101_csis_settle_tab[idx];
 }
 
-/* Werte wie Googles HAL (REA K.3): Interleave 3 (VC und DT), Deskew 2 */
-u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool enable)
+/*
+ * Werte wie Googles HAL (REA K.3): Interleave 3 (VC und DT), Deskew 2; bei
+ * C-PHY PHY_SEL und Trios - 1 als Lane-Zahl (REA K.6b).
+ */
+u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool cphy, bool enable)
 {
 	u32 v = old & ~(CSIS_CMN_CTRL_LANE_NUMBER | CSIS_CMN_CTRL_PHY_SEL |
 			CSIS_CMN_CTRL_CSI_EN | CSIS_CMN_CTRL_INTERLEAVE |
@@ -87,6 +90,8 @@ u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool enable)
 	v |= FIELD_PREP(CSIS_CMN_CTRL_LANE_NUMBER, lanes - 1) |
 	     FIELD_PREP(CSIS_CMN_CTRL_INTERLEAVE, 3) |
 	     FIELD_PREP(CSIS_CMN_CTRL_DESKEW_LEVEL, 2);
+	if (cphy)
+		v |= CSIS_CMN_CTRL_PHY_SEL;
 	if (enable)
 		v |= FIELD_PREP(CSIS_CMN_CTRL_UPDATE_SHADOW, 0xf) | CSIS_CMN_CTRL_CSI_EN;
 	return v;
@@ -350,6 +355,55 @@ int gs101_csis_dcphy_seq(struct gs101_csis_wr *out, int max, unsigned int lanes,
 		wr(&l, GS101_CSIS_RG_PHY, b + 0x00, 0, 0x1);		/* SD_GNR_CON0: an */
 	}
 	wr(&l, GS101_CSIS_RG_PAUSE, 0, 0, 0);
+
+	return l.n <= max ? l.n : -ENOSPC;
+}
+
+/* C-PHY-Settle wie die Kamera-HAL: 7 ab 1000 Msps, sonst 9 */
+u32 gs101_csis_cphy_settle(u32 msps, u32 settle_override)
+{
+	if (settle_override)
+		return settle_override;
+	return ((msps + 9) & ~9u) > 999 ? 7 : 9;
+}
+
+/*
+ * DC-PHY im C-PHY-Modus (Kamera-HAL csi_context.cc FUN_01035a10, Zweig
+ * use_cphy, REA K.6b): Bias mit I_MUX 530 mV, je Trio t das Fenster
+ * +0x100 * t (wie die Daten-Lanes bei D-PHY), keine Takt-Lane, kein
+ * Deskew. Die HAL schaltet vorab nichts ab und das Trio zuerst ein.
+ */
+int gs101_csis_cphy_seq(struct gs101_csis_wr *out, int max, unsigned int trios,
+			u32 msps, u32 settle)
+{
+	struct gs101_csis_wr_list l = { .out = out, .max = max };
+	unsigned int i;
+
+	wr(&l, GS101_CSIS_RG_BIAS, 0x0000, 0, 0x10);			/* M_BIAS_CON0 */
+	wr(&l, GS101_CSIS_RG_BIAS, 0x0004, 0, 0x110);			/* M_BIAS_CON1 */
+	wr(&l, GS101_CSIS_RG_BIAS, 0x0008, 0, 0x3223);			/* M_BIAS_CON2 */
+	wr(&l, GS101_CSIS_RG_BIAS, 0x000c, 0, 0);			/* M_BIAS_CON3 */
+	wr(&l, GS101_CSIS_RG_BIAS, 0x0010, 0, 0x40);			/* M_BIAS_CON4 */
+
+	for (i = 1; i <= trios; i++) {
+		u16 b = i * 0x100;
+
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x00, 0, 0x1);		/* SD_GNR_CON0: an */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x04, 0, 0x1450);		/* SD_GNR_CON1 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x08, 0, 0x9);		/* SD_ANA_CON0 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x0c, 0, 0x82b8);		/* SD_ANA_CON1 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x10, 0, 0x1);		/* SD_ANA_CON2 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x14, 0, 0x8600);		/* SD_ANA_CON3 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x18, 0, 0x4000);		/* SD_ANA_CON4 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x1c, 0, 0x200);		/* SD_ANA_CON5 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x20, 0, 0x638);		/* SD_ANA_CON6 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x24, 0, 0x40);		/* SD_ANA_CON7 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x30, 0xff, settle);	/* SD_TIME_CON0 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x30, 0x100, (msps <= 499) << 8);
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x34, 0, 0x32);		/* SD_TIME_CON1 */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x64, 0, 0x1503);		/* nur C-PHY */
+		wr(&l, GS101_CSIS_RG_PHY, b + 0x68, 0, 0x32);		/* nur C-PHY */
+	}
 
 	return l.n <= max ? l.n : -ENOSPC;
 }

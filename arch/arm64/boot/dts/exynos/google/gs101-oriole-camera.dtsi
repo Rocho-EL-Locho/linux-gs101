@@ -203,13 +203,24 @@
 		assigned-clock-rates = <399360000>;
 		samsung,pmu-syscon = <&pmu_system_controller>;
 		/*
-		 * Je Sensor ein Port, Port-Nummer = CSIS-Link (K.6): Ultraweit
-		 * IMX386 an Link 1 (HAL), Frontsensor IMX355 an Link 4 (Link-Suche
-		 * K.2). Alle an derselben Senke, der aktivierte Link wählt.
+		 * Je Sensor ein Port, Port-Nummer = CSIS-Link (K.6): Hauptkamera
+		 * GN1 an Link 0 (C-PHY), Ultraweit IMX386 an Link 1 (HAL),
+		 * Frontsensor IMX355 an Link 4 (Link-Suche K.2). Alle an derselben
+		 * Senke, der aktivierte Link wählt.
 		 */
 		ports {
 			#address-cells = <1>;
 			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				csis_in0: endpoint {
+					remote-endpoint = <&gn1_ep>;
+					bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+					data-lanes = <1 2 3>;
+				};
+			};
 
 			port@1 {
 				reg = <1>;
@@ -275,10 +286,7 @@
 		rotation = <90>;
 
 		port {
-			/*
-			 * C-PHY, 3 Trios, ~2716 Msps (HAL), CSIS-Link 0. Noch nicht
-			 * mit dem CSIS verbunden: gs101-csis kann C-PHY erst ab K.6b.
-			 */
+			/* C-PHY, 3 Trios, ~2716 Msps (HAL), CSIS-Link 0 */
 			gn1_ep: endpoint {
 				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
 				data-lanes = <1 2 3>;
@@ -318,4 +326,8 @@
 
 &imx386_ep {
 	remote-endpoint = <&csis_in1>;
+};
+
+&gn1_ep {
+	remote-endpoint = <&csis_in0>;
 };

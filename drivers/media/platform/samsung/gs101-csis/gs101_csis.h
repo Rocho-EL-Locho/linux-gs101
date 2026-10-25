@@ -42,13 +42,15 @@ enum {
 struct gs101_csis_input {
 	struct v4l2_subdev *sd;
 	unsigned int link;
-	unsigned int lanes;
+	unsigned int lanes;	/* bei C-PHY: Trios */
+	bool cphy;
 };
 
 struct gs101_csis_asc {
 	struct v4l2_async_connection asc;
 	unsigned int link;
 	unsigned int lanes;
+	bool cphy;
 };
 
 struct gs101_csis_buffer {
@@ -87,6 +89,7 @@ struct gs101_csis {
 	struct v4l2_async_notifier notifier;
 	struct v4l2_subdev *sensor;		/* aktiver Sensor, NULL: keiner */
 	unsigned int dt_lanes;			/* data-lanes des aktiven Sensors */
+	bool dt_cphy;				/* aktiver Sensor sendet C-PHY */
 	struct gs101_csis_input inputs[GS101_CSIS_LINKS];
 	unsigned int n_inputs;
 
@@ -94,6 +97,7 @@ struct gs101_csis {
 	bool streaming;
 	unsigned int stream_link;
 	unsigned int stream_lanes;
+	bool stream_cphy;
 	unsigned int stream_ebuf;	/* EBUF-Kanal des Streams */
 	u32 stream_mbps, stream_settle;
 
@@ -155,7 +159,7 @@ int gs101_csis_capture(struct gs101_csis *c);
 int gs101_csis_stream_video(struct gs101_csis *c, const struct v4l2_mbus_framefmt *mf);
 void gs101_csis_video_resume(struct gs101_csis *c);
 void gs101_csis_attach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd,
-			      unsigned int link, unsigned int lanes);
+			      unsigned int link, unsigned int lanes, bool cphy);
 void gs101_csis_detach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd);
 int gs101_csis_select_sensor(struct gs101_csis *c, struct v4l2_subdev *sd, bool on);
 

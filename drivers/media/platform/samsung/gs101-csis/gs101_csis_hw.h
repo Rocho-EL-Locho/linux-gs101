@@ -33,7 +33,7 @@ struct gs101_csis_wr {
 #define GS101_CSIS_DCPHY_MAX_WR	96
 
 u32 gs101_csis_settle(u32 mbps, u32 settle_override);
-u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool enable);
+u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool cphy, bool enable);
 u32 gs101_csis_isp_config(u32 old, u32 vc, u32 dataformat);
 u32 gs101_csis_isp_resol(u32 width, u32 height);
 u32 gs101_csis_ebuf_size(u32 width, u32 height);
@@ -81,6 +81,9 @@ bool gs101_csis_mbus_same(const struct v4l2_mbus_framefmt *a,
 #define GS101_CSIS_MAX_SIZE	8192
 int gs101_csis_dcphy_seq(struct gs101_csis_wr *out, int max, unsigned int lanes,
 			 u32 mbps, u32 settle);
+u32 gs101_csis_cphy_settle(u32 msps, u32 settle_override);
+int gs101_csis_cphy_seq(struct gs101_csis_wr *out, int max, unsigned int trios,
+			u32 msps, u32 settle);
 int gs101_csis_route(struct gs101_csis_wr *out, int max, unsigned int link,
 		     unsigned int ebuf_ch, unsigned int wdma);
 

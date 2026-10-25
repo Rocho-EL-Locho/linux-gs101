@@ -280,6 +280,15 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&hsi2c1_bus &sensor_mclk4_fn>;
 
+	/* Fokusaktor der GN1 (Android-DT actuator@0 „act-ak7377“) */
+	ak7377: lens@c {
+		compatible = "asahi-kasei,ak7377";
+		reg = <0x0c>;
+		ldo1-supply = <&slg51000_ldo1>;
+		ldo2-supply = <&slg51000_ldo2>;
+		ldo3-supply = <&slg51000_ldo3>;
+	};
+
 	gn1: sensor@3d {
 		compatible = "samsung,s5kgn1";
 		reg = <0x3d>;
@@ -292,6 +301,7 @@
 		vdd3-supply = <&slg51000_ldo3>;
 		orientation = <1>;	/* Rückkamera */
 		rotation = <270>;	/* Snapshot: 90 stand auf dem Kopf */
+		lens-focus = <&ak7377>;
 
 		port {
 			/* C-PHY, 3 Trios, ~2716 Msps (HAL), CSIS-Link 0 */

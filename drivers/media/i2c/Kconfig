@@ -930,6 +930,15 @@ config VIDEO_AD5820
 	  This is a driver for the AD5820 camera lens voice coil.
 	  It is used for example in Nokia N900 (RX-51).
 
+config VIDEO_AK7377
+	tristate "AK7377 lens voice coil support (Pixel 6 main camera)"
+	depends on I2C && VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	help
+	  Asahi Kasei AK7377 VCM driver for the focus lens of the Google
+	  Pixel 6 main camera. Local, not for upstream.
+
 config VIDEO_AK7375
 	tristate "AK7375 lens voice coil support"
 	help

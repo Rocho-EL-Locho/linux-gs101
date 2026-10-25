@@ -12,6 +12,8 @@
  *  - 4 Lanes @24 MHz -> link-frequency 360 MHz (imx355 rechnet das aus ext_clk).
  */
 
+#include <dt-bindings/media/video-interfaces.h>
+
 / {
 	cam_dovdd: regulator-cam-dovdd {
 		compatible = "regulator-fixed";
@@ -270,6 +272,19 @@
 		vdd2-supply = <&slg51000_ldo2>;
 		vdd3-supply = <&slg51000_ldo3>;
 		orientation = <1>;	/* Rückkamera */
+		rotation = <90>;
+
+		port {
+			/*
+			 * C-PHY, 3 Trios, ~2716 Msps (HAL), CSIS-Link 0. Noch nicht
+			 * mit dem CSIS verbunden: gs101-csis kann C-PHY erst ab K.6b.
+			 */
+			gn1_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <1 2 3>;
+				link-frequencies = /bits/ 64 <1357824000>;
+			};
+		};
 	};
 };
 

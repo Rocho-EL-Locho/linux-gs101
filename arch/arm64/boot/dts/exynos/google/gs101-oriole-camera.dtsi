@@ -279,7 +279,7 @@
 		vdd2-supply = <&slg51000_ldo2>;
 		vdd3-supply = <&slg51000_ldo3>;
 		orientation = <1>;	/* Rückkamera */
-		rotation = <90>;
+		rotation = <270>;	/* Snapshot: 90 stand auf dem Kopf */
 
 		port {
 			/* C-PHY, 3 Trios, ~2716 Msps (HAL), CSIS-Link 0 */
@@ -308,7 +308,7 @@
 		vdd1-supply = <&slg51000_ldo1>;
 		vdd4-supply = <&slg51000_ldo4>;
 		orientation = <1>;	/* Rückkamera */
-		rotation = <90>;
+		rotation = <270>;	/* Snapshot: 90 stand auf dem Kopf */
 
 		port {
 			/* 4 Lanes D-PHY, 1548 Mbit/s je Lane (HAL), CSIS-Link 1 */

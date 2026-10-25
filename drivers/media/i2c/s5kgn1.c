@@ -2133,9 +2133,13 @@ static inline struct gn1 *to_gn1(struct v4l2_subdev *sd)
 
 /*
  * Die HAL startet mit 0x0101 = 3 (H+V gespiegelt); die Bayer-Ordnung ist
- * daher am Bild zu bestimmen: 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR.
+ * daher am Bild bestimmt (K.6c): GBRG in allen Modi. Belege: Farbbalken
+ * (0x0600 = 2) im Modus 4080x3072 – Gelb ohne Phase (0,1), Cyan ohne (1,0);
+ * Szenenbilder aller drei Modi – Grün auf (0,0)/(1,1) (Korrelation 0,9998).
+ * Das Testbild der Modi 4080x2288/2032x1536 ist um ein Pixel versetzt.
+ * 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR.
  */
-static unsigned int bayer = 1;
+static unsigned int bayer = 2;
 module_param(bayer, uint, 0444);
 MODULE_PARM_DESC(bayer, "Bayer-Ordnung 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR");
 

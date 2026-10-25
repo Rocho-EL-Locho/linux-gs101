@@ -582,6 +582,7 @@ static int gs101_csis_probe(struct platform_device *pdev)
 	debugfs_create_file("dma_counters", 0400, c->dbg, c, &gs101_csis_dma_counters_fops);
 	debugfs_create_file("video", 0400, c->dbg, c, &gs101_csis_video_fops);
 	debugfs_create_blob("frame", 0400, c->dbg, &c->blob);
+	debugfs_create_blob("pdframe", 0400, c->dbg, &c->pdblob);
 
 	dev_info(dev, "CSIS: 8 Links, benutzt Link %u (IRQ %d), Domäne aus\n",
 		 c->link_id, c->irq[c->link_id]);

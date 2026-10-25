@@ -92,6 +92,9 @@ struct gs101_csis_ring_step gs101_csis_ring_fs(struct gs101_csis_ring *r, void *
  */
 #define GS101_CSIS_GUARD_LINES	64
 u32 gs101_csis_buf_size(const struct v4l2_pix_format *pix);
+u32 gs101_csis_pd_stride(u32 pd_width);
+u32 gs101_csis_pd_offset(const struct v4l2_pix_format *pix);
+u32 gs101_csis_pd_sizeimage(const struct v4l2_pix_format *pix, u32 pd_width, u32 pd_height);
 int gs101_csis_video_fmt_check(const struct v4l2_mbus_framefmt *mf,
 			       const struct v4l2_pix_format *pix);
 bool gs101_csis_mbus_same(const struct v4l2_mbus_framefmt *a,

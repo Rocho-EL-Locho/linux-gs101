@@ -292,6 +292,28 @@ u32 gs101_csis_buf_size(const struct v4l2_pix_format *pix)
 }
 
 /*
+ * PD-Zeilen (K.6e) hinter dem Bild im selben Puffer: dicht gepacktes RAW10
+ * wie die HAL (ch1_stride 5080 bei 4064 Pixeln), Beginn auf 256 Byte.
+ */
+u32 gs101_csis_pd_stride(u32 pd_width)
+{
+	return pd_width * 10 / 8;
+}
+
+u32 gs101_csis_pd_offset(const struct v4l2_pix_format *pix)
+{
+	return ALIGN(pix->bytesperline * pix->height, 256);
+}
+
+/* sizeimage mit PD-Bereich; ohne PD (pd_width 0) nur das Bild */
+u32 gs101_csis_pd_sizeimage(const struct v4l2_pix_format *pix, u32 pd_width, u32 pd_height)
+{
+	if (!pd_width || !pd_height)
+		return pix->bytesperline * pix->height;
+	return gs101_csis_pd_offset(pix) + gs101_csis_pd_stride(pd_width) * pd_height;
+}
+
+/*
  * Passt das Busformat, mit dem die DMA programmiert wird, zum Videoformat,
  * gegen das die Puffer bemessen sind? 0 oder -EPIPE.
  */

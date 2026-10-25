@@ -110,14 +110,28 @@ static void __iomem *gs101_csis_wdma_base(struct gs101_csis *c)
 }
 
 /* Pufferadresse in alle Plätze und Zeiger übernehmen (UPDT_PTR_EN) */
-static void gs101_csis_dma_load(struct gs101_csis *c, void __iomem *b, dma_addr_t addr)
+static void gs101_csis_dma_load_ch(void __iomem *ch, dma_addr_t addr)
 {
 	unsigned int i;
 
 	/* Alle Plätze auf den Puffer: ein Platzwechsel schreibt nie nach 0 */
 	for (i = 0; i < DMA_CH_ADDRS; i++)
-		writel(lower_32_bits(addr), b + DMA_CH_ADDR(i));
-	writel(gs101_csis_dma_ctrl(true), b + DMA_CH_CTRL);
+		writel(lower_32_bits(addr), ch + DMA_CH_ADDR(i));
+	writel(gs101_csis_dma_ctrl(true), ch + DMA_CH_CTRL);
+}
+
+/* Bild auf Kanal 0, im Dauerbetrieb die PD-Zeilen dahinter auf Kanal 1 (K.6e) */
+static void gs101_csis_dma_load(struct gs101_csis *c, void __iomem *b, dma_addr_t addr)
+{
+	gs101_csis_dma_load_ch(b, addr);
+	if (c->pd_capture && c->dma_stream)
+		gs101_csis_dma_load_ch(b + DMA_CH1, addr + c->pd_offset);
+}
+
+static void gs101_csis_dma_stop(struct gs101_csis *c, void __iomem *b)
+{
+	writel(gs101_csis_dma_ctrl(false), b + DMA_CH_CTRL);
+	writel(gs101_csis_dma_ctrl(false), b + DMA_CH1 + DMA_CH_CTRL);
 }
 
 static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
@@ -144,8 +158,8 @@ static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
 	}
 	if (++c->dma_win_irqs > GS101_CSIS_DMA_STORM && !c->dma_storm) {
 		c->dma_storm = true;
-		/* Ohne IRQ gäbe es kein FRAME_END-Stopp mehr: Kanal sofort aus */
-		writel(gs101_csis_dma_ctrl(false), b + DMA_CH_CTRL);
+		/* Ohne IRQ gäbe es kein FRAME_END-Stopp mehr: Kanäle sofort aus */
+		gs101_csis_dma_stop(c, b);
 		writel(0, b + DMA_INT_MSK);
 		disable_irq_nosync(irq);
 	}
@@ -159,6 +173,8 @@ static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
 	 */
 	if (READ_ONCE(c->dma_stream))
 		return IRQ_HANDLED;
+	if (src & DMA_INT_FRAME_END1)
+		writel(gs101_csis_dma_ctrl(false), b + DMA_CH1 + DMA_CH_CTRL);
 	if (src & DMA_INT_FRAME_END0) {
 		/* Einzelbild: Kanal sofort aus, sonst überschreibt das nächste Bild */
 		writel(gs101_csis_dma_ctrl(false), b + DMA_CH_CTRL);
@@ -218,6 +234,17 @@ static int gs101_csis_dma_program(struct gs101_csis *c, u32 width, u32 height,
 	/* Breite, nicht Zeilen (PN9-Test r133); [29:16] lässt die HAL 0 */
 	writel(width | FIELD_PREP(GENMASK(29, 16), dbg_resol_h), b + DMA_CH_RESOL);
 	writel(BIT(0), b + DMA_CH_FCNTSEQ);
+	if (c->pd_w) {
+		/* HAL-Grundzustand mit PD auf Kanal 1: Format und Breite immer (K.6e) */
+		writel(DMA_FMT_RAW10, b + DMA_CH1 + DMA_CH_FMT);
+		writel(c->pd_w, b + DMA_CH1 + DMA_CH_RESOL);
+	}
+	if (c->pd_capture) {
+		writel(c->pd_stride, b + DMA_CH1 + DMA_CH_STRIDE);
+		writel(DMA_CH_SKIP_EN, b + DMA_CH1 + DMA_CH_SKIP);
+		writel(DMA_CH_SKIP_SEQ_ONE, b + DMA_CH1 + DMA_CH_SKIP_SEQ);
+		writel(BIT(0), b + DMA_CH1 + DMA_CH_FCNTSEQ);
+	}
 	writel(c->dma_stream ? GS101_CSIS_DMA_STREAM_IRQS : ~0u, b + DMA_INT_MSK);
 	writel(~0u, b + DMA_INT_SRC);
 	for (i = 0; i < n; i++)
@@ -228,6 +255,8 @@ static int gs101_csis_dma_program(struct gs101_csis *c, u32 width, u32 height,
 	if (ret)
 		return ret;
 	gs101_csis_dma_load(c, b, addr);
+	if (c->pd_capture && !c->dma_stream)
+		gs101_csis_dma_load_ch(b + DMA_CH1, c->pdbuf_dma);
 	c->dma_armed = true;
 	return 0;
 }
@@ -246,6 +275,20 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 	}
 	if (fsize > GS101_CSIS_BUF_SIZE)
 		return -EINVAL;
+	if (c->pd_capture) {
+		size_t pdsize = (size_t)c->pd_stride * c->pd_h;
+
+		if (pdsize > SZ_4M)
+			return -EINVAL;
+		if (!c->pdbuf) {
+			c->pdbuf = dmam_alloc_coherent(c->dev, SZ_4M, &c->pdbuf_dma, GFP_KERNEL);
+			if (!c->pdbuf)
+				return -ENOMEM;
+			c->pdblob.data = c->pdbuf;
+		}
+		memset(c->pdbuf, 0, SZ_4M);
+		c->pdblob.size = 0;
+	}
 	memset(c->buf, 0, fsize);
 	memset(c->buf + fsize, GS101_CSIS_CANARY, GS101_CSIS_BUF_SIZE - fsize);
 	c->blob.size = 0;
@@ -275,7 +318,7 @@ void gs101_csis_dma_disarm(struct gs101_csis *c)
 	/* Unter buf_lock: Der Link-IRQ lädt danach nichts mehr (schaltet nicht wieder ein) */
 	spin_lock_irqsave(&c->buf_lock, flags);
 	c->dma_stream = false;
-	writel(gs101_csis_dma_ctrl(false), b + DMA_CH_CTRL);
+	gs101_csis_dma_stop(c, b);
 	spin_unlock_irqrestore(&c->buf_lock, flags);
 	writel(0, b + DMA_INT_MSK);
 	msleep(50);					/* > 1 Bild bei 30 fps */
@@ -297,7 +340,7 @@ void gs101_csis_dma_fault(struct gs101_csis *c)
 {
 	if (!READ_ONCE(c->dma_armed) || !c->dma_stream || c->dma_fault)
 		return;
-	writel(gs101_csis_dma_ctrl(false), gs101_csis_wdma_base(c) + DMA_CH_CTRL);
+	gs101_csis_dma_stop(c, gs101_csis_wdma_base(c));
 	WRITE_ONCE(c->dma_fault, true);
 	dev_err(c->dev, "Bildfehler auf dem Link: DMA angehalten\n");
 	vb2_queue_error(&c->queue);

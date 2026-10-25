@@ -152,15 +152,23 @@ static struct gs101_csis_buffer *to_csis_buf(struct vb2_buffer *vb)
 	return container_of(to_vb2_v4l2_buffer(vb), struct gs101_csis_buffer, vb);
 }
 
-/* Pixelformat auf Unterstütztes bringen, bytesperline/sizeimage füllen */
-static void gs101_csis_video_adjust(struct v4l2_pix_format *pix)
+/*
+ * Pixelformat auf Unterstütztes bringen, bytesperline/sizeimage füllen. Sendet
+ * der aktive Sensor in diesem Format PD-Zeilen (GN1, K.6e), stehen sie im
+ * selben Puffer hinter dem Bild: sizeimage > bytesperline * height.
+ */
+static void gs101_csis_video_adjust(struct gs101_csis *c, struct v4l2_pix_format *pix,
+				    u32 *pd_w, u32 *pd_h)
 {
 	u32 code = gs101_csis_fmt_code(pix->pixelformat);
 
 	gs101_csis_fmt_adjust(&code, &pix->width, &pix->height);
 	gs101_csis_fmt_info(code, &pix->pixelformat);
 	pix->bytesperline = gs101_csis_dma_stride(pix->width);
-	pix->sizeimage = pix->bytesperline * pix->height;
+	mutex_lock(&c->lock);
+	gs101_csis_sensor_pd(c, pix->width, pix->height, pd_w, pd_h);
+	mutex_unlock(&c->lock);
+	pix->sizeimage = gs101_csis_pd_sizeimage(pix, *pd_w, *pd_h);
 	pix->field = V4L2_FIELD_NONE;
 	pix->colorspace = V4L2_COLORSPACE_RAW;
 	pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
@@ -392,7 +400,10 @@ static int gs101_csis_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 
 static int gs101_csis_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
 {
-	gs101_csis_video_adjust(&f->fmt.pix);
+	struct gs101_csis *c = video_drvdata(file);
+	u32 pd_w, pd_h;
+
+	gs101_csis_video_adjust(c, &f->fmt.pix, &pd_w, &pd_h);
 	return 0;
 }
 
@@ -402,7 +413,7 @@ static int gs101_csis_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 
 	if (vb2_is_busy(&c->queue))
 		return -EBUSY;
-	gs101_csis_video_adjust(&f->fmt.pix);
+	gs101_csis_video_adjust(c, &f->fmt.pix, &c->vfmt_pd_w, &c->vfmt_pd_h);
 	c->vfmt = f->fmt.pix;
 	return 0;
 }
@@ -488,7 +499,13 @@ int gs101_csis_video_register(struct gs101_csis *c)
 	c->vfmt.width = 3280;
 	c->vfmt.height = 2464;
 	c->vfmt.pixelformat = V4L2_PIX_FMT_SRGGB10P;
-	gs101_csis_video_adjust(&c->vfmt);
+	c->vfmt.bytesperline = gs101_csis_dma_stride(c->vfmt.width);
+	c->vfmt.sizeimage = c->vfmt.bytesperline * c->vfmt.height;
+	c->vfmt.field = V4L2_FIELD_NONE;
+	c->vfmt.colorspace = V4L2_COLORSPACE_RAW;
+	c->vfmt.ycbcr_enc = V4L2_YCBCR_ENC_601;
+	c->vfmt.quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	c->vfmt.xfer_func = V4L2_XFER_FUNC_NONE;
 
 	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	q->io_modes = VB2_MMAP | VB2_DMABUF;

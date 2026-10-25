@@ -141,6 +141,15 @@ struct gs101_csis {
 	struct v4l2_mbus_framefmt video_mfmt;
 	unsigned int dma_inst;
 	u32 frame_stride, frame_width, frame_height;
+
+	/* K.6e: PD-Daten des Sensors (GN1) auf Link-/EBUF-/DMA-Kanal 1 */
+	u32 vfmt_pd_w, vfmt_pd_h;		/* im Videoformat eingeplant */
+	u32 pd_w, pd_h, pd_stride;		/* laufender Stream, 0 = ohne PD */
+	u32 pd_offset;				/* PD im Videopuffer ab hier */
+	bool pd_capture;			/* DMA-Kanal 1 schreibt mit */
+	void *pdbuf;				/* debugfs-Einzelbild, kohärent */
+	dma_addr_t pdbuf_dma;
+	struct debugfs_blob_wrapper pdblob;	/* debugfs „pdframe" */
 	u64 dma_irqs, dma_bits[32];
 	u32 dma_reset[6];		/* Reset-Werte vor dem Scharfschalten */
 	unsigned long dma_win_start;
@@ -148,6 +157,7 @@ struct gs101_csis {
 };
 
 int gs101_csis_power(struct gs101_csis *c, bool on);
+void gs101_csis_sensor_pd(struct gs101_csis *c, u32 width, u32 height, u32 *pd_w, u32 *pd_h);
 bool gs101_csis_powered(struct gs101_csis *c);
 
 /* Modulparameter „link“ (gs101_csis_drv.c), zur Laufzeit änderbar */

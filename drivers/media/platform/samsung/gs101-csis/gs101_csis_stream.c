@@ -20,6 +20,7 @@
 #include <linux/module.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
+#include <media/mipi-csi2.h>
 #include <media/v4l2-common.h>
 #include <media/v4l2-ctrls.h>
 
@@ -315,6 +316,12 @@ static void gs101_csis_link_config(struct gs101_csis *c, void __iomem *base,
 					     CSIS_DATAFORMAT_UNUSED),
 		       base + CSIS_ISP_CONFIG_CH(ch));
 	writel(gs101_csis_isp_resol(width, height), base + CSIS_ISP_RESOL_CH(0));
+	if (c->pd_w) {
+		/* PD wie die HAL: Kanal 1 wie Kanal 0, aber VC 1 (0x000120AC) */
+		writel((cfg & ~CSIS_ISP_CONFIG_VC) | FIELD_PREP(CSIS_ISP_CONFIG_VC, 1),
+		       base + CSIS_ISP_CONFIG_CH(1));
+		writel(gs101_csis_isp_resol(c->pd_w, c->pd_h), base + CSIS_ISP_RESOL_CH(1));
+	}
 	writel(0x7fff7fff, base + CSIS_LRTE_CONFIG);
 	writel(0xf, base + CSIS_UPD_SDW);
 }
@@ -332,7 +339,7 @@ static void gs101_csis_ebuf_config(struct gs101_csis *c, u32 width, u32 height)
 	writel(EBUF_CTRL_QACTIVE, c->ebuf + EBUF_CTRL);
 	writel(0, c->ebuf + EBUF_NUM_OF_CAMERAS);
 	writel(gs101_csis_ebuf_size(width, dbg_ebuf_h ?: height), c->ebuf + EBUF_CHID0_SIZE(i));
-	writel(0, c->ebuf + EBUF_CHID1_SIZE(i));
+	writel(c->pd_w ? gs101_csis_ebuf_size(c->pd_w, c->pd_h) : 0, c->ebuf + EBUF_CHID1_SIZE(i));
 	writel(0x2c, c->ebuf + EBUF_OUT_SYNC_CTRL(i));
 	writel(1, c->ebuf + EBUF_CTRL_EN(i));
 	writel(0x42, c->ebuf + EBUF_BUF_LEVEL_THRESHOLD(i));
@@ -388,6 +395,45 @@ static int gs101_csis_set_bus(struct gs101_csis *c, s64 freq)
 	}
 	c->stream_bus_khz = lv->khz;
 	return 0;
+}
+
+/*
+ * PD-Strom des aktiven Sensors für das Bildformat width x height (K.6e):
+ * Eintrag auf VC 1 mit RAW10 im Frame-Deskriptor, Größe als Breite | Höhe
+ * << 16 in length (Absprache mit s5kgn1). Nur, wenn der Sensor gerade in
+ * diesem Format steht. Sonst 0.
+ */
+void gs101_csis_sensor_pd(struct gs101_csis *c, u32 width, u32 height, u32 *pd_w, u32 *pd_h)
+{
+	struct v4l2_subdev_format fmt = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
+	struct v4l2_mbus_frame_desc fd;
+	struct media_pad *src;
+	unsigned int i;
+
+	*pd_w = *pd_h = 0;
+	if (!c->sensor)
+		return;
+	src = media_pad_remote_pad_first(&c->pads[GS101_CSIS_PAD_SINK]);
+	if (!src)
+		return;
+	fmt.pad = src->index;
+	if (v4l2_subdev_call_state_active(c->sensor, pad, get_fmt, &fmt) ||
+	    fmt.format.width != width || fmt.format.height != height)
+		return;
+	if (v4l2_subdev_call(c->sensor, pad, get_frame_desc, src->index, &fd) ||
+	    fd.type != V4L2_MBUS_FRAME_DESC_TYPE_CSI2)
+		return;
+	for (i = 0; i < fd.num_entries; i++) {
+		const struct v4l2_mbus_frame_desc_entry *e = &fd.entry[i];
+		u32 w = e->length & 0xffff, h = e->length >> 16;
+
+		if (e->bus.csi2.vc != 1 || e->bus.csi2.dt != MIPI_CSI2_DT_RAW10 ||
+		    !w || !h || w > width || h > height)
+			continue;
+		*pd_w = w;
+		*pd_h = h;
+		return;
+	}
 }
 
 /*
@@ -485,6 +531,16 @@ static int gs101_csis_stream_on(struct gs101_csis *c, const struct v4l2_mbus_fra
 		dev_err(c->dev, "Link %u: SW-Reset hängt\n", c->stream_link);
 		goto err_hw;
 	}
+	/*
+	 * PD (K.6e): Kanal 1 wie die HAL immer einrichten, sobald der Sensor
+	 * PD sendet – ohne ch1_fmt/ch1_resol kommen Bild und PD nur mit 8 Bit
+	 * an (K.6c). Mitschreiben nur, wenn der Puffer Platz dafür hat.
+	 */
+	gs101_csis_sensor_pd(c, fmt.format.width, fmt.format.height, &c->pd_w, &c->pd_h);
+	c->pd_stride = gs101_csis_pd_stride(c->pd_w);
+	c->pd_capture = c->pd_w && (mf ? c->vfmt_pd_w == c->pd_w && c->vfmt_pd_h == c->pd_h
+				       : c->capture_req);
+	c->pd_offset = mf ? gs101_csis_pd_offset(&c->vfmt) : 0;
 	gs101_csis_link_config(c, base, hresol ?: fmt.format.width,
 			       vresol ?: fmt.format.height);
 	gs101_csis_ebuf_config(c, fmt.format.width, fmt.format.height);
@@ -610,11 +666,14 @@ int gs101_csis_capture(struct gs101_csis *c)
 	if (ret)
 		goto out;
 	left = wait_for_completion_timeout(&c->dma_done, HZ);
+	if (c->pd_capture)
+		msleep(40);				/* PD-Kanal fertig schreiben lassen */
 	gs101_csis_mmu_snapshot(c);			/* vor dem Abschalten */
 	gs101_csis_stream_off(c);
 	/* Auch ein abgebrochenes Bild lesbar lassen (Diagnose), DMA steht jetzt */
 	c->frame_complete = left;
 	c->blob.size = (size_t)c->frame_stride * c->frame_height;
+	c->pdblob.size = c->pd_capture ? (size_t)c->pd_stride * c->pd_h : 0;
 	gs101_csis_dma_check_canary(c);
 	ret = left ? 0 : -ETIMEDOUT;
 	dev_info(c->dev, "Aufnahme WDMA %u: %s\n", c->dma_inst,

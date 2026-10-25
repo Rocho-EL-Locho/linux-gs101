@@ -131,6 +131,8 @@
 #define DMA_CH_RESOL			0x00a4		/* [14:0] Breite in Pixeln (Gerätetest r133) */
 #define DMA_CH_STRIDE			0x00a8
 #define DMA_CH_FCNTSEQ			0x00b0		/* Bit n = Puffer n gültig */
+/* Logischer DMA-Kanal 1 (PD der GN1, HAL FUN_0104e2f0): Register von Kanal 0 + 0x100 */
+#define DMA_CH1				0x0100
 #define DMA_DATA_CTRL			0x0400
 #define DMA_SBWC_CTRL			0x0440
 #define DMA_BW_LIMIT(n)			(0x0560 + (n) * 4)	/* HAL ConfigureDmaBwLimiter, 0 = aus */
@@ -139,6 +141,7 @@
 #define DMA_FRO_INT_FRAME_NUM		0x0420
 #define  DMA_INT_FRAME_START0		BIT(4)
 #define  DMA_INT_FRAME_END0		BIT(8)
+#define  DMA_INT_FRAME_END1		BIT(9)
 
 /*
  * CMU_CSIS (0x1A400000, in pd_csis): User-Mux des Bustakts. Nach dem

@@ -329,6 +329,21 @@ static void buf_size_mit_schutzzone(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, GS101_CSIS_GUARD_LINES, 64);
 }
 
+/* K.6e: PD der GN1 hinter dem Bild, dicht gepackt wie die HAL (5080 bei 4064) */
+static void pd_bereich(struct kunit *test)
+{
+	struct v4l2_pix_format voll = { .width = 4080, .height = 3072, .bytesperline = 5104 };
+	struct v4l2_pix_format bin = { .width = 2032, .height = 1536, .bytesperline = 2544 };
+
+	KUNIT_EXPECT_EQ(test, gs101_csis_pd_stride(4064), 5080U);
+	KUNIT_EXPECT_EQ(test, gs101_csis_pd_stride(2016), 2520U);
+	KUNIT_EXPECT_EQ(test, gs101_csis_pd_offset(&voll), 5104U * 3072);
+	KUNIT_EXPECT_EQ(test, gs101_csis_pd_sizeimage(&voll, 4064, 768), 5104U * 3072 + 5080 * 768);
+	KUNIT_EXPECT_EQ(test, gs101_csis_pd_sizeimage(&bin, 2016, 384), 2544U * 1536 + 2520 * 384);
+	KUNIT_EXPECT_EQ(test, gs101_csis_pd_sizeimage(&bin, 0, 0), 2544U * 1536);
+	KUNIT_EXPECT_EQ(test, gs101_csis_pd_offset(&bin) % 256, 0U);
+}
+
 static void video_fmt_passt(struct kunit *test)
 {
 	struct v4l2_pix_format pix = {
@@ -430,6 +445,7 @@ static struct kunit_case gs101_csis_hw_cases[] = {
 	KUNIT_CASE(cmn_ctrl_vier_lanes),
 	KUNIT_CASE(isp_config_raw10),
 	KUNIT_CASE(ebuf_size),
+	KUNIT_CASE(pd_bereich),
 	KUNIT_CASE(dma_werte),
 	KUNIT_CASE(isp_resol),
 	KUNIT_CASE(phy_cmn_ctrl),

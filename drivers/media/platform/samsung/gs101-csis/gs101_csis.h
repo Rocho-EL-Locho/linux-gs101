@@ -34,6 +34,23 @@ enum {
 	GS101_CSIS_PADS,
 };
 
+/*
+ * Ein Sensor am CSIS (K.6): DT-Port = CSIS-Link, Lanes aus dem Endpunkt.
+ * Alle Sensoren hängen an derselben Senke; der aktivierte Link wählt den
+ * Sensor (Android nutzt die Kameras nacheinander).
+ */
+struct gs101_csis_input {
+	struct v4l2_subdev *sd;
+	unsigned int link;
+	unsigned int lanes;
+};
+
+struct gs101_csis_asc {
+	struct v4l2_async_connection asc;
+	unsigned int link;
+	unsigned int lanes;
+};
+
 struct gs101_csis_buffer {
 	struct vb2_v4l2_buffer vb;
 	struct list_head list;
@@ -68,8 +85,10 @@ struct gs101_csis {
 	struct v4l2_subdev sd;
 	struct media_pad pads[GS101_CSIS_PADS];	/* Senke Sensor, Quelle Video */
 	struct v4l2_async_notifier notifier;
-	struct v4l2_subdev *sensor;		/* NULL: kein Sensor gebunden */
-	unsigned int dt_lanes;			/* data-lanes aus dem DT, 0 = unbekannt */
+	struct v4l2_subdev *sensor;		/* aktiver Sensor, NULL: keiner */
+	unsigned int dt_lanes;			/* data-lanes des aktiven Sensors */
+	struct gs101_csis_input inputs[GS101_CSIS_LINKS];
+	unsigned int n_inputs;
 
 	/* Stream (Task 3) */
 	bool streaming;
@@ -135,8 +154,10 @@ int gs101_csis_reg_write(struct gs101_csis *c, u32 off, u32 val);
 int gs101_csis_capture(struct gs101_csis *c);
 int gs101_csis_stream_video(struct gs101_csis *c, const struct v4l2_mbus_framefmt *mf);
 void gs101_csis_video_resume(struct gs101_csis *c);
-void gs101_csis_attach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd);
-void gs101_csis_detach_sensor(struct gs101_csis *c);
+void gs101_csis_attach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd,
+			      unsigned int link, unsigned int lanes);
+void gs101_csis_detach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd);
+int gs101_csis_select_sensor(struct gs101_csis *c, struct v4l2_subdev *sd, bool on);
 
 /* gs101_csis_video.c */
 int gs101_csis_subdev_init(struct gs101_csis *c);

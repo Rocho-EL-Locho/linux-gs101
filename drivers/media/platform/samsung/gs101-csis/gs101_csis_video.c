@@ -92,7 +92,23 @@ static const struct v4l2_subdev_internal_ops gs101_csis_internal_ops = {
 	.init_state = gs101_csis_init_state,
 };
 
+/* Aktivierter Sensor-Link an der Senke = aktiver Sensor (K.6) */
+static int gs101_csis_link_setup(struct media_entity *entity,
+				 const struct media_pad *local,
+				 const struct media_pad *remote, u32 flags)
+{
+	struct gs101_csis *c = v4l2_get_subdevdata(media_entity_to_v4l2_subdev(entity));
+
+	if (local->index != GS101_CSIS_PAD_SINK ||
+	    !is_media_entity_v4l2_subdev(remote->entity))
+		return 0;
+
+	return gs101_csis_select_sensor(c, media_entity_to_v4l2_subdev(remote->entity),
+					flags & MEDIA_LNK_FL_ENABLED);
+}
+
 static const struct media_entity_operations gs101_csis_entity_ops = {
+	.link_setup = gs101_csis_link_setup,
 	.link_validate = v4l2_subdev_link_validate,
 };
 

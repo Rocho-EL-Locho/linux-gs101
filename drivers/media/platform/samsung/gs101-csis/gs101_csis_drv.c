@@ -284,17 +284,22 @@ static int gs101_csis_bound(struct v4l2_async_notifier *nf, struct v4l2_subdev *
 			    struct v4l2_async_connection *asc)
 {
 	struct gs101_csis *c = container_of(nf, struct gs101_csis, notifier);
+	struct gs101_csis_asc *in = container_of(asc, struct gs101_csis_asc, asc);
 	int ret;
 
-	/* Erst nach erfolgreicher Link-Erzeugung merken: bei Fehler ruft
-	 * v4l2-async kein unbind, der Zeiger bliebe sonst hängen. */
+	/*
+	 * Alle Sensoren an dieselbe Senke, nur der erste aktiviert; libcamera
+	 * schaltet beim Wechsel die übrigen Links dieser Senke ab. Erst nach
+	 * erfolgreicher Link-Erzeugung merken: bei Fehler ruft v4l2-async kein
+	 * unbind, der Zeiger bliebe sonst hängen.
+	 */
 	ret = v4l2_create_fwnode_links_to_pad(sd, &c->pads[GS101_CSIS_PAD_SINK],
-					      MEDIA_LNK_FL_ENABLED |
-					      MEDIA_LNK_FL_IMMUTABLE);
+					      c->sensor ? 0 : MEDIA_LNK_FL_ENABLED);
 	if (ret)
 		return ret;
-	gs101_csis_attach_sensor(c, sd);
-	dev_info(c->dev, "Sensor %s gebunden\n", sd->name);
+	gs101_csis_attach_sensor(c, sd, in->link, in->lanes);
+	dev_info(c->dev, "Sensor %s gebunden (Link %u, %u Lanes)\n", sd->name,
+		 in->link, in->lanes);
 	return 0;
 }
 
@@ -303,7 +308,7 @@ static void gs101_csis_unbind(struct v4l2_async_notifier *nf, struct v4l2_subdev
 {
 	struct gs101_csis *c = container_of(nf, struct gs101_csis, notifier);
 
-	gs101_csis_detach_sensor(c);
+	gs101_csis_detach_sensor(c, sd);
 }
 
 static int gs101_csis_complete(struct v4l2_async_notifier *nf)
@@ -319,27 +324,43 @@ static const struct v4l2_async_notifier_operations gs101_csis_nf_ops = {
 	.complete = gs101_csis_complete,
 };
 
-/* Sensor über den DT-Graph (port@0) anbinden; ohne Endpoint kein Sensor */
+/*
+ * Sensoren über den DT-Graph anbinden: je Endpunkt ein Sensor, die Port-
+ * Nummer ist der CSIS-Link (K.6). Ohne Endpunkt kein Sensor.
+ */
 static int gs101_csis_async(struct gs101_csis *c)
 {
-	struct v4l2_fwnode_endpoint vep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
-	struct v4l2_async_connection *asc;
 	struct fwnode_handle *ep;
+	unsigned int n = 0;
 	int ret;
 
 	v4l2_async_nf_init(&c->notifier, &c->v4l2_dev);
-	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(c->dev), 0, 0, 0);
-	if (!ep) {
+	fwnode_graph_for_each_endpoint(dev_fwnode(c->dev), ep) {
+		struct v4l2_fwnode_endpoint vep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
+		struct fwnode_endpoint fep;
+		struct gs101_csis_asc *asc;
+
+		if (fwnode_graph_parse_endpoint(ep, &fep) || fep.port >= GS101_CSIS_LINKS) {
+			dev_warn(c->dev, "Endpunkt ohne gültigen Link übersprungen\n");
+			continue;
+		}
+		if (v4l2_fwnode_endpoint_parse(ep, &vep))
+			vep.bus.mipi_csi2.num_data_lanes = 0;
+		asc = v4l2_async_nf_add_fwnode_remote(&c->notifier, ep,
+						      struct gs101_csis_asc);
+		if (IS_ERR(asc)) {
+			fwnode_handle_put(ep);
+			v4l2_async_nf_cleanup(&c->notifier);
+			return PTR_ERR(asc);
+		}
+		asc->link = fep.port;
+		asc->lanes = vep.bus.mipi_csi2.num_data_lanes;
+		n++;
+	}
+	if (!n) {
 		dev_info(c->dev, "kein Sensor im DT-Graph\n");
 		return 0;
 	}
-	if (!v4l2_fwnode_endpoint_parse(ep, &vep))
-		c->dt_lanes = vep.bus.mipi_csi2.num_data_lanes;
-	asc = v4l2_async_nf_add_fwnode_remote(&c->notifier, ep,
-					      struct v4l2_async_connection);
-	fwnode_handle_put(ep);
-	if (IS_ERR(asc))
-		return PTR_ERR(asc);
 	c->notifier.ops = &gs101_csis_nf_ops;
 	ret = v4l2_async_nf_register(&c->notifier);
 	if (ret)

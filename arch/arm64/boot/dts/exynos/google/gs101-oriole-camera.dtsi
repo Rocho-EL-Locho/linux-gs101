@@ -200,20 +200,38 @@
 		assigned-clocks = <&cmu_top CLK_DOUT_CMU_CSIS_BUS>;
 		assigned-clock-rates = <399360000>;
 		samsung,pmu-syscon = <&pmu_system_controller>;
-		/* Frontsensor IMX355 hängt an Link 4 (Link-Suche K.2, 2026-10-20) */
-		google,csis-link = <4>;
+		/*
+		 * Je Sensor ein Port, Port-Nummer = CSIS-Link (K.6): Ultraweit
+		 * IMX386 an Link 1 (HAL), Frontsensor IMX355 an Link 4 (Link-Suche
+		 * K.2). Alle an derselben Senke, der aktivierte Link wählt.
+		 */
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
 
-		port {
-			csis_in: endpoint {
-				remote-endpoint = <&imx355_ep>;
-				data-lanes = <1 2 3 4>;
+			port@1 {
+				reg = <1>;
+
+				csis_in1: endpoint {
+					remote-endpoint = <&imx386_ep>;
+					data-lanes = <1 2 3 4>;
+				};
+			};
+
+			port@4 {
+				reg = <4>;
+
+				csis_in4: endpoint {
+					remote-endpoint = <&imx355_ep>;
+					data-lanes = <1 2 3 4>;
+				};
 			};
 		};
 	};
 };
 
 &imx355_ep {
-	remote-endpoint = <&csis_in>;
+	remote-endpoint = <&csis_in4>;
 };
 
 /*
@@ -271,6 +289,7 @@
 		vdd1-supply = <&slg51000_ldo1>;
 		vdd4-supply = <&slg51000_ldo4>;
 		orientation = <1>;	/* Rückkamera */
+		rotation = <90>;
 
 		port {
 			/* 4 Lanes D-PHY, 1548 Mbit/s je Lane (HAL), CSIS-Link 1 */
@@ -280,4 +299,8 @@
 			};
 		};
 	};
+};
+
+&imx386_ep {
+	remote-endpoint = <&csis_in1>;
 };

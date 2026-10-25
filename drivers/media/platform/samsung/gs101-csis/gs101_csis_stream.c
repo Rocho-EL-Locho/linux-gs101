@@ -575,21 +575,79 @@ out:
 	return ret;
 }
 
-/* Sensor-Unbind: Stopp und Freigabe in einem kritischen Abschnitt */
-void gs101_csis_detach_sensor(struct gs101_csis *c)
+static struct gs101_csis_input *gs101_csis_find_input(struct gs101_csis *c,
+						      struct v4l2_subdev *sd)
 {
+	for (unsigned int i = 0; i < c->n_inputs; i++)
+		if (c->inputs[i].sd == sd)
+			return &c->inputs[i];
+	return NULL;
+}
+
+static void gs101_csis_activate(struct gs101_csis *c, const struct gs101_csis_input *in)
+{
+	c->sensor = in->sd;
+	c->link_id = in->link;
+	c->dt_lanes = in->lanes;
+}
+
+/* Sensor-Unbind: Stopp und Freigabe in einem kritischen Abschnitt */
+void gs101_csis_detach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd)
+{
+	struct gs101_csis_input *in;
+
 	mutex_lock(&c->lock);
-	if (c->streaming)
-		gs101_csis_stream_off(c);
-	c->sensor = NULL;
+	if (c->sensor == sd) {
+		if (c->streaming)
+			gs101_csis_stream_off(c);
+		c->sensor = NULL;
+	}
+	in = gs101_csis_find_input(c, sd);
+	if (in) {
+		*in = c->inputs[--c->n_inputs];
+		c->inputs[c->n_inputs] = (struct gs101_csis_input){ };
+	}
 	mutex_unlock(&c->lock);
 }
 
-void gs101_csis_attach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd)
+/* Der erste gebundene Sensor wird aktiv */
+void gs101_csis_attach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd,
+			      unsigned int link, unsigned int lanes)
 {
 	mutex_lock(&c->lock);
-	c->sensor = sd;
+	if (c->n_inputs < ARRAY_SIZE(c->inputs)) {
+		struct gs101_csis_input *in = &c->inputs[c->n_inputs++];
+
+		*in = (struct gs101_csis_input){ sd, link, lanes };
+		if (!c->sensor)
+			gs101_csis_activate(c, in);
+	}
 	mutex_unlock(&c->lock);
+}
+
+/*
+ * Link vom Sensor zur Senke an/aus (media link_setup): der zuletzt
+ * aktivierte Sensor ist der aktive. Nicht während eines Streams.
+ */
+int gs101_csis_select_sensor(struct gs101_csis *c, struct v4l2_subdev *sd, bool on)
+{
+	struct gs101_csis_input *in;
+	int ret = 0;
+
+	mutex_lock(&c->lock);
+	in = gs101_csis_find_input(c, sd);
+	if (!in) {
+		ret = -ENODEV;
+	} else if (c->streaming || c->video_on) {
+		ret = c->sensor == sd && on ? 0 : -EBUSY;
+	} else if (on) {
+		gs101_csis_activate(c, in);
+	} else if (c->sensor == sd) {
+		c->sensor = NULL;
+	}
+	mutex_unlock(&c->lock);
+
+	return ret;
 }
 
 int gs101_csis_stream(struct gs101_csis *c, bool on)

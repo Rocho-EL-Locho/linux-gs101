@@ -192,12 +192,20 @@
 			     <GIC_SPI 304 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 305 IRQ_TYPE_LEVEL_HIGH 0>;
 		power-domains = <&pd_csis>;
-		clocks = <&cmu_top CLK_GOUT_CMU_CSIS_BUS>;
-		clock-names = "bus";
+		clocks = <&cmu_top CLK_GOUT_CMU_CSIS_BUS>,
+			 <&cmu_top CLK_MOUT_CMU_CSIS_BUS>,
+			 <&cmu_top CLK_DOUT_CMU_CSIS_BUS>,
+			 <&cmu_top CLK_FOUT_SHARED3_PLL>,
+			 <&cmu_top CLK_DOUT_CMU_SHARED0_DIV4>,
+			 <&cmu_top CLK_DOUT_CMU_SHARED1_DIV4>,
+			 <&cmu_top CLK_DOUT_CMU_SHARED2_DIV2>;
+		clock-names = "bus", "bus_mux", "bus_div", "shared3",
+			      "shared0_div4", "shared1_div4", "shared2_div2";
 		/*
-		 * Android (cal-if gs101, VDD_INT NM): PLL_SHARED2_DIV2 / 1. Die
-		 * Reset-Vorgabe /6 (66,56 MHz) ist zu langsam: EBUF/DMA verloren
-		 * ~60 % jeder Zeile (Gerätetest K.3 r125, Testbild).
+		 * Android: CSIS-Bus in der DVFS-Domäne CAM (ECT), Stufe je
+		 * Stream (Treiber, K.6c). Die Reset-Vorgabe /6 (66,56 MHz) ist
+		 * zu langsam für den Datenweg (K.3 r125); bis zum ersten Stream
+		 * die Boot-Stufe NM von VDD_INT (PLL_SHARED2_DIV2 / 1).
 		 */
 		assigned-clocks = <&cmu_top CLK_DOUT_CMU_CSIS_BUS>;
 		assigned-clock-rates = <399360000>;

@@ -379,7 +379,37 @@ static void mbus_gleich(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, gs101_csis_mbus_same(&a, &b));
 }
 
+/*
+ * CSIS-Bustakt (K.6c): ECT-Stufen der Domäne CAM, Bedarf = max(Pixelrate/4,
+ * 99,5 % Link-Burst/4). Gerätewerte: GN1 465, IMX386 233, IMX355 134 MHz.
+ */
+static void bus_stufen(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_csis_bus_level(1)->khz, 67000);
+	KUNIT_EXPECT_EQ(test, gs101_csis_bus_level(134000000)->khz, 134000);
+	KUNIT_EXPECT_EQ(test, gs101_csis_bus_level(134000001)->khz, 233000);
+	KUNIT_EXPECT_EQ(test, gs101_csis_bus_level(465000000)->khz, 465000);
+	KUNIT_EXPECT_EQ(test, gs101_csis_bus_level(900000000)->khz, 664000);
+	KUNIT_EXPECT_EQ(test, gs101_csis_bus_level(400000000)->parent, GS101_CSIS_BUS_SHARED1_DIV4);
+	KUNIT_EXPECT_EQ(test, gs101_csis_bus_level(400000000)->div, 0);
+}
+
+static void bus_bedarf(struct kunit *test)
+{
+	/* GN1 4080x3072@30: VT 1307,66 MP/s, C-PHY 3 Trios, Linkfrequenz 1357,824 MHz */
+	KUNIT_EXPECT_EQ(test, gs101_csis_bus_level(gs101_csis_bus_need(1307660000,
+					1357824000, 3, true, 10))->khz, 465000);
+	/* IMX386 4032x3016: VT 399,36 MP/s, D-PHY 4 Lanes 774,144 MHz */
+	KUNIT_EXPECT_EQ(test, gs101_csis_bus_level(gs101_csis_bus_need(399360000,
+					774144000, 4, false, 10))->khz, 233000);
+	/* IMX355 3280x2464: 4 Lanes 368,64 MHz */
+	KUNIT_EXPECT_EQ(test, gs101_csis_bus_level(gs101_csis_bus_need(282624000,
+					368640000, 4, false, 10))->khz, 134000);
+}
+
 static struct kunit_case gs101_csis_hw_cases[] = {
+	KUNIT_CASE(bus_stufen),
+	KUNIT_CASE(bus_bedarf),
 	KUNIT_CASE(buf_size_mit_schutzzone),
 	KUNIT_CASE(video_fmt_passt),
 	KUNIT_CASE(mbus_gleich),

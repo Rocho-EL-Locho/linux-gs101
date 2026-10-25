@@ -12,6 +12,7 @@
 #include <linux/bitfield.h>
 #include <linux/errno.h>
 #include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/minmax.h>
 
 #include "gs101_csis_hw.h"
@@ -95,6 +96,48 @@ u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool cphy, bool enable)
 	if (enable)
 		v |= FIELD_PREP(CSIS_CMN_CTRL_UPDATE_SHADOW, 0xf) | CSIS_CMN_CTRL_CSI_EN;
 	return v;
+}
+
+/* Aufsteigend; Android wählt die kleinste Stufe >= Anforderung (PM-QoS CAM) */
+static const struct gs101_csis_bus_level gs101_csis_bus_levels[] = {
+	{  67000, GS101_CSIS_BUS_SHARED2_DIV2, 5 },
+	{ 134000, GS101_CSIS_BUS_SHARED2_DIV2, 2 },
+	{ 233000, GS101_CSIS_BUS_SHARED1_DIV4, 1 },
+	{ 332000, GS101_CSIS_BUS_SHARED3, 1 },
+	{ 465000, GS101_CSIS_BUS_SHARED1_DIV4, 0 },
+	{ 533000, GS101_CSIS_BUS_SHARED0_DIV4, 0 },
+	{ 664000, GS101_CSIS_BUS_SHARED3, 0 },
+};
+
+const struct gs101_csis_bus_level *gs101_csis_bus_level(u64 need_hz)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(gs101_csis_bus_levels) - 1; i++)
+		if ((u64)gs101_csis_bus_levels[i].khz * 1000 >= need_hz)
+			break;
+	return &gs101_csis_bus_levels[i];
+}
+
+/*
+ * Anforderung an den Bustakt bei 4 Pixeln je Takt (Quad). Android (HAL
+ * dpm_bandwidth_controller_v1, PPC fest 4): (Breite + HBlank) x (Höhe +
+ * VBlank) x fps / 4 = Pixelrate / 4; die PD-Zeilen der HAL-Formel fehlen
+ * hier (kein PD-Kanal). Abweichung: Die CAM-Domäne hat unter Android
+ * weitere Stimmen (PDP/ISP), daher zusätzlich die Zeilen-Burst-Rate am
+ * Link als Untergrenze (Ausgangsrate / 4, 0,5 % Spiel für den Link-FIFO;
+ * Gerätetest K.6c: IMX386 läuft bei 134 MHz über, GN1 mit 0,13 % Defizit
+ * bei 465 MHz fehlerfrei).
+ */
+u64 gs101_csis_bus_need(u64 pixel_rate, u64 link_freq, unsigned int lanes, bool cphy, u32 bpp)
+{
+	u64 bits = 2 * link_freq * lanes;	/* D-PHY: DDR; C-PHY: Symbole/s */
+	u64 burst;
+
+	if (cphy)
+		bits = div_u64(bits * 16, 7);	/* 16 Bit je 7 Symbole */
+	burst = div_u64(div_u64(bits, bpp ?: 10) * 199, 4 * 200);
+	return max(div_u64(pixel_rate + 3, 4), burst);
 }
 
 u32 gs101_csis_isp_config(u32 old, u32 vc, u32 dataformat)

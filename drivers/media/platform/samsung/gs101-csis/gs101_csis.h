@@ -73,6 +73,8 @@ struct gs101_csis {
 	u32 cmu_mux_seen;			/* BUS_USER beim letzten Einschalten */
 	struct regmap *pmu;			/* PHY-Isolation über SMC */
 	struct clk *bus_clk;			/* CMU_TOP CSIS_BUS */
+	struct clk *bus_mux, *bus_div;		/* Stufenwahl, NULL: fester Takt */
+	struct clk *bus_parent[8];		/* Mux-Eingänge der CAM-Stufen */
 	int irq[GS101_CSIS_LINKS];
 	unsigned int link_id;			/* benutzter Link */
 
@@ -100,6 +102,7 @@ struct gs101_csis {
 	bool stream_cphy;
 	unsigned int stream_ebuf;	/* EBUF-Kanal des Streams */
 	u32 stream_mbps, stream_settle;
+	u32 stream_bus_khz;		/* CAM-Stufe des CSIS-Bustakts */
 
 	/* Zähler, im Interrupt geschrieben */
 	spinlock_t cnt_lock;

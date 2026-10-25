@@ -78,6 +78,41 @@ static void gs101_csis_cmu_release(struct gs101_csis *c)
 		dev_warn(c->dev, "CMU_CSIS: Mux-Rückstellung beschäftigt (0x%08x)\n", v);
 }
 
+/*
+ * Takte für die Stufenwahl des CSIS-Bus (K.6c). Fehlen sie im DT, bleibt
+ * der Takt fest (assigned-clock-rates).
+ */
+static int gs101_csis_get_bus_clks(struct gs101_csis *c)
+{
+	static const struct {
+		const char *name;
+		unsigned int idx;
+	} parents[] = {
+		{ "shared3", GS101_CSIS_BUS_SHARED3 },
+		{ "shared0_div4", GS101_CSIS_BUS_SHARED0_DIV4 },
+		{ "shared1_div4", GS101_CSIS_BUS_SHARED1_DIV4 },
+		{ "shared2_div2", GS101_CSIS_BUS_SHARED2_DIV2 },
+	};
+	unsigned int i;
+
+	c->bus_mux = devm_clk_get_optional(c->dev, "bus_mux");
+	if (IS_ERR(c->bus_mux))
+		return dev_err_probe(c->dev, PTR_ERR(c->bus_mux), "Takt bus_mux\n");
+	if (!c->bus_mux)
+		return 0;
+	c->bus_div = devm_clk_get(c->dev, "bus_div");
+	if (IS_ERR(c->bus_div))
+		return dev_err_probe(c->dev, PTR_ERR(c->bus_div), "Takt bus_div\n");
+	for (i = 0; i < ARRAY_SIZE(parents); i++) {
+		struct clk *p = devm_clk_get(c->dev, parents[i].name);
+
+		if (IS_ERR(p))
+			return dev_err_probe(c->dev, PTR_ERR(p), "Takt %s\n", parents[i].name);
+		c->bus_parent[parents[i].idx] = p;
+	}
+	return 0;
+}
+
 int gs101_csis_power(struct gs101_csis *c, bool on)
 {
 	int ret;
@@ -506,6 +541,9 @@ static int gs101_csis_probe(struct platform_device *pdev)
 	c->bus_clk = devm_clk_get(dev, "bus");
 	if (IS_ERR(c->bus_clk))
 		return dev_err_probe(dev, PTR_ERR(c->bus_clk), "Takt bus\n");
+	ret = gs101_csis_get_bus_clks(c);
+	if (ret)
+		return ret;
 	c->pmu = exynos_get_pmu_regmap_by_phandle(dev->of_node, "samsung,pmu-syscon");
 	if (IS_ERR(c->pmu))
 		return dev_err_probe(dev, PTR_ERR(c->pmu), "PMU\n");

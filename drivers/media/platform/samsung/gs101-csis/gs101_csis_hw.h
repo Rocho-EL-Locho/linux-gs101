@@ -33,6 +33,26 @@ struct gs101_csis_wr {
 #define GS101_CSIS_DCPHY_MAX_WR	96
 
 u32 gs101_csis_settle(u32 mbps, u32 settle_override);
+
+/*
+ * CSIS-Bustakt (CMU_TOP CLKCMU_CSIS_BUS): Stufen der DVFS-Domäne CAM aus der
+ * ECT des Bootloaders (tools/ect/ect_dvfs.py), Mux-Eingang und Teiler - 1.
+ */
+enum gs101_csis_bus_parent {
+	GS101_CSIS_BUS_SHARED3 = 1,		/* fout_shared3_pll 663,552 MHz */
+	GS101_CSIS_BUS_SHARED0_DIV4 = 3,	/* 532,992 MHz */
+	GS101_CSIS_BUS_SHARED1_DIV4 = 4,	/* 464,896 MHz */
+	GS101_CSIS_BUS_SHARED2_DIV2 = 5,	/* 399,36 MHz */
+};
+
+struct gs101_csis_bus_level {
+	u32 khz;		/* Nennwert der Stufe */
+	u8 parent;		/* enum gs101_csis_bus_parent */
+	u8 div;			/* Teiler - 1 */
+};
+
+const struct gs101_csis_bus_level *gs101_csis_bus_level(u64 need_hz);
+u64 gs101_csis_bus_need(u64 pixel_rate, u64 link_freq, unsigned int lanes, bool cphy, u32 bpp);
 u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool cphy, bool enable);
 u32 gs101_csis_isp_config(u32 old, u32 vc, u32 dataformat);
 u32 gs101_csis_isp_resol(u32 width, u32 height);

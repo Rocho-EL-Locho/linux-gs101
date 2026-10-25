@@ -35,6 +35,19 @@
 #define CSIS_INT_MSK0			0x0010
 #define CSIS_INT_SRC0			0x0014		/* Fehler: Bits siehe gs101_csis_int0_name */
 #define  CSIS_INT0_ERRORS		(GENMASK(6, 0) | GENMASK(23, 12))
+#define  CSIS_INT0_WRONG_CONFIG		BIT(3)
+/*
+ * Interrupt-Maske der Fehler: ohne WRONG_CONFIG. Pakete ohne passenden Kanal
+ * (Embedded Data DT 0x12, GN1-PD auf VC 1) lösen es je Zeile aus; das Bit
+ * latcht trotzdem und wird beim nächsten Interrupt mitgezählt (K.6c).
+ */
+#define  CSIS_INT0_IRQ_ERRORS		(CSIS_INT0_ERRORS & ~CSIS_INT0_WRONG_CONFIG)
+/*
+ * VC ungenutzter Kanäle: Kein Sensor sendet VC 31. Mit VC = Kanalnummer
+ * (HAL) nimmt Kanal 1 die PD-Zeilen der GN1 (VC 1) an; ohne PDP dahinter
+ * liefert der CSIS dann nur 8 Bit je Pixel an EBUF/WDMA (K.6c).
+ */
+#define CSIS_VC_UNUSED			31
 #define CSIS_INT_MSK1			0x0018
 #define CSIS_INT_SRC1			0x001c
 #define  CSIS_INT1_LINE_END		BIT(0)

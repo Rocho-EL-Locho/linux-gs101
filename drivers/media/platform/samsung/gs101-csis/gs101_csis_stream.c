@@ -9,6 +9,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/bitops.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -20,6 +21,7 @@
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <media/v4l2-common.h>
+#include <media/v4l2-ctrls.h>
 
 #include "gs101_csis.h"
 #include "gs101_csis_hw.h"
@@ -211,9 +213,10 @@ void gs101_csis_show_counters(struct gs101_csis *c, struct seq_file *s)
 	unsigned int b;
 
 	mutex_lock(&c->lock);
-	seq_printf(s, "Stream %s, Link %u, Lanes %u, %u Mbit/s je Lane, Settle %u, Sensor %s\n",
+	seq_printf(s, "Stream %s, Link %u, Lanes %u, %u Mbit/s je Lane, Settle %u, Bus %u kHz, Sensor %s\n",
 		   c->streaming ? "an" : "aus", c->stream_link, c->stream_lanes,
-		   c->stream_mbps, c->stream_settle, c->sensor ? c->sensor->name : "-");
+		   c->stream_mbps, c->stream_settle, c->stream_bus_khz,
+		   c->sensor ? c->sensor->name : "-");
 	spin_lock_irqsave(&c->cnt_lock, flags);
 	seq_printf(s, "FS %llu FE %llu IRQs %llu%s\n", c->fs, c->fe, c->irqs,
 		   c->storm ? " (Sturm: Fehlermasken aus)" : "");
@@ -308,7 +311,7 @@ static void gs101_csis_link_config(struct gs101_csis *c, void __iomem *base,
 	      FIELD_PREP(CSIS_ISP_CONFIG_PIXEL_MODE, pixel_mode);
 	writel(cfg, base + CSIS_ISP_CONFIG_CH(0));
 	for (ch = 1; ch < 4; ch++)
-		writel(gs101_csis_isp_config(readl(base + CSIS_ISP_CONFIG_CH(ch)), ch,
+		writel(gs101_csis_isp_config(readl(base + CSIS_ISP_CONFIG_CH(ch)), CSIS_VC_UNUSED,
 					     CSIS_DATAFORMAT_UNUSED),
 		       base + CSIS_ISP_CONFIG_CH(ch));
 	writel(gs101_csis_isp_resol(width, height), base + CSIS_ISP_RESOL_CH(0));
@@ -353,6 +356,38 @@ static void gs101_csis_hw_stop(struct gs101_csis *c)
 	       c->sysreg + SYSREG_CSIS_PHY_RESET);
 	regmap_update_bits(c->pmu, GS101_PMU_PHY_CTRL_MIPI_CSIS,
 			   GS101_PMU_MIPI_PHY_ISO_BYPASS, 0);
+}
+
+/*
+ * CSIS-Bustakt auf die CAM-Stufe des Streams (Android: DVFS-Domäne CAM über
+ * PM-QoS, K.6c). Ohne Stufentakte im DT bleibt der feste Takt.
+ */
+static int gs101_csis_set_bus(struct gs101_csis *c, s64 freq)
+{
+	const struct gs101_csis_bus_level *lv;
+	struct v4l2_ctrl *ctrl;
+	struct clk *parent;
+	u64 pixel_rate = 0;
+	int ret;
+
+	c->stream_bus_khz = 0;
+	if (!c->bus_mux)
+		return 0;
+	ctrl = v4l2_ctrl_find(c->sensor->ctrl_handler, V4L2_CID_PIXEL_RATE);
+	if (ctrl)
+		pixel_rate = v4l2_ctrl_g_ctrl_int64(ctrl);
+	lv = gs101_csis_bus_level(gs101_csis_bus_need(pixel_rate, freq, c->stream_lanes,
+						      c->stream_cphy, 10));
+	parent = c->bus_parent[lv->parent];
+	ret = clk_set_parent(c->bus_mux, parent);
+	if (!ret)
+		ret = clk_set_rate(c->bus_div, clk_get_rate(parent) / (lv->div + 1));
+	if (ret) {
+		dev_err(c->dev, "CSIS-Bustakt %u kHz: %d\n", lv->khz, ret);
+		return ret;
+	}
+	c->stream_bus_khz = lv->khz;
+	return 0;
 }
 
 /*
@@ -423,6 +458,9 @@ static int gs101_csis_stream_on(struct gs101_csis *c, const struct v4l2_mbus_fra
 	}
 	if (n < 0)
 		return n;
+	ret = gs101_csis_set_bus(c, freq);
+	if (ret)
+		return ret;
 
 	ret = gs101_csis_power(c, true);
 	if (ret)
@@ -457,7 +495,7 @@ static int gs101_csis_stream_on(struct gs101_csis *c, const struct v4l2_mbus_fra
 						gs101_csis_video_arm_addr(c));
 	if (ret)
 		goto err_hw;
-	writel(CSIS_INT0_ERRORS, base + CSIS_INT_MSK0);
+	writel(CSIS_INT0_IRQ_ERRORS, base + CSIS_INT_MSK0);
 	writel(CSIS_INT1_ERRORS | CSIS_INT1_FRAME_START | CSIS_INT1_FRAME_END,
 	       base + CSIS_INT_MSK1);
 	writel(BIT(0), base + CSIS_FS_INT_MSK);
@@ -483,9 +521,9 @@ static int gs101_csis_stream_on(struct gs101_csis *c, const struct v4l2_mbus_fra
 		goto err_irq;
 	}
 	c->streaming = true;
-	dev_info(c->dev, "Stream an: Link %u, %u Lanes, %ux%u, %u Mbit/s je Lane, Settle %u\n",
+	dev_info(c->dev, "Stream an: Link %u, %u Lanes, %ux%u, %u Mbit/s je Lane, Settle %u, Bus %u kHz\n",
 		 c->stream_link, c->stream_lanes, fmt.format.width, fmt.format.height,
-		 c->stream_mbps, c->stream_settle);
+		 c->stream_mbps, c->stream_settle, c->stream_bus_khz);
 	return 0;
 
 err_irq:

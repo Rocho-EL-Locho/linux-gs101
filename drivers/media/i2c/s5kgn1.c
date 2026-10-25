@@ -19,6 +19,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 
+#include <media/mipi-csi2.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -2069,26 +2070,29 @@ struct gn1_mode {
 	u32 fll_def;
 	u32 llp;
 	u32 margin;	/* Belichtungsreserve in Zeilen */
+	u32 pd_width, pd_height;	/* Dual-Pixel-PD auf VC 1, DT 0x2B (K.6e) */
 	u64 pixel_rate;
 	const struct cci_reg_sequence *regs;
 	unsigned int num_regs;
 };
 
 /* Ausschnitte im Feld 4080x3072 (2x2 aus 8160x6144) wie die Modustabellen */
-#define GN1_MODE(w, h, l, t, cw, ch, f, p, m)				\
+#define GN1_MODE(w, h, l, t, cw, ch, f, p, m, pw, ph)			\
 	{								\
 		.width = w, .height = h,				\
 		.crop = { .left = l, .top = t, .width = cw, .height = ch }, \
 		.fll_def = f, .llp = p, .margin = m,			\
+		.pd_width = pw, .pd_height = ph,			\
 		.pixel_rate = GN1_PIXEL_RATE,				\
 		.regs = gn1_mode_##w##x##h##_regs,			\
 		.num_regs = ARRAY_SIZE(gn1_mode_##w##x##h##_regs),	\
 	}
 
 static const struct gn1_mode supported_modes[] = {
-	GN1_MODE(4080, 3072, 0, 0, 4080, 3072, 7546, 5776, 32),
-	GN1_MODE(4080, 2288, 0, 392, 4080, 2288, 3773, 5776, 32),
-	GN1_MODE(2032, 1536, 8, 0, 4064, 3072, 7264, 3000, 14),
+	/* PD-Größen wie die HAL-Modustabellen (REA K.6, K.6e) */
+	GN1_MODE(4080, 3072, 0, 0, 4080, 3072, 7546, 5776, 32, 4064, 768),
+	GN1_MODE(4080, 2288, 0, 392, 4080, 2288, 3773, 5776, 32, 4064, 572),
+	GN1_MODE(2032, 1536, 8, 0, 4064, 3072, 7264, 3000, 14, 2016, 384),
 };
 
 static const s64 gn1_link_freq_menu[] = { GN1_LINK_FREQ };
@@ -2402,12 +2406,46 @@ static const struct v4l2_subdev_video_ops gn1_video_ops = {
 	.s_stream = gn1_set_stream,
 };
 
+/*
+ * Bild auf VC 0 und die Dual-Pixel-PD-Zeilen (links/rechts abwechselnd) auf
+ * VC 1, beide RAW10. Eintrag 1 trägt die PD-Größe als Breite | Höhe << 16 in
+ * length (lokale Absprache mit gs101-csis, das Feld kennt keine Maße).
+ */
+static int gn1_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+			      struct v4l2_mbus_frame_desc *fd)
+{
+	struct v4l2_subdev_state *state;
+	const struct v4l2_mbus_framefmt *f;
+	const struct gn1_mode *mode;
+
+	state = v4l2_subdev_lock_and_get_active_state(sd);
+	f = v4l2_subdev_state_get_format(state, 0);
+	mode = gn1_find_mode(f->width, f->height);
+
+	memset(fd, 0, sizeof(*fd));
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 2;
+	fd->entry[0].stream = 0;
+	fd->entry[0].pixelcode = f->code;
+	fd->entry[0].bus.csi2.vc = 0;
+	fd->entry[0].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+	fd->entry[1].stream = 1;
+	fd->entry[1].pixelcode = f->code;
+	fd->entry[1].length = mode->pd_width | mode->pd_height << 16;
+	fd->entry[1].bus.csi2.vc = 1;
+	fd->entry[1].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+	v4l2_subdev_unlock_state(state);
+
+	return 0;
+}
+
 static const struct v4l2_subdev_pad_ops gn1_pad_ops = {
 	.enum_mbus_code = gn1_enum_mbus_code,
 	.get_fmt = v4l2_subdev_get_fmt,
 	.set_fmt = gn1_set_pad_format,
 	.enum_frame_size = gn1_enum_frame_size,
 	.get_selection = gn1_get_selection,
+	.get_frame_desc = gn1_get_frame_desc,
 };
 
 static const struct v4l2_subdev_ops gn1_subdev_ops = {

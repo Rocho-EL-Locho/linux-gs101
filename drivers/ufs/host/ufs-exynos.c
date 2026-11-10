@@ -240,6 +240,14 @@ static int gs101_ufs_drv_init(struct exynos_ufs *ufs)
 	reg = hci_readl(ufs, HCI_IOP_ACG_DISABLE);
 	hci_writel(ufs, reg & (~HCI_IOP_ACG_DISABLE_EN), HCI_IOP_ACG_DISABLE);
 
+	/*
+	 * gs101_ufs_suspend() zieht die Reset-Leitung des Speichers. Das passt
+	 * nur zu „Link aus“: Android setzt deshalb spm_lvl 5
+	 * (exynos_ufs_override_hba_params). Mit dem Kernstandard 3 (Hibern8)
+	 * scheitert jeder Hibern8-Exit nach dem System-Suspend.
+	 */
+	hba->spm_lvl = UFS_PM_LVL_5;
+
 	return exynos_ufs_shareability(ufs);
 }
 

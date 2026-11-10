@@ -11,6 +11,8 @@
 
 #include <linux/arm-smccc.h>
 #include <linux/err.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/mfd/syscon.h>
@@ -29,11 +31,54 @@
 
 #define to_exynos_pd(gpd) container_of_const(gpd, struct exynos_pm_domain, pd)
 
+/*
+ * gs101: Android (cal-if pmucal_local.c) sichert vor jedem Aus einer Domäne
+ * eine Registerliste (CMU, SYSREG) und schreibt sie nach jedem An zurück.
+ * Ohne das steht die CMU nach dem An auf Reset-Werten, und das nächste Aus
+ * bleibt im PMU hängen (STATUS bleibt 1) – so nach jedem System-Suspend, wenn
+ * genpd die Domänen in der noirq-Phase ein- und danach wieder ausschaltet.
+ */
+enum gs101_pd_cal_type {
+	GS101_CAL_SAVE_RESTORE,	/* vor dem Aus lesen, nach dem An schreiben */
+	GS101_CAL_CHECK_SKIP,	/* beim Zurückschreiben: stimmt der Wert, nächsten Schritt auslassen */
+	GS101_CAL_WAIT,		/* beim Zurückschreiben: auf den Wert warten */
+	GS101_CAL_COND_WRITE,	/* vor dem Aus: schreiben, wenn die Bedingung gilt */
+};
+
+struct gs101_pd_cal_op {
+	u8 type;
+	u32 pa;
+	u32 mask;
+	u32 value;
+	u32 cond_pa;
+	u32 cond_mask;
+	u32 cond_value;
+};
+
+struct gs101_pd_cal {
+	u32 pmu_offset;
+	const struct gs101_pd_cal_op *save;
+	unsigned int num_save;
+	const struct gs101_pd_cal_op *pre_off;
+	unsigned int num_pre_off;
+};
+
+#include "exynos-pd-gs101-cal.h"
+
+#define GS101_CAL_WAIT_US	5000	/* wie pmucal_rae_wait() */
+
+struct exynos_pd_cal_page {
+	phys_addr_t pa;
+	void __iomem *va;
+};
+
 struct exynos_pm_domain_config {
 	/* Value for LOCAL_PWR_CFG and STATUS fields for each domain */
 	u32 local_pwr_cfg;
 	u32 smc_offset;
 	bool use_parent_regmap;
+	const struct gs101_pd_cal *cals;
+	unsigned int num_cals;
 };
 
 /*
@@ -48,6 +93,13 @@ struct exynos_pm_domain {
 	u32 configuration_reg;
 	u32 status_reg;
 	phys_addr_t ac_pa;
+	/* Sichern/Zurückschreiben wie Android (nur gs101) */
+	const struct gs101_pd_cal *cal;
+	struct exynos_pd_cal_page *cal_pages;
+	unsigned int num_cal_pages;
+	u32 *cal_saved;
+	bool *cal_need_restore;
+	unsigned int cal_restores;
 };
 
 static int exynos_pd_access_controller_power(struct exynos_pm_domain *pd,
@@ -66,13 +118,168 @@ static int exynos_pd_access_controller_power(struct exynos_pm_domain *pd,
 	return res.a0;
 }
 
+static void __iomem *exynos_pd_cal_va(struct exynos_pm_domain *pd, u32 pa)
+{
+	unsigned int i;
+
+	for (i = 0; i < pd->num_cal_pages; i++)
+		if (pd->cal_pages[i].pa == (pa & PAGE_MASK))
+			return pd->cal_pages[i].va + offset_in_page(pa);
+	return NULL;
+}
+
+static int exynos_pd_cal_map(struct exynos_pm_domain *pd, u32 pa)
+{
+	struct exynos_pd_cal_page *page;
+
+	if (!pa || exynos_pd_cal_va(pd, pa))
+		return 0;
+	page = &pd->cal_pages[pd->num_cal_pages];
+	page->pa = pa & PAGE_MASK;
+	/* kein request_region: die CMU-/SYSREG-Treiber bilden dieselben Seiten ab */
+	page->va = devm_ioremap(pd->dev, page->pa, PAGE_SIZE);
+	if (!page->va)
+		return -ENOMEM;
+	pd->num_cal_pages++;
+	return 0;
+}
+
+static int exynos_pd_cal_init(struct exynos_pm_domain *pd)
+{
+	const struct exynos_pm_domain_config *cfg = pd->cfg;
+	const struct gs101_pd_cal *cal = NULL;
+	unsigned int i, n;
+	int ret;
+
+	for (i = 0; i < cfg->num_cals; i++)
+		if (cfg->cals[i].pmu_offset == pd->configuration_reg)
+			cal = &cfg->cals[i];
+	if (!cal)
+		return 0;
+
+	n = cal->num_save + 2 * cal->num_pre_off;
+	pd->cal_pages = devm_kcalloc(pd->dev, n, sizeof(*pd->cal_pages),
+				     GFP_KERNEL);
+	pd->cal_saved = devm_kcalloc(pd->dev, cal->num_save,
+				     sizeof(*pd->cal_saved), GFP_KERNEL);
+	pd->cal_need_restore = devm_kcalloc(pd->dev, cal->num_save,
+					    sizeof(*pd->cal_need_restore),
+					    GFP_KERNEL);
+	if (!pd->cal_pages || !pd->cal_saved || !pd->cal_need_restore)
+		return -ENOMEM;
+
+	for (i = 0; i < cal->num_save; i++) {
+		ret = exynos_pd_cal_map(pd, cal->save[i].pa);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < cal->num_pre_off; i++) {
+		ret = exynos_pd_cal_map(pd, cal->pre_off[i].pa);
+		if (!ret)
+			ret = exynos_pd_cal_map(pd, cal->pre_off[i].cond_pa);
+		if (ret)
+			return ret;
+	}
+	pd->cal = cal;
+	return 0;
+}
+
+/* Vor dem Aus (Domäne an): wie pmucal_rae_save_seq() */
+static void exynos_pd_cal_save(struct exynos_pm_domain *pd)
+{
+	const struct gs101_pd_cal *cal = pd->cal;
+	unsigned int i;
+
+	if (!cal)
+		return;
+	for (i = 0; i < cal->num_save; i++) {
+		const struct gs101_pd_cal_op *op = &cal->save[i];
+
+		if (op->type != GS101_CAL_SAVE_RESTORE)
+			continue;
+		pd->cal_saved[i] = readl(exynos_pd_cal_va(pd, op->pa)) & op->mask;
+		pd->cal_need_restore[i] = true;
+	}
+}
+
+/* Vor dem Aus: bedingte Schreibzugriffe der Aus-Folge (tnr_off) */
+static void exynos_pd_cal_pre_off(struct exynos_pm_domain *pd)
+{
+	const struct gs101_pd_cal *cal = pd->cal;
+	unsigned int i;
+
+	if (!cal)
+		return;
+	for (i = 0; i < cal->num_pre_off; i++) {
+		const struct gs101_pd_cal_op *op = &cal->pre_off[i];
+		void __iomem *va = exynos_pd_cal_va(pd, op->pa);
+		u32 cond = readl(exynos_pd_cal_va(pd, op->cond_pa));
+
+		if ((cond & op->cond_mask) != op->cond_value)
+			continue;
+		writel((readl(va) & ~op->mask) | (op->value & op->mask), va);
+	}
+}
+
+/* Nach dem An und dem TZPC-SMC: wie pmucal_rae_restore_seq() */
+static int exynos_pd_cal_restore(struct exynos_pm_domain *pd)
+{
+	const struct gs101_pd_cal *cal = pd->cal;
+	bool skip = false;
+	unsigned int i;
+	u32 val;
+	int ret;
+
+	if (!cal)
+		return 0;
+	for (i = 0; i < cal->num_save; i++) {
+		const struct gs101_pd_cal_op *op = &cal->save[i];
+		void __iomem *va = exynos_pd_cal_va(pd, op->pa);
+
+		if (skip) {
+			skip = false;
+			continue;
+		}
+		switch (op->type) {
+		case GS101_CAL_SAVE_RESTORE:
+			if (!pd->cal_need_restore[i])
+				break;
+			pd->cal_need_restore[i] = false;
+			if (op->mask == U32_MAX)
+				writel(pd->cal_saved[i], va);
+			else
+				writel((readl(va) & ~op->mask) |
+				       (pd->cal_saved[i] & op->mask), va);
+			break;
+		case GS101_CAL_CHECK_SKIP:
+			skip = (readl(va) & op->mask) == op->value;
+			break;
+		case GS101_CAL_WAIT:
+			ret = readl_poll_timeout_atomic(va, val,
+					(val & op->mask) == op->value, 1,
+					GS101_CAL_WAIT_US);
+			if (ret) {
+				dev_err(pd->dev,
+					"Zurückschreiben: Warten auf 0x%08x scheitert (0x%08x)\n",
+					op->pa, val);
+				return ret;
+			}
+			break;
+		}
+	}
+	pd->cal_restores++;
+	return 0;
+}
+
 static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
 {
 	struct exynos_pm_domain *pd = to_exynos_pd(domain);
-	u32 timeout, pwr;
-	int err;
+	unsigned int val;
+	u32 pwr;
+	int err, ret;
 
 	if (!power_on) {
+		exynos_pd_cal_save(pd);
 		err = exynos_pd_access_controller_power(pd, power_on);
 		if (err) {
 			dev_err(pd->dev,
@@ -80,6 +287,7 @@ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
 				domain->name, power_on ? "en" : "dis", err);
 			return err;
 		}
+		exynos_pd_cal_pre_off(pd);
 	}
 
 	pwr = power_on ? pd->cfg->local_pwr_cfg : 0;
@@ -91,27 +299,13 @@ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
 		return err;
 	}
 
-	/* Wait max 1ms */
-	timeout = 10;
-	while (timeout-- > 0) {
-		unsigned int val;
-
-		err = regmap_read(pd->regmap, pd->status_reg, &val);
-		if (err || ((val & pd->cfg->local_pwr_cfg) != pwr)) {
-			cpu_relax();
-			usleep_range(80, 100);
-			continue;
-		}
-
-		break;
-	}
-
-	if (!timeout && !err)
-		/* Only return timeout if no other error also occurred. */
-		err = -ETIMEDOUT;
+	/* Wait max 5ms (wie pmucal_rae_wait) */
+	err = regmap_read_poll_timeout(pd->regmap, pd->status_reg, val,
+				       (val & pd->cfg->local_pwr_cfg) == pwr,
+				       100, 5000);
 	if (err) {
-		dev_err(pd->dev, "Power domain %s %sable failed: %d\n",
-			domain->name, power_on ? "en" : "dis", err);
+		dev_err(pd->dev, "Power domain %s %sable failed: %d (status 0x%x)\n",
+			domain->name, power_on ? "en" : "dis", err, val);
 		return err;
 	}
 
@@ -123,6 +317,9 @@ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
 				domain->name, power_on ? "en" : "dis", err);
 			return err;
 		}
+		ret = exynos_pd_cal_restore(pd);
+		if (ret)
+			return ret;
 	}
 
 	return err;
@@ -181,6 +378,8 @@ static const struct exynos_pm_domain_config gs101_cfg = {
 	.local_pwr_cfg		= BIT(0),
 	.smc_offset		= 0x0204,
 	.use_parent_regmap	= true,
+	.cals			= gs101_pd_cals,
+	.num_cals		= ARRAY_SIZE(gs101_pd_cals),
 };
 
 static const struct of_device_id exynos_pm_domain_of_match[] = {
@@ -323,6 +522,10 @@ static int exynos_pd_probe(struct platform_device *pdev)
 	ret = exynos_pd_get_access_controller(pd);
 	if (ret)
 		return ret;
+
+	ret = exynos_pd_cal_init(pd);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to map save/restore registers\n");
 
 	/* get the domain power supply if required */
 	pd->supply = devm_regulator_get_optional(dev, "domain");

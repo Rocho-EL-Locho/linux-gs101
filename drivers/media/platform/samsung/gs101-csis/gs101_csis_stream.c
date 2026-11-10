@@ -366,6 +366,31 @@ static void gs101_csis_hw_stop(struct gs101_csis *c)
 }
 
 /*
+ * Abschluss wie Googles HAL („CsiDriver-Stop“, REA S.3): alle Links
+ * zurücksetzen und nur QCHANNEL_EN stehen lassen, dann DMA-Takt, DMA-
+ * Steuerung (IP_PROCESSING) und EBUF auf 0. Bleibt IP_PROCESSING stehen,
+ * gilt der Block als beschäftigt und die Domäne CSIS schaltet nicht ab
+ * (PMU STATUS bleibt 1).
+ */
+static void gs101_csis_hal_stop(struct gs101_csis *c)
+{
+	unsigned int n;
+	u32 v;
+
+	for (n = 0; n < GS101_CSIS_LINKS; n++) {
+		writel(CSIS_CMN_CTRL_SW_RESET, c->link[n] + CSIS_CMN_CTRL);
+		if (readl_poll_timeout(c->link[n] + CSIS_CMN_CTRL, v,
+				       !(v & CSIS_CMN_CTRL_SW_RESET), 10, 20000))
+			dev_warn(c->dev, "Link %u: SW-Reset beim Stopp hängt\n", n);
+	}
+	for (n = 0; n < GS101_CSIS_LINKS; n++)
+		writel(CSIS_CMN_CTRL_QCHANNEL_EN, c->link[n] + CSIS_CMN_CTRL);
+	writel(0, c->dma + DMA_CMN_CLK_CTRL);
+	writel(0, c->dma + DMA_CMN_CTRL);
+	writel(0, c->ebuf + EBUF_CTRL);
+}
+
+/*
  * CSIS-Bustakt auf die CAM-Stufe des Streams (Android: DVFS-Domäne CAM über
  * PM-QoS, K.6c). Ohne Stufentakte im DT bleibt der feste Takt.
  */
@@ -588,6 +613,7 @@ err_hw:
 	gs101_csis_dma_disarm(c);
 	gs101_csis_hw_stop(c);
 err_power:
+	gs101_csis_hal_stop(c);
 	gs101_csis_power(c, false);
 	return ret;
 }
@@ -621,6 +647,7 @@ static void gs101_csis_stream_off(struct gs101_csis *c)
 	gs101_csis_wait_lp11(c);
 	free_irq(c->irq[c->stream_link], c);
 	gs101_csis_hw_stop(c);
+	gs101_csis_hal_stop(c);
 	gs101_csis_power(c, false);
 	c->streaming = false;
 	dev_info(c->dev, "Stream aus: FS %llu FE %llu IRQs %llu\n", c->fs, c->fe, c->irqs);

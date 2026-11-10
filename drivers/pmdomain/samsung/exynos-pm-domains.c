@@ -10,6 +10,7 @@
 // based power domain support is included.
 
 #include <linux/arm-smccc.h>
+#include <linux/debugfs.h>
 #include <linux/err.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -144,6 +145,23 @@ static int exynos_pd_cal_map(struct exynos_pm_domain *pd, u32 pa)
 	return 0;
 }
 
+/* debugfs exynos-pd/<Domäne>: zuletzt gesicherte Werte, ohne Hardwarezugriff */
+static int exynos_pd_cal_show(struct seq_file *s, void *unused)
+{
+	struct exynos_pm_domain *pd = s->private;
+	unsigned int i;
+
+	seq_printf(s, "# %s: %u× zurückgeschrieben\n", pd->pd.name,
+		   pd->cal_restores);
+	for (i = 0; i < pd->cal->num_save; i++)
+		if (pd->cal->save[i].type == GS101_CAL_SAVE_RESTORE)
+			seq_printf(s, "%08x: %08x%s\n", pd->cal->save[i].pa,
+				   pd->cal_saved[i],
+				   pd->cal_need_restore[i] ? "" : " (alt)");
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(exynos_pd_cal);
+
 static int exynos_pd_cal_init(struct exynos_pm_domain *pd)
 {
 	const struct exynos_pm_domain_config *cfg = pd->cfg;
@@ -181,6 +199,10 @@ static int exynos_pd_cal_init(struct exynos_pm_domain *pd)
 			return ret;
 	}
 	pd->cal = cal;
+	debugfs_create_file(pd->pd.name, 0400,
+			    debugfs_lookup("exynos-pd", NULL) ?:
+			    debugfs_create_dir("exynos-pd", NULL),
+			    pd, &exynos_pd_cal_fops);
 	return 0;
 }
 

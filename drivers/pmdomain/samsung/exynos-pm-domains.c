@@ -326,8 +326,11 @@ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
 				       (val & pd->cfg->local_pwr_cfg) == pwr,
 				       100, 5000);
 	if (err) {
-		dev_err(pd->dev, "Power domain %s %sable failed: %d (status 0x%x)\n",
-			domain->name, power_on ? "en" : "dis", err, val);
+		unsigned int states = 0;
+
+		regmap_read(pd->regmap, pd->status_reg + 4, &states);
+		dev_err(pd->dev, "Power domain %s %sable failed: %d (status 0x%x, states 0x%x)\n",
+			domain->name, power_on ? "en" : "dis", err, val, states);
 		return err;
 	}
 

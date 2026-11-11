@@ -1836,12 +1836,33 @@ static int exynos_ufs_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	return 0;
 }
 
+/*
+ * Lokal (Pixel 6, S.2.3): Nach Suspend-to-RAM war der SoC stromlos. Android
+ * stellt in __exynos_ufs_resume() → exynos_ufs_config_externals() die
+ * IO-Kohärenz im SYSREG wieder her und setzt nach jedem Host-Reset
+ * (exynos_ufs_config_host) HCI_IOP_ACG_DISABLE; Mainline tut beides nur einmal
+ * in drv_init. Ohne das scheitert nach dem Aufwachen der erste Transfer
+ * („NOP OUT failed“).
+ */
+static int gs101_ufs_resume(struct exynos_ufs *ufs)
+{
+	u32 reg;
+
+	reg = hci_readl(ufs, HCI_IOP_ACG_DISABLE);
+	hci_writel(ufs, reg & (~HCI_IOP_ACG_DISABLE_EN), HCI_IOP_ACG_DISABLE);
+
+	return exynos_ufs_shareability(ufs);
+}
+
 static int exynos_ufs_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
 
 	if (!ufshcd_is_link_active(hba))
 		phy_power_on(ufs->phy);
+
+	if (ufs->drv_data->resume)
+		ufs->drv_data->resume(ufs);
 
 	exynos_ufs_config_smu(ufs);
 	exynos_ufs_fmp_resume(hba);
@@ -2314,6 +2335,7 @@ static const struct exynos_ufs_drv_data gs101_ufs_drvs = {
 	.post_link		= gs101_ufs_post_link,
 	.pre_pwr_change		= gs101_ufs_pre_pwr_change,
 	.suspend		= gs101_ufs_suspend,
+	.resume			= gs101_ufs_resume,
 };
 
 static const struct exynos_ufs_drv_data exynosautov920_ufs_drvs = {

@@ -41,7 +41,7 @@ static struct pci_dev *gs101_pcie_ep(struct pci_dev *rp)
  * Wie Samsungs skip_config: im Zustand „aus“ kein DBI-Zugriff auf den
  * Root-Port (Takte aus → Hänger), Lesen liefert ~0. Prüfung und Zugriff
  * unter cfg_lock, den auch gs101_pcie_set_state() nimmt – so überlappt kein
- * Zugriff den Wechsel nach „aus“. Bus 1 schützt der DW-Kern über link_up().
+ * Zugriff den Wechsel nach „aus“. Bus 1: gs101_pcie_child_read/_write.
  */
 static int gs101_pcie_own_read(struct pci_bus *bus, unsigned int devfn, int where,
 			       int size, u32 *val)
@@ -79,6 +79,51 @@ static struct pci_ops gs101_pcie_root_ops = {
 	.map_bus = dw_pcie_own_conf_map_bus,
 	.read = gs101_pcie_own_read,
 	.write = gs101_pcie_own_write,
+};
+
+/*
+ * Bus 1 wie Samsungs exynos_pcie_rc_{rd,wr}_other_conf_new: Bei Link aus
+ * gelingt der Zugriff ohne Wirkung, Lesen liefert 0 (dort bleibt *val
+ * unberührt, der PCI-Kern hat es mit 0 vorbelegt). bcmdhd schaltet den Link
+ * in seinem .suspend ab und erst in .resume wieder an; dazwischen liest der
+ * PCI-Kern in resume_noirq PMCSR. Mit ~0 (DW-Vorgabe) meldet er bei jedem
+ * Aufwachen „Unable to change power state from D3hot to D0, device
+ * inaccessible“, mit 0 sieht er wie unter Android D0 und schweigt; das
+ * Endgerät weckt bcmdhd danach selbst (pci_set_power_state liest neu).
+ */
+static int gs101_pcie_child_read(struct pci_bus *bus, unsigned int devfn, int where,
+				 int size, u32 *val)
+{
+	struct gs101_pcie *p = to_gs101_pcie(to_dw_pcie_from_pp(bus->sysdata));
+	unsigned long flags;
+	int ret = PCIBIOS_SUCCESSFUL;
+
+	raw_spin_lock_irqsave(&p->cfg_lock, flags);
+	if (p->state == GS101_PCIE_AN)
+		ret = p->child_ops->read(bus, devfn, where, size, val);
+	else
+		*val = 0;
+	raw_spin_unlock_irqrestore(&p->cfg_lock, flags);
+	return ret;
+}
+
+static int gs101_pcie_child_write(struct pci_bus *bus, unsigned int devfn, int where,
+				  int size, u32 val)
+{
+	struct gs101_pcie *p = to_gs101_pcie(to_dw_pcie_from_pp(bus->sysdata));
+	unsigned long flags;
+	int ret = PCIBIOS_SUCCESSFUL;
+
+	raw_spin_lock_irqsave(&p->cfg_lock, flags);
+	if (p->state == GS101_PCIE_AN)
+		ret = p->child_ops->write(bus, devfn, where, size, val);
+	raw_spin_unlock_irqrestore(&p->cfg_lock, flags);
+	return ret;
+}
+
+static struct pci_ops gs101_pcie_child_ops = {
+	.read = gs101_pcie_child_read,
+	.write = gs101_pcie_child_write,
 };
 
 static void gs101_pcie_rescan(struct gs101_pcie *p)
@@ -342,9 +387,14 @@ int gs101_pcie_compat_init(struct gs101_pcie *p)
 
 void gs101_pcie_compat_attach(struct gs101_pcie *p)
 {
+	struct pci_host_bridge *bridge = p->pci.pp.bridge;
 	struct pci_dev *rp;
 
-	p->pci.pp.bridge->bus->ops = &gs101_pcie_root_ops;
+	bridge->bus->ops = &gs101_pcie_root_ops;
+	/* Bus 1: die Zugriffe des DW-Kerns, davor die Prüfung auf Link aus */
+	p->child_ops = bridge->child_ops;
+	gs101_pcie_child_ops.map_bus = p->child_ops->map_bus;
+	bridge->child_ops = &gs101_pcie_child_ops;
 	/*
 	 * Strom schaltet allein diese Schicht. Runtime-PM des Root-Ports
 	 * (D0/D3hot/D3cold) liefe sonst gegen den abgeschalteten Controller
@@ -352,6 +402,8 @@ void gs101_pcie_compat_attach(struct gs101_pcie *p)
 	 */
 	rp = gs101_pcie_rp(p);
 	if (rp) {
+		if (rp->subordinate)
+			rp->subordinate->ops = &gs101_pcie_child_ops;
 		pm_runtime_forbid(&rp->dev);
 		pci_dev_put(rp);
 	}

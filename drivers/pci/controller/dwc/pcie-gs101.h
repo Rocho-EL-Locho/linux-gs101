@@ -48,7 +48,8 @@ struct gs101_pcie {
 	struct dentry *debugfs;
 
 	struct mutex lock;		/* state; debugfs liest Register nur im Zustand „an“ */
-	raw_spinlock_t cfg_lock;	/* Root-Port-Konfigzugriffe gegen Zustandswechsel (C.2); unter pci_lock */
+	struct pci_ops *child_ops;	/* Bus-1-Zugriffe des DW-Kerns (hinter gs101_pcie_child_ops) */
+	raw_spinlock_t cfg_lock;	/* Konfigzugriffe (Root-Port, Bus 1) gegen Zustandswechsel (C.2); unter pci_lock */
 	enum gs101_pcie_state state;	/* der IRQ liest es mit READ_ONCE */
 	bool powered;			/* PHY-Regler, Isolation, Takte an */
 	bool chip_on;			/* WL_REG_ON (vpcie); unabhängig vom Link (C.2) */

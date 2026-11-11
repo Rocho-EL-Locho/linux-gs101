@@ -729,6 +729,10 @@ static int exynos_pmu_probe(struct platform_device *pdev)
 		ret = setup_cpuhp_and_cpuidle(dev);
 		if (ret)
 			return ret;
+		/* Lokal (Pixel 6, S.2.3): Suspend-to-RAM wie Androids SYS_SLEEP */
+		ret = gs101_sleep_init(dev, regmap);
+		if (ret)
+			return ret;
 	}
 
 	if (pmu_context->pmu_data && pmu_context->pmu_data->pmu_init)

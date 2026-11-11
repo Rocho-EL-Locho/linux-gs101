@@ -80,4 +80,9 @@ int tensor_sec_reg_read(void *context, unsigned int reg, unsigned int *val);
 int tensor_sec_update_bits(void *context, unsigned int reg, unsigned int mask,
 			   unsigned int val);
 
+/* gs101-sleep.c (lokal, S.2.3) */
+struct device;
+struct regmap;
+int gs101_sleep_init(struct device *dev, struct regmap *pmureg);
+
 #endif /* __EXYNOS_PMU_H */

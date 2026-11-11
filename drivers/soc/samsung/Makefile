@@ -8,6 +8,8 @@ obj-$(CONFIG_EXYNOS_USI)	+= exynos-usi.o
 
 obj-$(CONFIG_EXYNOS_PMU)	+= exynos_pmu.o
 exynos_pmu-y			+= exynos-pmu.o gs101-pmu.o gs101-sleep.o
+# lokal (Pixel 6): Speichertakt nach Bedarf
+obj-$(CONFIG_EXYNOS_PMU)	+= gs101-mif.o
 
 obj-$(CONFIG_EXYNOS_PMU_ARM_DRIVERS)	+= exynos3250-pmu.o exynos4-pmu.o \
 					exynos5250-pmu.o exynos5420-pmu.o

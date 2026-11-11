@@ -8,6 +8,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
+#include <linux/soc/samsung/gs101-mif.h>
 
 #include <drm/drm_print.h>
 
@@ -67,9 +68,12 @@ static void panfrost_devfreq_gs101_follow(struct panfrost_devfreq *pfdevfreq,
 	if (pfdevfreq->gs101_l2_clk &&
 	    clk_set_rate(pfdevfreq->gs101_l2_clk, gs101_dvfs[i].l2))
 		dev_warn_once(dev, "gs101: L2-Takt nicht gesetzt\n");
-	if (pfdevfreq->gs101_mif_clk &&
-	    clk_set_rate(pfdevfreq->gs101_mif_clk, gs101_dvfs[i].mif))
-		dev_warn_once(dev, "gs101: MIF-Takt nicht gesetzt\n");
+	/*
+	 * Den Speichertakt setzt gs101-mif (größte Anforderung von GPU und
+	 * CPU-Last gewinnt); hier nur den Bedarf der GPU-Stufe melden.
+	 */
+	if (pfdevfreq->gs101_mif_clk)
+		gs101_mif_anfordern(GS101_MIF_GPU, gs101_dvfs[i].mif / 1000);
 
 	dev_dbg(dev, "gs101: g3d %lu l2 %lu mif %lu MHz\n", freq / 1000000,
 		clk_get_rate(pfdevfreq->gs101_l2_clk) / 1000000,

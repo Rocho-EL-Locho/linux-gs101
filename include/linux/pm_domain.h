@@ -210,6 +210,7 @@ struct generic_pm_domain {
 	unsigned int device_count;	/* Number of devices */
 	unsigned int device_id;		/* unique device id */
 	unsigned int suspended_count;	/* System suspend device counter */
+	bool stay_off;			/* Lokal (Pixel 6, S.3): vor dem Systemschlaf aus, beim Aufwachen aus lassen */
 	unsigned int prepared_count;	/* Suspend counter of prepared devices */
 	unsigned int performance_state;	/* Aggregated max performance state */
 	cpumask_var_t cpus;		/* A cpumask of the attached CPUs */

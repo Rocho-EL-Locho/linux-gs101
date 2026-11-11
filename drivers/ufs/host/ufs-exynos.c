@@ -2025,6 +2025,7 @@ static int gs101_ufs_pre_link(struct exynos_ufs *ufs)
 	struct ufs_hba *hba = ufs->hba;
 	int i;
 	u32 tx_line_reset_period, rx_line_reset_period;
+	u32 connt = CPORT_IDLE;
 
 	rx_line_reset_period = (RX_LINE_RESET_TIME * ufs->mclk_rate)
 				/ NSEC_PER_MSEC;
@@ -2069,7 +2070,18 @@ static int gs101_ufs_pre_link(struct exynos_ufs *ufs)
 	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_LOCAL_TX_LCC_ENABLE), 0x0);
 	ufshcd_dme_set(hba, UIC_ARG_MIB(N_DEVICEID), 0x0);
 	ufshcd_dme_set(hba, UIC_ARG_MIB(N_DEVICEID_VALID), 0x1);
-	ufshcd_dme_set(hba, UIC_ARG_MIB(T_PEERDEVICEID), 0x1);
+	/*
+	 * Nach dem Aufwachen baut ufshcd_link_startup() den Link zweimal auf
+	 * (Gerät nicht aktiv), ohne Host-Reset dazwischen. Im zweiten Durchlauf
+	 * ist der CPort aus dem ersten noch verbunden, T_PeerDeviceID damit
+	 * gesperrt, und DME_SET scheitert mit „dme-set: attr-id 0x4021 val 0x1
+	 * failed“. Android schreibt diese Attribute direkt in die
+	 * UniPro-Register (ufs-cal.h, UNIPRO_STD_MIB) und bekommt dabei keinen
+	 * Fehler; der Wert steht aus dem ersten Durchlauf schon.
+	 */
+	if (ufshcd_dme_get(hba, UIC_ARG_MIB(T_CONNECTIONSTATE), &connt) ||
+	    connt != CPORT_CONNECTED)
+		ufshcd_dme_set(hba, UIC_ARG_MIB(T_PEERDEVICEID), 0x1);
 	ufshcd_dme_set(hba, UIC_ARG_MIB(T_CONNECTIONSTATE), CPORT_CONNECTED);
 	ufshcd_dme_set(hba, UIC_ARG_MIB(0xA006), 0x8000);
 

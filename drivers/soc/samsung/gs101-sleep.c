@@ -249,6 +249,12 @@ static void gs101_slp_resume(void *data)
 	if (!regmap_read(gs101_slp_pmu, GS101_SLP_WAKEUP2_STAT, &v))
 		gs101_deep_wakeup2_stat = v;
 
+	/*
+	 * Erst die Pin-Register, dann exit_sleep (hebt die Pad-Haltung auf) –
+	 * Reihenfolge wie Android (Pin-Treiber-syscore vor exynos_pm).
+	 */
+	samsung_pinctrl_frueh_zurueck();
+
 	/* pmucal_system_exit(SYS_SLEEP) */
 	gs101_slp_folge(gs101_slp_exit, ARRAY_SIZE(gs101_slp_exit));
 	gs101_slp_zurueckschreiben();

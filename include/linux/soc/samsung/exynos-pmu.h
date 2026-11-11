@@ -37,4 +37,11 @@ static inline struct regmap *exynos_get_pmu_regmap_by_phandle(struct device_node
 }
 #endif
 
+/* drivers/pinctrl/samsung/pinctrl-samsung.c (lokal, Pixel 6 S.2.3) */
+#ifdef CONFIG_PINCTRL_SAMSUNG
+void samsung_pinctrl_frueh_zurueck(void);
+#else
+static inline void samsung_pinctrl_frueh_zurueck(void) { }
+#endif
+
 #endif /* __LINUX_SOC_EXYNOS_PMU_H */

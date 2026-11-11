@@ -29,7 +29,12 @@
 #include <linux/spinlock.h>
 
 #include "../core.h"
+#include <linux/soc/samsung/exynos-pmu.h>
+
 #include "pinctrl-samsung.h"
+
+/* Lokal (S.2.3): alle Controller, für samsung_pinctrl_frueh_zurueck() */
+static LIST_HEAD(samsung_pinctrl_liste);
 
 /* maximum number of the memory resources */
 #define	SAMSUNG_PINCTRL_NUM_RESOURCES	2
@@ -1320,6 +1325,7 @@ static int samsung_pinctrl_probe(struct platform_device *pdev)
 		goto err_unregister;
 
 	platform_set_drvdata(pdev, drvdata);
+	list_add_tail(&drvdata->node, &samsung_pinctrl_liste);
 
 	return 0;
 
@@ -1460,6 +1466,25 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
 		drvdata->retention_ctrl->disable(drvdata);
 
 	return 0;
+}
+
+/*
+ * Lokal (Pixel 6, S.2.3): Pin-Register aller Controller früh zurückschreiben –
+ * aus dem syscore-Resume, bevor gs101-sleep.c mit exit_sleep die Pad-Haltung
+ * aufhebt. Android macht dasselbe über syscore-Ops des Pin-Treibers, die vor
+ * exynos_pm_syscore_resume laufen. Ohne das folgen die Pads nach dem
+ * Suspend-to-RAM kurz den zurückgesetzten Registern (WL_REG_ON fällt, der
+ * WLAN-Chip startet neu). Das spätere Geräte-Resume schreibt dieselben Werte
+ * noch einmal.
+ */
+void samsung_pinctrl_frueh_zurueck(void)
+{
+#ifdef CONFIG_PM_SLEEP
+	struct samsung_pinctrl_drv_data *drvdata;
+
+	list_for_each_entry(drvdata, &samsung_pinctrl_liste, node)
+		samsung_pinctrl_resume(drvdata->dev);
+#endif
 }
 
 static const struct of_device_id samsung_pinctrl_dt_match[] = {

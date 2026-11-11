@@ -434,6 +434,8 @@ static int gs101_cpuhp_pmu_online(unsigned int cpu)
 	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
 
 	__gs101_cpu_pmu_online(cpu);
+	/* Lokal (S.2.3): Hinweis des Kerns selbst löschen (Android: cal_cluster_enable/cal_cpu_enable) */
+	regmap_write(pmu_context->pmureg, GS101_CPU_INFORM(cpu), CPU_INFORM_CLEAR);
 	/*
 	 * Mark this CPU as having finished the hotplug.
 	 * This means this CPU can now enter C2 idle state.
@@ -514,6 +516,15 @@ static int gs101_cpuhp_pmu_offline(unsigned int cpu)
 	 */
 	set_bit(cpu, pmu_context->in_cpuhp);
 	__gs101_cpu_pmu_offline(cpu);
+	/*
+	 * Lokal (Pixel 6, S.2.3): wie Androids cpuhp_cpupm_offline() →
+	 * cal_cluster_disable(): Geht der letzte Kern eines Clusters aus, meldet
+	 * er der Firmware „Cluster aus“ (CPD) statt nur C2. Ohne das wartet der
+	 * SLEEP-Ablauf der Firmware beim Suspend-to-RAM auf die Cluster.
+	 */
+	if (hweight_long(cpumask_bits(cpu_online_mask)[0] &
+			 gs101_cluster_maske(gs101_cluster(cpu))) == 1)
+		regmap_write(pmu_context->pmureg, GS101_CPU_INFORM(cpu), CPU_INFORM_CPD);
 
 	raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
 

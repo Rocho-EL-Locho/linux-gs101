@@ -285,6 +285,14 @@ config LEDS_LM3642
 	  converter plus 1.5A constant current driver for a high-current
 	  white LED.
 
+config LEDS_LM3644
+	tristate "TI LM3644 Taschenlampe (lokal, Pixel 6)"
+	depends on LEDS_CLASS && I2C
+	select REGMAP_I2C
+	help
+	  Dauerlicht (Torch) des zweikanaligen LED-Blitztreibers LM3644 bzw.
+	  LM3644TT als LED-Klasse. Blitzbetrieb ist nicht umgesetzt.
+
 config LEDS_LM3692X
 	tristate "LED support for LM3692x Chips"
 	depends on LEDS_CLASS && I2C && OF

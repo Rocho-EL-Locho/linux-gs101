@@ -12,6 +12,7 @@
  *  - 4 Lanes @24 MHz -> link-frequency 360 MHz (imx355 rechnet das aus ext_clk).
  */
 
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/media/video-interfaces.h>
 
 / {
@@ -113,6 +114,24 @@
 				regulator-min-microvolt = <1200000>;
 				regulator-max-microvolt = <1200000>;
 			};
+		};
+	};
+
+	/*
+	 * Taschenlampe: LM3644TT, HWEN gpp23-6 (STROBE gpp27-0 ungenutzt).
+	 * Beide Ausgänge sind bestückt (einzeln gemessen). Obergrenze je
+	 * Ausgang = Reset-Vorgabe des Chips (Code 0x3f, 178 mA); Androids
+	 * Stufen sind nicht ermittelt.
+	 */
+	flash-led@63 {
+		compatible = "ti,lm3644";
+		reg = <0x63>;
+		enable-gpios = <&gpp23 6 GPIO_ACTIVE_HIGH>;
+
+		led {
+			function = LED_FUNCTION_TORCH;
+			color = <LED_COLOR_ID_WHITE>;
+			led-max-microamp = <180000>;
 		};
 	};
 };

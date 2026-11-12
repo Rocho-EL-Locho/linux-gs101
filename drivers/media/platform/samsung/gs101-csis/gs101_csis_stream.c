@@ -403,23 +403,45 @@ static int gs101_csis_set_bus(struct gs101_csis *c, s64 freq)
 	int ret;
 
 	c->stream_bus_khz = 0;
-	if (!c->bus_mux)
+	if (!c->dvfs && !c->bus_mux)
 		return 0;
 	ctrl = v4l2_ctrl_find(c->sensor->ctrl_handler, V4L2_CID_PIXEL_RATE);
 	if (ctrl)
 		pixel_rate = v4l2_ctrl_g_ctrl_int64(ctrl);
 	lv = gs101_csis_bus_level(gs101_csis_bus_need(pixel_rate, freq, c->stream_lanes,
 						      c->stream_cphy, 10));
-	parent = c->bus_parent[lv->parent];
-	ret = clk_set_parent(c->bus_mux, parent);
-	if (!ret)
-		ret = clk_set_rate(c->bus_div, clk_get_rate(parent) / (lv->div + 1));
+	if (c->dvfs) {
+		/* Firmware stellt Spannung, Mux und Teiler (wie Android) */
+		ret = clk_set_rate(c->dvfs, (unsigned long)lv->khz * 1000);
+	} else {
+		parent = c->bus_parent[lv->parent];
+		ret = clk_set_parent(c->bus_mux, parent);
+		if (!ret)
+			ret = clk_set_rate(c->bus_div,
+					   clk_get_rate(parent) / (lv->div + 1));
+	}
 	if (ret) {
 		dev_err(c->dev, "CSIS-Bustakt %u kHz: %d\n", lv->khz, ret);
 		return ret;
 	}
 	c->stream_bus_khz = lv->khz;
 	return 0;
+}
+
+/*
+ * Nach dem Stream zurück auf Androids Ruhestufe der Domäne CAM
+ * (devfreq CAM: freq_info Minimum 67000 kHz). Erst nach dem Abschalten des
+ * Blocks aufrufen: 67 MHz sind für den Datenweg zu langsam (K.3 r125).
+ */
+static void gs101_csis_bus_idle(struct gs101_csis *c)
+{
+	int ret;
+
+	if (!c->dvfs)
+		return;
+	ret = clk_set_rate(c->dvfs, GS101_CSIS_BUS_IDLE_KHZ * 1000UL);
+	if (ret)
+		dev_warn(c->dev, "CAM-Ruhestufe: %d\n", ret);
 }
 
 /*
@@ -534,8 +556,10 @@ static int gs101_csis_stream_on(struct gs101_csis *c, const struct v4l2_mbus_fra
 		return ret;
 
 	ret = gs101_csis_power(c, true);
-	if (ret)
+	if (ret) {
+		gs101_csis_bus_idle(c);
 		return ret;
+	}
 	base = c->link[c->stream_link];
 
 	ret = gs101_csis_hal_power_up(c);
@@ -615,6 +639,7 @@ err_hw:
 err_power:
 	gs101_csis_hal_stop(c);
 	gs101_csis_power(c, false);
+	gs101_csis_bus_idle(c);
 	return ret;
 }
 
@@ -649,6 +674,7 @@ static void gs101_csis_stream_off(struct gs101_csis *c)
 	gs101_csis_hw_stop(c);
 	gs101_csis_hal_stop(c);
 	gs101_csis_power(c, false);
+	gs101_csis_bus_idle(c);
 	c->streaming = false;
 	dev_info(c->dev, "Stream aus: FS %llu FE %llu IRQs %llu\n", c->fs, c->fe, c->irqs);
 }

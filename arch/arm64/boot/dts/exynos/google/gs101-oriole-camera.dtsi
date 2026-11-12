@@ -198,12 +198,15 @@
 			 <&cmu_top CLK_FOUT_SHARED3_PLL>,
 			 <&cmu_top CLK_DOUT_CMU_SHARED0_DIV4>,
 			 <&cmu_top CLK_DOUT_CMU_SHARED1_DIV4>,
-			 <&cmu_top CLK_DOUT_CMU_SHARED2_DIV2>;
+			 <&cmu_top CLK_DOUT_CMU_SHARED2_DIV2>,
+			 <&acpm_ipc GS101_CLK_ACPM_DVFS_CAM>;
 		clock-names = "bus", "bus_mux", "bus_div", "shared3",
-			      "shared0_div4", "shared1_div4", "shared2_div2";
+			      "shared0_div4", "shared1_div4", "shared2_div2",
+			      "dvfs";
 		/*
 		 * Android: CSIS-Bus in der DVFS-Domäne CAM (ECT), Stufe je
-		 * Stream (Treiber, K.6c). Die Reset-Vorgabe /6 (66,56 MHz) ist
+		 * Stream über den ACPM-Takt „dvfs“ (Firmware stellt Spannung,
+		 * Mux und Teiler). Die Reset-Vorgabe /6 (66,56 MHz) ist
 		 * zu langsam für den Datenweg (K.3 r125); bis zum ersten Stream
 		 * die Boot-Stufe NM von VDD_INT (PLL_SHARED2_DIV2 / 1).
 		 */

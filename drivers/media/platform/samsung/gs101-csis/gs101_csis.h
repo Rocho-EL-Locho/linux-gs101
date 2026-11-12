@@ -75,6 +75,7 @@ struct gs101_csis {
 	struct clk *bus_clk;			/* CMU_TOP CSIS_BUS */
 	struct clk *bus_mux, *bus_div;		/* Stufenwahl, NULL: fester Takt */
 	struct clk *bus_parent[8];		/* Mux-Eingänge der CAM-Stufen */
+	struct clk *dvfs;			/* ACPM-DVFS-Domäne CAM, NULL: Mux/Teiler von Hand */
 	int irq[GS101_CSIS_LINKS];
 	unsigned int link_id;			/* benutzter Link */
 

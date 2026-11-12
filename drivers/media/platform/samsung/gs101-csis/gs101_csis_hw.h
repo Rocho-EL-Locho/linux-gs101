@@ -51,6 +51,9 @@ struct gs101_csis_bus_level {
 	u8 div;			/* Teiler - 1 */
 };
 
+/* Ruhestufe der DVFS-Domäne CAM (Android devfreq CAM: Minimum) */
+#define GS101_CSIS_BUS_IDLE_KHZ	67000
+
 const struct gs101_csis_bus_level *gs101_csis_bus_level(u64 need_hz);
 u64 gs101_csis_bus_need(u64 pixel_rate, u64 link_freq, unsigned int lanes, bool cphy, u32 bpp);
 u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool cphy, bool enable);

@@ -95,6 +95,15 @@ static int gs101_csis_get_bus_clks(struct gs101_csis *c)
 	};
 	unsigned int i;
 
+	/*
+	 * Android stellt die CAM-Stufe über die ACPM-Firmware (PM-QoS CAM):
+	 * sie setzt Spannung und CLKCMU_CSIS_BUS gemeinsam. Mux und Teiler
+	 * allein lassen die Spannung auf der 67-MHz-Stufe – bei stromlosem
+	 * DISP reicht sie nicht für 465 MHz (externer Abbruch, 2026-11-12).
+	 */
+	c->dvfs = devm_clk_get_optional(c->dev, "dvfs");
+	if (IS_ERR(c->dvfs))
+		return dev_err_probe(c->dev, PTR_ERR(c->dvfs), "Takt dvfs\n");
 	c->bus_mux = devm_clk_get_optional(c->dev, "bus_mux");
 	if (IS_ERR(c->bus_mux))
 		return dev_err_probe(c->dev, PTR_ERR(c->bus_mux), "Takt bus_mux\n");

@@ -6349,12 +6349,24 @@ static int regulator_suspend(struct device *dev)
 	return ret;
 }
 
+static int regulator_late_cleanup(struct device *dev, void *data);
+static bool regulator_cleanup_done;
+
 static int regulator_resume(struct device *dev)
 {
 	suspend_state_t state = pm_suspend_target_state;
 	struct regulator_dev *rdev = dev_to_rdev(dev);
 	struct regulator_state *rstate;
 	int ret = 0;
+
+	/*
+	 * Lokal (Pixel 6, S.2.3): Nach Suspend-to-RAM stehen PMIC-Regler,
+	 * die das Aufräumen nach dem Booten abgeschaltet hat, wieder auf
+	 * "an" (gs101: LDO16M/LDO18M für PCIe0). Unbenutzte Regler wie nach
+	 * dem Booten erneut abschalten.
+	 */
+	if (state == PM_SUSPEND_MEM && regulator_cleanup_done)
+		regulator_late_cleanup(dev, NULL);
 
 	rstate = regulator_get_suspend_state(rdev, state);
 	if (rstate == NULL)
@@ -6877,6 +6889,7 @@ static void regulator_init_complete_work_function(struct work_struct *work)
 	 */
 	class_for_each_device(&regulator_class, NULL, NULL,
 			      regulator_late_cleanup);
+	regulator_cleanup_done = true;
 }
 
 static DECLARE_DELAYED_WORK(regulator_init_complete_work,

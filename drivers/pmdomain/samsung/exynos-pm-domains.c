@@ -44,6 +44,9 @@ enum gs101_pd_cal_type {
 	GS101_CAL_CHECK_SKIP,	/* beim Zurückschreiben: stimmt der Wert, nächsten Schritt auslassen */
 	GS101_CAL_WAIT,		/* beim Zurückschreiben: auf den Wert warten */
 	GS101_CAL_COND_WRITE,	/* vor dem Aus: schreiben, wenn die Bedingung gilt */
+	GS101_CAL_WRITE,	/* vor dem An/nach dem Aus: maskiert schreiben */
+	GS101_CAL_PMU_SET_BIT,	/* vor dem An: PMU-Bit Nr. value setzen (pa = PMU-Offset) */
+	GS101_CAL_DELAY,	/* vor dem An: value µs warten */
 };
 
 struct gs101_pd_cal_op {
@@ -62,6 +65,10 @@ struct gs101_pd_cal {
 	unsigned int num_save;
 	const struct gs101_pd_cal_op *pre_off;
 	unsigned int num_pre_off;
+	const struct gs101_pd_cal_op *pre_on;
+	unsigned int num_pre_on;
+	const struct gs101_pd_cal_op *post_off;
+	unsigned int num_post_off;
 };
 
 #include "exynos-pd-gs101-cal.h"
@@ -175,7 +182,8 @@ static int exynos_pd_cal_init(struct exynos_pm_domain *pd)
 	if (!cal)
 		return 0;
 
-	n = cal->num_save + 2 * cal->num_pre_off;
+	n = cal->num_save + 2 * cal->num_pre_off + cal->num_pre_on +
+	    cal->num_post_off;
 	pd->cal_pages = devm_kcalloc(pd->dev, n, sizeof(*pd->cal_pages),
 				     GFP_KERNEL);
 	pd->cal_saved = devm_kcalloc(pd->dev, cal->num_save,
@@ -195,6 +203,20 @@ static int exynos_pd_cal_init(struct exynos_pm_domain *pd)
 		ret = exynos_pd_cal_map(pd, cal->pre_off[i].pa);
 		if (!ret)
 			ret = exynos_pd_cal_map(pd, cal->pre_off[i].cond_pa);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < cal->num_pre_on; i++) {
+		if (cal->pre_on[i].type != GS101_CAL_WRITE)
+			continue;
+		ret = exynos_pd_cal_map(pd, cal->pre_on[i].pa);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < cal->num_post_off; i++) {
+		if (cal->post_off[i].type != GS101_CAL_WRITE)
+			continue;
+		ret = exynos_pd_cal_map(pd, cal->post_off[i].pa);
 		if (ret)
 			return ret;
 	}
@@ -240,6 +262,41 @@ static void exynos_pd_cal_pre_off(struct exynos_pm_domain *pd)
 		if ((cond & op->cond_mask) != op->cond_value)
 			continue;
 		writel((readl(va) & ~op->mask) | (op->value & op->mask), va);
+	}
+}
+
+/*
+ * Schritte der An-Folge vor CONFIGURATION = 1 bzw. der Aus-Folge nach
+ * STATUS = 0 (embedded_g3d: PLL-Mux, EMBEDDED_G3D_OUT, Pause), wie
+ * pmucal_rae_handle_seq()
+ */
+static void exynos_pd_cal_seq(struct exynos_pm_domain *pd,
+			      const struct gs101_pd_cal_op *ops,
+			      unsigned int num)
+{
+	unsigned int i;
+
+	for (i = 0; i < num; i++) {
+		const struct gs101_pd_cal_op *op = &ops[i];
+		void __iomem *va;
+
+		switch (op->type) {
+		case GS101_CAL_WRITE:
+			va = exynos_pd_cal_va(pd, op->pa);
+			writel((readl(va) & ~op->mask) | (op->value & op->mask),
+			       va);
+			break;
+		case GS101_CAL_PMU_SET_BIT:
+			regmap_update_bits(pd->regmap, op->pa, BIT(op->value),
+					   BIT(op->value));
+			break;
+		case GS101_CAL_DELAY:
+			if (op->value <= 10)
+				udelay(op->value);
+			else
+				usleep_range(op->value, op->value);
+			break;
+		}
 	}
 }
 
@@ -310,6 +367,8 @@ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
 			return err;
 		}
 		exynos_pd_cal_pre_off(pd);
+	} else if (pd->cal) {
+		exynos_pd_cal_seq(pd, pd->cal->pre_on, pd->cal->num_pre_on);
 	}
 
 	pwr = power_on ? pd->cfg->local_pwr_cfg : 0;
@@ -333,6 +392,9 @@ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
 			domain->name, power_on ? "en" : "dis", err, val, states);
 		return err;
 	}
+
+	if (!power_on && pd->cal)
+		exynos_pd_cal_seq(pd, pd->cal->post_off, pd->cal->num_post_off);
 
 	if (power_on) {
 		err = exynos_pd_access_controller_power(pd, power_on);

@@ -575,20 +575,88 @@ static const struct gs101_pd_cal_op gs101_cal_tpu_save[] = {
 	{ GS101_CAL_SAVE_RESTORE, 0x1cc20108, 0xffffffff, 0x00000000, 0, 0, 0 }, /* SYSREG_TPU_MEMCLK */
 };
 
+static const struct gs101_pd_cal_op gs101_cal_g3d_save[] = {
+	{ GS101_CAL_SAVE_RESTORE, 0x1c401810, 0xffffffff, 0x00000000, 0, 0, 0 }, /* CLK_CON_DIV_DIV_CLK_G3D_TOP */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c40180c, 0xffffffff, 0x00000000, 0, 0, 0 }, /* CLK_CON_DIV_DIV_CLK_G3D_STACKS */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c401808, 0xffffffff, 0x00000000, 0, 0, 0 }, /* CLK_CON_DIV_DIV_CLK_G3D_L2_GLB */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c401804, 0xffffffff, 0x00000000, 0, 0, 0 }, /* CLK_CON_DIV_DIV_CLK_G3D_BUSP */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c401800, 0xffffffff, 0x00000000, 0, 0, 0 }, /* CLK_CON_DIV_CLK_G3D_ADD_CH_CLK */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c400650, 0xffffffff, 0x00000000, 0, 0, 0 }, /* PLL_CON0_MUX_CLKCMU_G3D_SWITCH_USER */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c400640, 0xffffffff, 0x00000000, 0, 0, 0 }, /* PLL_CON0_MUX_CLKCMU_G3D_GLB_USER */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c400630, 0xffffffff, 0x00000000, 0, 0, 0 }, /* PLL_CON0_MUX_CLKCMU_G3D_BUSD_USER */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c400004, 0xffffffff, 0x00000000, 0, 0, 0 }, /* PLL_LOCKTIME_PLL_G3D */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c400004, 0xffffffff, 0x00000000, 0, 0, 0 }, /* PLL_LOCKTIME_PLL_G3D_L2 */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c400148, 0xffffffff, 0x00000000, 0, 0, 0 }, /* PLL_CON2_PLL_G3D */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c400188, 0xffffffff, 0x00000000, 0, 0, 0 }, /* PLL_CON2_PLL_G3D_L2 */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c400150, 0xffffffff, 0x00000000, 0, 0, 0 }, /* PLL_CON4_PLL_G3D */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c400190, 0xffffffff, 0x00000000, 0, 0, 0 }, /* PLL_CON4_PLL_G3D_L2 */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c40014c, 0xffffffff, 0x00000000, 0, 0, 0 }, /* PLL_CON3_PLL_G3D */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c40018c, 0xffffffff, 0x00000000, 0, 0, 0 }, /* PLL_CON3_PLL_G3D_L2 */
+	{ GS101_CAL_CHECK_SKIP, 0x1c40014c, 0x80000000, 0x00000000, 0, 0, 0 }, /* PLL_CON3_PLL_G3D */
+	{ GS101_CAL_WAIT, 0x1c40014c, 0x20000000, 0x20000000, 0, 0, 0 }, /* PLL_CON3_PLL_G3D */
+	{ GS101_CAL_CHECK_SKIP, 0x1c40018c, 0x80000000, 0x00000000, 0, 0, 0 }, /* PLL_CON3_PLL_G3D_L2 */
+	{ GS101_CAL_WAIT, 0x1c40018c, 0x20000000, 0x20000000, 0, 0, 0 }, /* PLL_CON3_PLL_G3D_L2 */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c40305c, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_UASC_G3D_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c403058, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_SYSREG_G3D_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c403054, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_RSTNSYNC_CLK_G3D_DD_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c403050, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_LHS_AXI_P_INT_G3D_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c40304c, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_LHM_AXI_P_INT_G3D_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c403048, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_LHM_AXI_P_G3D_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c403044, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_GPU_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c403040, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_GPC_G3D_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c40303c, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_G3D_CMU_G3D_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c403038, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_D_TZPC_G3D_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c403034, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_BUSIF_HPMG3D_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c403030, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_ASB_G3D_QCH_LH_D3_G3D */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c40302c, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_ASB_G3D_QCH_LH_D2_G3D */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c403028, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_ASB_G3D_QCH_LH_D1_G3D */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c403024, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_ASB_G3D_QCH_LH_D0_G3D */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c403020, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_ADD_APBIF_G3D_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c403000, 0xffffffff, 0x00000000, 0, 0, 0 }, /* DMYQCH_CON_ADD_G3D_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c400800, 0xffffffff, 0x00000000, 0, 0, 0 }, /* G3D_CMU_G3D_CONTROLLER_OPTION */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c400804, 0xffffffff, 0x00000000, 0, 0, 0 }, /* G3D_CMU_EMBEDDED_G3D_CONTROLLER_OPTION */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c420104, 0xffffffff, 0x00000000, 0, 0, 0 }, /* SYSREG_G3D_BUS_COMPONENT_DRCG_EN */
+	{ GS101_CAL_SAVE_RESTORE, 0x1c420108, 0xffffffff, 0x00000000, 0, 0, 0 }, /* SYSREG_G3D_MEMCLK */
+};
+
+static const struct gs101_pd_cal_op gs101_cal_embedded_g3d_pre_on[] = {
+	{ GS101_CAL_WRITE, 0x1c400144, 0xffffffff, 0x30000003, 0, 0, 0 }, /* PLL_CON1_PLL_G3D */
+	{ GS101_CAL_WRITE, 0x1c400140, 0x00000010, 0x00000010, 0, 0, 0 }, /* PLL_CON0_PLL_G3D */
+	{ GS101_CAL_WRITE, 0x1c400184, 0xffffffff, 0x30000003, 0, 0, 0 }, /* PLL_CON1_PLL_G3D_L2 */
+	{ GS101_CAL_WRITE, 0x1c400180, 0x00000010, 0x00000010, 0, 0, 0 }, /* PLL_CON0_PLL_G3D_L2 */
+	{ GS101_CAL_WRITE, 0x1c400600, 0x00000010, 0x00000010, 0, 0, 0 }, /* PLL_CON0_MUX_CLKCMU_EMBEDDED_G3D_COREGROUP_USER */
+	{ GS101_CAL_WRITE, 0x1c400610, 0x00000010, 0x00000010, 0, 0, 0 }, /* PLL_CON0_MUX_CLKCMU_EMBEDDED_G3D_STACKS_USER */
+	{ GS101_CAL_WRITE, 0x1c400620, 0x00000010, 0x00000010, 0, 0, 0 }, /* PLL_CON0_MUX_CLKCMU_EMBEDDED_G3D_TOP_USER */
+	{ GS101_CAL_PMU_SET_BIT, 0x00002020, 0x00000000, 0x00000002, 0, 0, 0 }, /* EMBEDDED_G3D_OUT */
+	{ GS101_CAL_DELAY, 0x00000000, 0x00000000, 0x00000118, 0, 0, 0 }, /* delay */
+};
+
+static const struct gs101_pd_cal_op gs101_cal_embedded_g3d_post_off[] = {
+	{ GS101_CAL_WRITE, 0x1c400600, 0x00000010, 0x00000000, 0, 0, 0 }, /* PLL_CON0_MUX_CLKCMU_EMBEDDED_G3D_COREGROUP_USER */
+	{ GS101_CAL_WRITE, 0x1c400610, 0x00000010, 0x00000000, 0, 0, 0 }, /* PLL_CON0_MUX_CLKCMU_EMBEDDED_G3D_STACKS_USER */
+	{ GS101_CAL_WRITE, 0x1c400620, 0x00000010, 0x00000000, 0, 0, 0 }, /* PLL_CON0_MUX_CLKCMU_EMBEDDED_G3D_TOP_USER */
+	{ GS101_CAL_WRITE, 0x1c400140, 0x00000010, 0x00000000, 0, 0, 0 }, /* PLL_CON0_PLL_G3D */
+	{ GS101_CAL_WRITE, 0x1c400144, 0xffffffff, 0x10000001, 0, 0, 0 }, /* PLL_CON1_PLL_G3D */
+	{ GS101_CAL_WRITE, 0x1c400180, 0x00000010, 0x00000000, 0, 0, 0 }, /* PLL_CON0_PLL_G3D_L2 */
+	{ GS101_CAL_WRITE, 0x1c400184, 0xffffffff, 0x10000001, 0, 0, 0 }, /* PLL_CON1_PLL_G3D_L2 */
+};
+
 static const struct gs101_pd_cal gs101_pd_cals[] = {
-	{ 0x2200, gs101_cal_dpu_save, ARRAY_SIZE(gs101_cal_dpu_save), NULL, 0 }, /* dpu */
-	{ 0x2280, gs101_cal_disp_save, ARRAY_SIZE(gs101_cal_disp_save), NULL, 0 }, /* disp */
-	{ 0x2300, gs101_cal_g2d_save, ARRAY_SIZE(gs101_cal_g2d_save), NULL, 0 }, /* g2d */
-	{ 0x2380, gs101_cal_mfc_save, ARRAY_SIZE(gs101_cal_mfc_save), NULL, 0 }, /* mfc */
-	{ 0x2400, gs101_cal_csis_save, ARRAY_SIZE(gs101_cal_csis_save), NULL, 0 }, /* csis */
-	{ 0x2480, gs101_cal_pdp_save, ARRAY_SIZE(gs101_cal_pdp_save), NULL, 0 }, /* pdp */
-	{ 0x2500, gs101_cal_dns_save, ARRAY_SIZE(gs101_cal_dns_save), NULL, 0 }, /* dns */
-	{ 0x2580, gs101_cal_g3aa_save, ARRAY_SIZE(gs101_cal_g3aa_save), NULL, 0 }, /* g3aa */
-	{ 0x2600, gs101_cal_ipp_save, ARRAY_SIZE(gs101_cal_ipp_save), NULL, 0 }, /* ipp */
-	{ 0x2680, gs101_cal_itp_save, ARRAY_SIZE(gs101_cal_itp_save), NULL, 0 }, /* itp */
-	{ 0x2700, gs101_cal_mcsc_save, ARRAY_SIZE(gs101_cal_mcsc_save), NULL, 0 }, /* mcsc */
-	{ 0x2780, gs101_cal_gdc_save, ARRAY_SIZE(gs101_cal_gdc_save), NULL, 0 }, /* gdc */
-	{ 0x2800, gs101_cal_tnr_save, ARRAY_SIZE(gs101_cal_tnr_save), gs101_cal_tnr_pre_off, ARRAY_SIZE(gs101_cal_tnr_pre_off) }, /* tnr */
-	{ 0x2880, gs101_cal_bo_save, ARRAY_SIZE(gs101_cal_bo_save), NULL, 0 }, /* bo */
-	{ 0x2900, gs101_cal_tpu_save, ARRAY_SIZE(gs101_cal_tpu_save), NULL, 0 }, /* tpu */
+	{ 0x2200, gs101_cal_dpu_save, ARRAY_SIZE(gs101_cal_dpu_save), NULL, 0, NULL, 0, NULL, 0 }, /* dpu */
+	{ 0x2280, gs101_cal_disp_save, ARRAY_SIZE(gs101_cal_disp_save), NULL, 0, NULL, 0, NULL, 0 }, /* disp */
+	{ 0x2300, gs101_cal_g2d_save, ARRAY_SIZE(gs101_cal_g2d_save), NULL, 0, NULL, 0, NULL, 0 }, /* g2d */
+	{ 0x2380, gs101_cal_mfc_save, ARRAY_SIZE(gs101_cal_mfc_save), NULL, 0, NULL, 0, NULL, 0 }, /* mfc */
+	{ 0x2400, gs101_cal_csis_save, ARRAY_SIZE(gs101_cal_csis_save), NULL, 0, NULL, 0, NULL, 0 }, /* csis */
+	{ 0x2480, gs101_cal_pdp_save, ARRAY_SIZE(gs101_cal_pdp_save), NULL, 0, NULL, 0, NULL, 0 }, /* pdp */
+	{ 0x2500, gs101_cal_dns_save, ARRAY_SIZE(gs101_cal_dns_save), NULL, 0, NULL, 0, NULL, 0 }, /* dns */
+	{ 0x2580, gs101_cal_g3aa_save, ARRAY_SIZE(gs101_cal_g3aa_save), NULL, 0, NULL, 0, NULL, 0 }, /* g3aa */
+	{ 0x2600, gs101_cal_ipp_save, ARRAY_SIZE(gs101_cal_ipp_save), NULL, 0, NULL, 0, NULL, 0 }, /* ipp */
+	{ 0x2680, gs101_cal_itp_save, ARRAY_SIZE(gs101_cal_itp_save), NULL, 0, NULL, 0, NULL, 0 }, /* itp */
+	{ 0x2700, gs101_cal_mcsc_save, ARRAY_SIZE(gs101_cal_mcsc_save), NULL, 0, NULL, 0, NULL, 0 }, /* mcsc */
+	{ 0x2780, gs101_cal_gdc_save, ARRAY_SIZE(gs101_cal_gdc_save), NULL, 0, NULL, 0, NULL, 0 }, /* gdc */
+	{ 0x2800, gs101_cal_tnr_save, ARRAY_SIZE(gs101_cal_tnr_save), gs101_cal_tnr_pre_off, ARRAY_SIZE(gs101_cal_tnr_pre_off), NULL, 0, NULL, 0 }, /* tnr */
+	{ 0x2880, gs101_cal_bo_save, ARRAY_SIZE(gs101_cal_bo_save), NULL, 0, NULL, 0, NULL, 0 }, /* bo */
+	{ 0x2900, gs101_cal_tpu_save, ARRAY_SIZE(gs101_cal_tpu_save), NULL, 0, NULL, 0, NULL, 0 }, /* tpu */
+	{ 0x1e00, gs101_cal_g3d_save, ARRAY_SIZE(gs101_cal_g3d_save), NULL, 0, NULL, 0, NULL, 0 }, /* g3d */
+	{ 0x2000, NULL, 0, NULL, 0, gs101_cal_embedded_g3d_pre_on, ARRAY_SIZE(gs101_cal_embedded_g3d_pre_on), gs101_cal_embedded_g3d_post_off, ARRAY_SIZE(gs101_cal_embedded_g3d_post_off) }, /* embedded_g3d */
 };

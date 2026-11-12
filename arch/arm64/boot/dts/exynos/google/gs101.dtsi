@@ -1906,10 +1906,27 @@
 			 * an wie vom Bootloader – Android sichert für top ~45
 			 * CMU-Register, das fehlt hier noch.
 			 */
+			/*
+			 * Lokal (S.2.3): G3D (top, mit CMU_G3D) wie bei Android
+			 * als Eltern der Shader-Kerne. Ruht die GPU, gehen beide
+			 * aus; der Treiber sichert Androids g3d_save-Liste und
+			 * ruft nach dem An den TZPC-SMC. Ohne das bleibt G3D
+			 * über SYS_SLEEP "an", und danach scheitert jeder
+			 * GPU-Auftrag.
+			 */
+			pd_g3d: power-domain@1e00 {
+				compatible = "google,gs101-pd";
+				reg = <0x1e00 0x80>;
+				#power-domain-cells = <0>;
+				label = "g3d";
+				samsung,dtzpc = <&dtzpc_g3d>;
+			};
+
 			pd_embedded_g3d: power-domain@2000 {
 				compatible = "google,gs101-pd";
 				reg = <0x2000 0x80>;
 				#power-domain-cells = <0>;
+				power-domains = <&pd_g3d>;
 				label = "embedded_g3d";
 			};
 
@@ -2221,6 +2238,12 @@
 		};
 
 		/* Lokal (Phase 5d.2) */
+		/* Lokal (S.2.3) */
+		dtzpc_g3d: dtzpc@1c410000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1c410000 0x10000>;
+		};
+
 		dtzpc_disp: dtzpc@1c210000 {
 			compatible = "google,gs101-dtzpc";
 			reg = <0x1c210000 0x10000>;

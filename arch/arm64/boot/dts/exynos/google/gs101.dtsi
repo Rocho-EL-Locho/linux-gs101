@@ -518,7 +518,7 @@
 	 * Linux drosselt ab der passiven Schwelle schrittweise. Dazu Androids
 	 * „hardlimit“ (BIG 103, MID/G3D 98 °C, Freigabe 5 °C darunter): die
 	 * höchste Drosselstufe (Zahl = max_state des Kühlgeräts: cpu6 16,
-	 * cpu4 13, GPU 8 – bei geänderten OPP-Tabellen anpassen). Androids
+	 * cpu4 13, GPU 11 – bei geänderten OPP-Tabellen anpassen). Androids
 	 * Abschalten der Kerne bei 108 °C („pause“) ist nicht umgesetzt.
 	 * Die passive Schwelle hat 15 °C Hysterese: step_wise hält die
 	 * Drosselstufe, bis die Zone 15 °C unter der Schwelle liegt. Mit
@@ -704,7 +704,7 @@
 				/* Androids hardlimit: sofort die höchste Drosselstufe */
 				map1 {
 					trip = <&g3d_hardlimit>;
-					cooling-device = <&gpu 8 8>;
+					cooling-device = <&gpu 11 11>;
 				};
 			};
 		};
@@ -2554,7 +2554,7 @@
 				     <GIC_SPI 421 IRQ_TYPE_LEVEL_HIGH 0>,
 				     <GIC_SPI 419 IRQ_TYPE_LEVEL_HIGH 0>;
 
-			/* Stufen aus Androids gpu_dvfs_table_v2, vorerst bis 572 MHz */
+			/* Stufen aus Androids gpu_dvfs_table_v2 (151–848 MHz) */
 			gpu_opp_table: opp-table {
 				compatible = "operating-points-v2";
 
@@ -2593,6 +2593,19 @@
 
 				opp-572000000 {
 					opp-hz = /bits/ 64 <572000000>;
+				};
+
+				/* ab r206: mit Temperaturüberwachung (hardlimit 98 °C) */
+				opp-701000000 {
+					opp-hz = /bits/ 64 <701000000>;
+				};
+
+				opp-762000000 {
+					opp-hz = /bits/ 64 <762000000>;
+				};
+
+				opp-848000000 {
+					opp-hz = /bits/ 64 <848000000>;
 				};
 			};
 		};

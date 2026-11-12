@@ -527,10 +527,17 @@
 	thermal-zones {
 		big-thermal {
 			polling-delay-passive = <50>;
-			polling-delay = <2000>;
+			polling-delay = <500>;
 			thermal-sensors = <&tmu 0>;
 
 			trips {
+				/* Androids Einschaltschwelle: ab hier Abfrage alle 50 ms */
+				switch-on {
+					temperature = <70000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				big_passive: passive {
 					temperature = <90000>;
 					hysteresis = <15000>;
@@ -553,6 +560,11 @@
 			cooling-maps {
 				map0 {
 					trip = <&big_passive>;
+					/*
+					 * Eine Mindeststufe (8 von 16) senkte die Spitze
+					 * beim Lastbeginn nicht (108–112 °C) und drosselte
+					 * unter Dauerlast zu stark (gemessen, r204).
+					 */
 					cooling-device = <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 							 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
@@ -568,10 +580,17 @@
 
 		mid-thermal {
 			polling-delay-passive = <50>;
-			polling-delay = <2000>;
+			polling-delay = <500>;
 			thermal-sensors = <&tmu 1>;
 
 			trips {
+				/* Androids Einschaltschwelle: ab hier Abfrage alle 50 ms */
+				switch-on {
+					temperature = <70000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				mid_passive: passive {
 					temperature = <90000>;
 					hysteresis = <15000>;
@@ -609,10 +628,17 @@
 
 		little-thermal {
 			polling-delay-passive = <50>;
-			polling-delay = <2000>;
+			polling-delay = <500>;
 			thermal-sensors = <&tmu 2>;
 
 			trips {
+				/* Androids Einschaltschwelle: ab hier Abfrage alle 50 ms */
+				switch-on {
+					temperature = <70000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				little_passive: passive {
 					temperature = <95000>;
 					hysteresis = <15000>;
@@ -639,10 +665,17 @@
 
 		g3d-thermal {
 			polling-delay-passive = <50>;
-			polling-delay = <2000>;
+			polling-delay = <500>;
 			thermal-sensors = <&tmu 3>;
 
 			trips {
+				/* Androids Einschaltschwelle: ab hier Abfrage alle 50 ms */
+				switch-on {
+					temperature = <70000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				g3d_passive: passive {
 					temperature = <90000>;
 					hysteresis = <15000>;

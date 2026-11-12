@@ -80,25 +80,43 @@ static void panfrost_devfreq_gs101_follow(struct panfrost_devfreq *pfdevfreq,
 		clk_get_rate(pfdevfreq->gs101_mif_clk) / 1000000);
 }
 
+static int panfrost_devfreq_apply(struct panfrost_device *pfdev,
+				  struct device *dev, unsigned long freq)
+{
+	int err = dev_pm_opp_set_rate(dev, freq);
+
+	if (!err) {
+		pfdev->pfdevfreq.current_frequency = freq;
+		panfrost_devfreq_gs101_follow(&pfdev->pfdevfreq, dev, freq);
+	}
+
+	return err;
+}
+
 static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 				   u32 flags)
 {
 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
 	struct dev_pm_opp *opp;
-	int err;
 
 	opp = devfreq_recommended_opp(dev, freq, flags);
 	if (IS_ERR(opp))
 		return PTR_ERR(opp);
 	dev_pm_opp_put(opp);
 
-	err = dev_pm_opp_set_rate(dev, *freq);
-	if (!err) {
-		pfdev->pfdevfreq.current_frequency = *freq;
-		panfrost_devfreq_gs101_follow(&pfdev->pfdevfreq, dev, *freq);
+	/*
+	 * Lokal (Pixel 6): Ruht die GPU, ist die Domäne G3D samt CMU_G3D aus.
+	 * Ein Stufenwechsel der Firmware fasst dann die PLL einer stromlosen
+	 * CMU an (Reset). Wie Android die Stufe nur bei eingeschalteter GPU
+	 * setzen und sonst beim nächsten Einschalten nachholen. gs101_an
+	 * wechselt unter devfreq->lock, unter dem auch target läuft.
+	 */
+	if (pfdev->pfdevfreq.gs101_l2_clk && !pfdev->pfdevfreq.gs101_an) {
+		pfdev->pfdevfreq.gs101_offen = *freq;
+		return 0;
 	}
 
-	return err;
+	return panfrost_devfreq_apply(pfdev, dev, *freq);
 }
 
 static void panfrost_devfreq_reset(struct panfrost_devfreq *pfdevfreq)
@@ -272,6 +290,7 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 	pfdevfreq->gov_data.upthreshold = 45;
 	pfdevfreq->gov_data.downdifferential = 5;
 
+	pfdevfreq->gs101_an = true;
 	devfreq = devm_devfreq_add_device(dev, &panfrost_devfreq_profile,
 					  DEVFREQ_GOV_SIMPLE_ONDEMAND,
 					  &pfdevfreq->gov_data);
@@ -309,6 +328,16 @@ void panfrost_devfreq_resume(struct panfrost_device *pfdev)
 
 	panfrost_devfreq_reset(pfdevfreq);
 
+	/* Lokal (Pixel 6): im Ruhezustand aufgeschobene Stufe nachholen */
+	mutex_lock(&pfdevfreq->devfreq->lock);
+	pfdevfreq->gs101_an = true;
+	if (pfdevfreq->gs101_offen) {
+		panfrost_devfreq_apply(pfdev, pfdev->base.dev,
+				       pfdevfreq->gs101_offen);
+		pfdevfreq->gs101_offen = 0;
+	}
+	mutex_unlock(&pfdevfreq->devfreq->lock);
+
 	devfreq_resume_device(pfdevfreq->devfreq);
 }
 
@@ -320,6 +349,11 @@ void panfrost_devfreq_suspend(struct panfrost_device *pfdev)
 		return;
 
 	devfreq_suspend_device(pfdevfreq->devfreq);
+
+	/* Lokal (Pixel 6): ab hier keine Stufenwechsel mehr, G3D geht aus */
+	mutex_lock(&pfdevfreq->devfreq->lock);
+	pfdevfreq->gs101_an = false;
+	mutex_unlock(&pfdevfreq->devfreq->lock);
 }
 
 void panfrost_devfreq_record_busy(struct panfrost_devfreq *pfdevfreq)

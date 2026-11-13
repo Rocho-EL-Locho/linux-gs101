@@ -131,7 +131,10 @@
 		led {
 			function = LED_FUNCTION_TORCH;
 			color = <LED_COLOR_ID_WHITE>;
-			led-max-microamp = <180000>;
+			/* Androids HAL (FlashDeviceSpec): Taschenlampe bis 125 mA je
+			 * LED, Raster 1,954 mA + n × 2,8 mA → Code 44, 45 Stufen;
+			 * Androids Vorgabe beim Einschalten: 57,5 mA (Stufe 21) */
+			led-max-microamp = <125160>;
 		};
 	};
 };

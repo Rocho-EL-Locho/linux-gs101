@@ -153,6 +153,8 @@ int thermal_zone_device_set_policy(struct thermal_zone_device *tz,
 
 	return ret;
 }
+/* lokal (Pixel 6): gs101-acpm-tmu wählt den Regler je Zone */
+EXPORT_SYMBOL_GPL(thermal_zone_device_set_policy);
 
 int thermal_build_list_of_policies(char *buf)
 {

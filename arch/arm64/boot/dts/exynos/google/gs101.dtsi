@@ -507,31 +507,55 @@
 			/* Lokal (Pixel 6): SoC-Temperaturen über den TMU-Kanal */
 			tmu: tmu {
 				compatible = "google,gs101-acpm-tmu";
+				/* TMU_TOP (BIG/MID/LITTLE), TMU_SUB (G3D/ISP/TPU) */
+				interrupts = <GIC_SPI 769 IRQ_TYPE_LEVEL_HIGH 0>,
+					     <GIC_SPI 770 IRQ_TYPE_LEVEL_HIGH 0>;
+				/*
+				 * Androids PI-Beiwerte je Zone (BIG, MID, LITTLE,
+				 * G3D, ISP, TPU); 0 = Regler der Zone bleibt
+				 * step_wise. G3D: das GPU-Kühlgerät hat kein
+				 * Leistungsmodell.
+				 */
+				google,k-po = <60 60 20 0 0 0>;
+				google,k-pu = <60 60 20 0 0 0>;
+				google,k-i = <50 20 20 0 0 0>;
+				google,integral-cutoff = <10 20 20 0 0 0>;
 				#thermal-sensor-cells = <1>;
 			};
 		};
 	};
 
 	/*
-	 * Lokal (Pixel 6): Schwellen aus Androids gs101.dtsi – „passive“
-	 * 90/90/95/90 °C (dort Regelziel der Firmware), „hot“ 115 °C.
-	 * Linux drosselt ab der passiven Schwelle schrittweise. Dazu Androids
-	 * „hardlimit“ (BIG 103, MID/G3D 98 °C, Freigabe 5 °C darunter): die
-	 * höchste Drosselstufe (Zahl = max_state des Kühlgeräts: cpu6 16,
-	 * cpu4 13, GPU 11 – bei geänderten OPP-Tabellen anpassen). Androids
-	 * Abschalten der Kerne bei 108 °C („pause“) ist nicht umgesetzt.
-	 * Die passive Schwelle hat 15 °C Hysterese: step_wise hält die
-	 * Drosselstufe, bis die Zone 15 °C unter der Schwelle liegt. Mit
-	 * 5 °C gab es volle Freigabe und Spitzen bis 120 °C (gemessen, r200).
+	 * Lokal (Pixel 6): je Zone genau Androids acht Schwellen in Androids
+	 * Reihenfolge (gs101.dtsi). Der Treiber gibt sie in dieser Reihenfolge
+	 * an die ACPM-Firmware; der Platz hat dort Bedeutung (Platz 0 ist die
+	 * Kälteschwelle der Firmware – stehen Plätze auf 0 °C oder vertauscht,
+	 * bremst die Firmware die Kerne dauerhaft, gemessen r210). Plätze nie
+	 * umsortieren oder weglassen.
+	 * Die CPU-Zonen regelt power_allocator mit Androids PI-Beiwerten
+	 * (Knoten tmu, sustainable-power wie Android) auf die Regelschwelle
+	 * (Platz 2); Platz 1 (70 °C) ist „passive“, damit ab dort geregelt
+	 * und alle 50 ms abgefragt wird. Die G3D-Zone bleibt bei step_wise
+	 * (15 °C Hysterese hält die Stufe) mit „hardlimit“ 98 °C = höchste
+	 * Drosselstufe. Die hardlimit-Zuordnungen der CPU-Zonen wirken nur,
+	 * wenn eine Zone von Hand auf step_wise gestellt wird (Zahl =
+	 * max_state des Kühlgeräts: cpu6 16, cpu4 13, GPU 11). Androids
+	 * Stilllegen der Kerne bei 108 °C („pause“) ist nicht umgesetzt.
 	 */
 	thermal-zones {
 		big-thermal {
 			polling-delay-passive = <50>;
 			polling-delay = <500>;
+			sustainable-power = <2000>;
 			thermal-sensors = <&tmu 0>;
 
 			trips {
-				/* Androids Einschaltschwelle: ab hier Abfrage alle 50 ms */
+				cold {
+					temperature = <20000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
 				switch-on {
 					temperature = <70000>;
 					hysteresis = <2000>;
@@ -544,10 +568,28 @@
 					type = "passive";
 				};
 
+				pre-switch-on {
+					temperature = <55000>;
+					hysteresis = <2000>;
+					type = "active";
+				};
+
+				alert2 {
+					temperature = <95000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
 				big_hardlimit: hardlimit {
 					temperature = <103000>;
 					hysteresis = <5000>;
-					type = "passive";
+					type = "active";
+				};
+
+				pause {
+					temperature = <108000>;
+					hysteresis = <5000>;
+					type = "active";
 				};
 
 				hot {
@@ -560,16 +602,10 @@
 			cooling-maps {
 				map0 {
 					trip = <&big_passive>;
-					/*
-					 * Eine Mindeststufe (8 von 16) senkte die Spitze
-					 * beim Lastbeginn nicht (108–112 °C) und drosselte
-					 * unter Dauerlast zu stark (gemessen, r204).
-					 */
 					cooling-device = <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 							 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 
-				/* Androids hardlimit: sofort die höchste Drosselstufe */
 				map1 {
 					trip = <&big_hardlimit>;
 					cooling-device = <&cpu6 16 16>,
@@ -581,10 +617,16 @@
 		mid-thermal {
 			polling-delay-passive = <50>;
 			polling-delay = <500>;
+			sustainable-power = <1000>;
 			thermal-sensors = <&tmu 1>;
 
 			trips {
-				/* Androids Einschaltschwelle: ab hier Abfrage alle 50 ms */
+				cold {
+					temperature = <20000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
 				switch-on {
 					temperature = <70000>;
 					hysteresis = <2000>;
@@ -597,10 +639,28 @@
 					type = "passive";
 				};
 
+				pre-switch-on {
+					temperature = <55000>;
+					hysteresis = <2000>;
+					type = "active";
+				};
+
+				alert2 {
+					temperature = <95000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
 				mid_hardlimit: hardlimit {
 					temperature = <98000>;
 					hysteresis = <5000>;
-					type = "passive";
+					type = "active";
+				};
+
+				pause {
+					temperature = <108000>;
+					hysteresis = <5000>;
+					type = "active";
 				};
 
 				hot {
@@ -617,7 +677,6 @@
 							 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 
-				/* Androids hardlimit: sofort die höchste Drosselstufe */
 				map1 {
 					trip = <&mid_hardlimit>;
 					cooling-device = <&cpu4 13 13>,
@@ -629,10 +688,16 @@
 		little-thermal {
 			polling-delay-passive = <50>;
 			polling-delay = <500>;
+			sustainable-power = <200>;
 			thermal-sensors = <&tmu 2>;
 
 			trips {
-				/* Androids Einschaltschwelle: ab hier Abfrage alle 50 ms */
+				cold {
+					temperature = <20000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
 				switch-on {
 					temperature = <70000>;
 					hysteresis = <2000>;
@@ -643,6 +708,30 @@
 					temperature = <95000>;
 					hysteresis = <15000>;
 					type = "passive";
+				};
+
+				pre-switch-on {
+					temperature = <55000>;
+					hysteresis = <2000>;
+					type = "active";
+				};
+
+				alert2 {
+					temperature = <100000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
+				alert3 {
+					temperature = <103000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
+				alert4 {
+					temperature = <110000>;
+					hysteresis = <5000>;
+					type = "active";
 				};
 
 				hot {
@@ -666,10 +755,16 @@
 		g3d-thermal {
 			polling-delay-passive = <50>;
 			polling-delay = <500>;
+			sustainable-power = <200>;
 			thermal-sensors = <&tmu 3>;
 
 			trips {
-				/* Androids Einschaltschwelle: ab hier Abfrage alle 50 ms */
+				cold {
+					temperature = <20000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
 				switch-on {
 					temperature = <70000>;
 					hysteresis = <2000>;
@@ -682,10 +777,28 @@
 					type = "passive";
 				};
 
+				alert1 {
+					temperature = <95000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
 				g3d_hardlimit: hardlimit {
 					temperature = <98000>;
 					hysteresis = <5000>;
-					type = "passive";
+					type = "active";
+				};
+
+				alert3 {
+					temperature = <104000>;
+					hysteresis = <4000>;
+					type = "active";
+				};
+
+				alert4 {
+					temperature = <108000>;
+					hysteresis = <3000>;
+					type = "active";
 				};
 
 				hot {
@@ -701,7 +814,6 @@
 					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 
-				/* Androids hardlimit: sofort die höchste Drosselstufe */
 				map1 {
 					trip = <&g3d_hardlimit>;
 					cooling-device = <&gpu 11 11>;

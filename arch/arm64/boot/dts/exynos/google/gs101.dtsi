@@ -820,6 +820,120 @@
 				};
 			};
 		};
+
+		/* nur Anzeige: ISP hat bei uns kein Kühlgerät */
+		isp-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&tmu 4>;
+
+			trips {
+				cold {
+					temperature = <20000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
+				switch-on {
+					temperature = <70000>;
+					hysteresis = <2000>;
+					type = "active";
+				};
+
+				alert1 {
+					temperature = <95000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
+				alert2 {
+					temperature = <98000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
+				alert3 {
+					temperature = <103000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
+				alert4 {
+					temperature = <108000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
+				alert5 {
+					temperature = <110000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
+				hot {
+					temperature = <115000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+			};
+		};
+
+		/* nur Anzeige: TPU hat bei uns kein Kühlgerät */
+		tpu-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&tmu 5>;
+
+			trips {
+				cold {
+					temperature = <20000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
+				switch-on {
+					temperature = <70000>;
+					hysteresis = <2000>;
+					type = "active";
+				};
+
+				control {
+					temperature = <90000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
+				alert1 {
+					temperature = <95000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
+				alert2 {
+					temperature = <98000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
+				alert3 {
+					temperature = <104000>;
+					hysteresis = <4000>;
+					type = "active";
+				};
+
+				alert4 {
+					temperature = <108000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
+				hot {
+					temperature = <115000>;
+					hysteresis = <3000>;
+					type = "hot";
+				};
+			};
+		};
 	};
 
 	pmu-0 {

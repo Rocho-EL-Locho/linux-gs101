@@ -968,6 +968,16 @@
 		#size-cells = <1>;
 		ranges;
 
+		/*
+		 * Kopie des APM-SRAM (0x5000–0x40000) vom letzten Start, die bl2
+		 * nach einem Reset hier ablegt (APM-Adresse a = 0x9000f000 + a):
+		 * Fehlerrahmen und FlexPMU-Zustand der ACPM-Firmware.
+		 */
+		acpm_dump_reserved: acpm-dump@90014000 {
+			reg = <0x0 0x90014000 0x3b000>;
+			no-map;
+		};
+
 		gsa_reserved_protected: gsa@90200000 {
 			reg = <0x0 0x90200000 0x400000>;
 			no-map;
@@ -980,6 +990,16 @@
 
 		aoc_reserve: aoc@94000000 {
 			reg = <0x0 0x94000000 0x03000000>;
+			no-map;
+		};
+
+		/*
+		 * Kopf des debug-snapshot-Bereichs (Android DSS_HEADER_ADDR): der
+		 * Debug-Kern legt nach einem Reset bei +0x3000 die Register des
+		 * APM-Kerns ab, der Bootloader wertet sie aus.
+		 */
+		dss_header_reserved: dss-header@d8100000 {
+			reg = <0x0 0xd8100000 0x10000>;
 			no-map;
 		};
 

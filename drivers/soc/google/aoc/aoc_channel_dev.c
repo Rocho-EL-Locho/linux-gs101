@@ -363,7 +363,7 @@ static char *aocc_devnode(const struct device *dev, umode_t *mode)
 		return NULL;
 
 	if (dev->devt == aocc_major_dev)
-		*mode = 0666;
+		*mode = 0600;	/* lokal: nur root (Google: 0666) */
 
 	return NULL;
 }

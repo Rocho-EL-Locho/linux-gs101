@@ -98,7 +98,7 @@ static char *acd_devnode(const struct device *dev, umode_t *mode)
 		return NULL;
 
 	if (MAJOR(dev->devt) == acd_major)
-		*mode = 0666;
+		*mode = 0600;	/* lokal: nur root (Google: 0666) */
 
 	return kasprintf(GFP_KERNEL, "%s", dev_name(dev));
 }

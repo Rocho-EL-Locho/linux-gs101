@@ -111,6 +111,8 @@ struct exynos_pm_domain {
 	unsigned int cal_restores;
 	/* gs101 HSI0: USB-Schienen wie Androids exynos-pd_hsi0 */
 	struct regulator *hsi0_reg[4];
+	bool hsi0;		/* dies ist die Domäne HSI0 */
+	bool hsi0_reg_da;	/* Schienen geholt (erst nach dem PMIC möglich) */
 };
 
 /* Einschaltreihenfolge; aus: erst [1..3], dann [0] (Android exynos-pd.c) */
@@ -438,6 +440,41 @@ static int exynos_pd_regulator_disable(struct regulator *supply)
 	return supply ? regulator_disable(supply) : 0;
 }
 
+/*
+ * Die Schienen erst beim ersten Schalten holen, nicht im Probe: der PMIC
+ * erscheint spät, ein verzögerter Probe der Domäne würde CMU_HSI0 (Probe im
+ * __init-Abschnitt) hinter das Ende der Initialisierung schieben. Ist die
+ * Domäne beim Holen an, die Stimmen abgeben wie Androids exynos_pd_hsi0_probe.
+ */
+static void exynos_pd_hsi0_holen(struct exynos_pm_domain *pd, bool ist_an)
+{
+	struct regulator *r[ARRAY_SIZE(pd->hsi0_reg)];
+	int i;
+
+	if (!pd->hsi0 || pd->hsi0_reg_da)
+		return;
+	for (i = 0; i < ARRAY_SIZE(r); i++) {
+		r[i] = regulator_get_optional(pd->dev, gs101_hsi0_supplies[i]);
+		if (IS_ERR(r[i])) {
+			if (PTR_ERR(r[i]) != -ENODEV) {
+				/* noch nicht da: später erneut versuchen */
+				while (--i >= 0)
+					if (r[i])
+						regulator_put(r[i]);
+				return;
+			}
+			r[i] = NULL;
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(r); i++) {
+		pd->hsi0_reg[i] = r[i];
+		if (ist_an && r[i] && regulator_enable(r[i]))
+			dev_warn(pd->dev, "%s nicht einschaltbar\n",
+				 gs101_hsi0_supplies[i]);
+	}
+	pd->hsi0_reg_da = true;
+}
+
 static int exynos_pd_hsi0_regulators(struct exynos_pm_domain *pd, bool an)
 {
 	int i, ret;
@@ -468,6 +505,7 @@ static int exynos_pd_power_on(struct generic_pm_domain *domain)
 	if (ret)
 		return ret;
 
+	exynos_pd_hsi0_holen(pd, false);
 	ret = exynos_pd_hsi0_regulators(pd, true);
 	if (ret) {
 		exynos_pd_regulator_disable(pd->supply);
@@ -488,6 +526,7 @@ static int exynos_pd_power_off(struct generic_pm_domain *domain)
 	struct exynos_pm_domain *pd = to_exynos_pd(domain);
 	int ret;
 
+	exynos_pd_hsi0_holen(pd, true);
 	ret = exynos_pd_power(domain, false);
 	if (ret)
 		return ret;
@@ -685,32 +724,8 @@ static int exynos_pd_probe(struct platform_device *pdev)
 
 	on = val & pd->cfg->local_pwr_cfg;
 
-	/*
-	 * Lokal (Pixel 6, S.2.3): USB-Schienen der Domäne HSI0. Ist sie beim
-	 * Start an, die Stimmen abgeben wie Androids exynos_pd_hsi0_probe.
-	 */
-	if (of_device_is_compatible(np, "google,gs101-pd") &&
-	    !strcmp(pd->pd.name, "hsi0")) {
-		unsigned int i;
-
-		for (i = 0; i < ARRAY_SIZE(pd->hsi0_reg); i++) {
-			pd->hsi0_reg[i] = devm_regulator_get_optional(dev,
-						gs101_hsi0_supplies[i]);
-			if (IS_ERR(pd->hsi0_reg[i])) {
-				if (PTR_ERR(pd->hsi0_reg[i]) != -ENODEV)
-					return dev_err_probe(dev,
-						PTR_ERR(pd->hsi0_reg[i]),
-						"failed to get %s supply\n",
-						gs101_hsi0_supplies[i]);
-				pd->hsi0_reg[i] = NULL;
-			}
-		}
-		if (on) {
-			ret = exynos_pd_hsi0_regulators(pd, true);
-			if (ret)
-				return ret;
-		}
-	}
+	pd->hsi0 = of_device_is_compatible(np, "google,gs101-pd") &&
+		   !strcmp(pd->pd.name, "hsi0");
 
 	/*
 	 * Lokal (Pixel 6, S.2.3): HSI0 (USB) vorerst nie abschalten, bis PHY,

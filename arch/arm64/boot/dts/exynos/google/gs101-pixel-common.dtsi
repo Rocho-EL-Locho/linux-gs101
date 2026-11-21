@@ -602,18 +602,27 @@
 
 			/* ldo3s & ldo5s are unused, ldo4s is board specific */
 
-			ldo6s {
+			/*
+			 * Lokal (S.2.3): Versorgung der Sensoren am AoC. Android
+			 * (s_ldo6_reg/s_ldo7_reg, regulator-boot-on) lässt den
+			 * AoC-Treiber beide halten (sensor_power_list). Ohne das
+			 * schaltet Linux sie beim Aufräumen ab, der Sensor-Hub
+			 * im AoC wird nie fertig und hält den Speicherblock MIF.
+			 */
+			ldo6s_reg: ldo6s {
 				/* sensors */
 				regulator-name = "vdd_prox";
 				regulator-min-microvolt = <2500000>;
 				regulator-max-microvolt = <3300000>;
+				regulator-boot-on;
 			};
 
-			ldo7s {
+			ldo7s_reg: ldo7s {
 				/* sensors */
 				regulator-name = "vdd_sensors";
 				regulator-min-microvolt = <1600000>;
 				regulator-max-microvolt = <1950000>;
+				regulator-boot-on;
 			};
 
 			ldo8s {
@@ -1270,4 +1279,11 @@
 			cs-clock-delay = <2>;
 		};
 	};
+};
+
+/* Lokal (S.2.3): Sensor-Versorgung wie Android (gs101-common.dtsi) */
+&aoc {
+	sensor_1v8-supply = <&ldo7s_reg>;
+	sensor_3v3-supply = <&ldo6s_reg>;
+	sensor_power_list = "sensor_1v8", "sensor_3v3";
 };

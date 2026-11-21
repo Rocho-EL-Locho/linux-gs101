@@ -960,6 +960,39 @@ static int aoc_capture_eps_trigger(struct aoc_chip *chip, int hw_id, bool on)
 	return 0;
 }
 
+/*
+ * Gewöhnliche Wiedergabepfade (FE -> Ausgang) bindet der AoC nur, solange der
+ * Ausgang läuft: Ein gebundener Pfad hält den TDM-Takt und den HF-Kern des AoC
+ * dauernd wach (18 mA im s2idle). Androids HAL setzt den Mixer-Regler dafür
+ * erst vor dem Öffnen des PCM und nimmt ihn nach dem Schließen zurück; hier
+ * bleibt der Regler die Routenwahl, gebunden wird in be_prepare/be_shutdown.
+ * Aufnahme, hostlose Pfade, Telefonie und VoIP binden weiter sofort.
+ */
+static bool aoc_path_follows_stream(uint32_t ep_id)
+{
+	uint32_t ep_idx = AOC_ID_TO_INDEX(ep_id);
+
+	if (ep_id & (AOC_TX | AOC_NOHOST))
+		return false;
+	return ep_idx != IDX_EP5 && ep_idx != IDX_VOIP;
+}
+
+/* Aufrufer hält path_mutex */
+static void aoc_stream_paths_bind(struct aoc_chip *chip, uint32_t hw_id, bool on)
+{
+	uint32_t hw_idx = AOC_ID_TO_INDEX(hw_id);
+	int bit;
+
+	mutex_lock(&chip->audio_mutex);
+	for_each_set_bit(bit, port_array[hw_idx].fe_stream_mask, IDX_FE_MAX) {
+		if (on)
+			aoc_audio_path_open(chip, AOC_FE | AOC_RX | bit, hw_id, true);
+		else
+			aoc_audio_path_close(chip, AOC_FE | AOC_RX | bit, hw_id, true);
+	}
+	mutex_unlock(&chip->audio_mutex);
+}
+
 static int be_prepare(struct snd_pcm_substream *stream, struct snd_soc_dai *dai)
 {
 	struct snd_soc_pcm_runtime *rtd = stream->private_data;
@@ -992,6 +1025,8 @@ static int be_prepare(struct snd_pcm_substream *stream, struct snd_soc_dai *dai)
 	default:
 		break;
 	}
+	if (!port_array[hw_idx].on)
+		aoc_stream_paths_bind(chip, dai->id, true);
 	port_array[hw_idx].on = true;
 	mutex_unlock(&path_mutex);
 	return 0;
@@ -1028,6 +1063,8 @@ static void be_shutdown(struct snd_pcm_substream *stream,
 	default:
 		break;
 	}
+	if (port_array[hw_idx].on)
+		aoc_stream_paths_bind(chip, dai->id, false);
 	port_array[hw_idx].on = false;
 	mutex_unlock(&path_mutex);
 }
@@ -1237,6 +1274,7 @@ static int aoc_path_put(uint32_t ep_id, uint32_t hw_id,
 	uint32_t ep_idx, hw_idx;
 
 	int enable = ucontrol->value.integer.value[0];
+	bool follows, was;
 	int ret;
 
 	ep_idx = AOC_ID_TO_INDEX(ep_id);
@@ -1253,16 +1291,26 @@ static int aoc_path_put(uint32_t ep_id, uint32_t hw_id,
 
 	mutex_lock(&path_mutex);
 
+	follows = aoc_path_follows_stream(ep_id);
+	was = test_bit(ep_idx, port_array[hw_idx].fe_put_mask);
+
 	if (enable) {
 		set_bit(ep_idx, port_array[hw_idx].fe_put_mask);
-		mutex_lock(&chip->audio_mutex);
-		aoc_audio_path_open(chip, ep_id, hw_id, port_array[hw_idx].on);
-		mutex_unlock(&chip->audio_mutex);
+		if (follows)
+			set_bit(ep_idx, port_array[hw_idx].fe_stream_mask);
+		if (!follows || (port_array[hw_idx].on && !was)) {
+			mutex_lock(&chip->audio_mutex);
+			aoc_audio_path_open(chip, ep_id, hw_id, port_array[hw_idx].on);
+			mutex_unlock(&chip->audio_mutex);
+		}
 	} else {
 		clear_bit(ep_idx, port_array[hw_idx].fe_put_mask);
-		mutex_lock(&chip->audio_mutex);
-		aoc_audio_path_close(chip, ep_id, hw_id, port_array[hw_idx].on);
-		mutex_unlock(&chip->audio_mutex);
+		clear_bit(ep_idx, port_array[hw_idx].fe_stream_mask);
+		if (!follows || (port_array[hw_idx].on && was)) {
+			mutex_lock(&chip->audio_mutex);
+			aoc_audio_path_close(chip, ep_id, hw_id, port_array[hw_idx].on);
+			mutex_unlock(&chip->audio_mutex);
+		}
 	}
 
 	mutex_unlock(&path_mutex);

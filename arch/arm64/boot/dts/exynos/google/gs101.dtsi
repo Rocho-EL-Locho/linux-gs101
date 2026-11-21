@@ -2122,12 +2122,18 @@
 			clock-names = "oscclk", "bus", "dpgtc", "usb31drd",
 				      "usbdpdbg";
 			samsung,sysreg = <&sysreg_hsi0>;
+			/* Lokal (S.2.3): CMU_HSI0 liegt in der Domäne HSI0 */
+			power-domains = <&pd_hsi0>;
 		};
 
 		sysreg_hsi0: syscon@11020000 {
 			compatible = "google,gs101-hsi0-sysreg", "syscon";
 			reg = <0x11020000 0x10000>;
-			clocks = <&cmu_hsi0 CLK_GOUT_HSI0_SYSREG_HSI0_PCLK>;
+			/*
+			 * Lokal (S.2.3): ohne clocks wie sysreg_dpu – sonst
+			 * hielte der Syscon CMU_HSI0 dauernd aktiv und
+			 * pd_hsi0 ginge nie aus. Das Gate läuft automatisch.
+			 */
 		};
 
 		usbdrd31_phy: phy@11100000 {

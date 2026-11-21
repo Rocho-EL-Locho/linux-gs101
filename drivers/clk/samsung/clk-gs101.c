@@ -4727,7 +4727,9 @@ static int __init gs101_cmu_probe(struct platform_device *pdev)
 	 * wieder her – ein Aus der Domäne löscht sie (Vorab-Test 3). Die
 	 * übrigen gs101-CMUs bleiben ohne Runtime-PM.
 	 */
-	if (of_device_is_compatible(dev->of_node, "google,gs101-cmu-dpu"))
+	/* S.2.3: ebenso CMU_HSI0 in der Energiedomäne pd_hsi0 (USB). */
+	if (of_device_is_compatible(dev->of_node, "google,gs101-cmu-dpu") ||
+	    of_device_is_compatible(dev->of_node, "google,gs101-cmu-hsi0"))
 		return exynos_arm64_register_cmu_pm(pdev, true);
 
 	info = of_device_get_match_data(dev);

@@ -43,6 +43,9 @@ struct s2mps11_info {
 
 	enum sec_device_type dev_type;
 
+	/* Lokal (Pixel 6): Regmap für die DCTRLSEL-Umschaltung im Systemschlaf */
+	struct regmap *regmap;
+
 	/*
 	 * One bit for each S2MPS11/S2MPS13/S2MPS14/S2MPU02 regulator whether
 	 * the suspend mode was enabled.
@@ -454,6 +457,20 @@ static int s2mpg10_of_parse_cb(struct device_node *np,
 
 	if (s2mps11->dev_type != S2MPG10 && s2mps11->dev_type != S2MPG11)
 		return 0;
+
+	/*
+	 * Lokal (Pixel 6, S.2.3): Androids regulator-initial-mode =
+	 * SEC_OPMODE_SUSPEND ohne Signalwahl – das Freigabefeld steht auf
+	 * „extern gesteuert“, PCTRLSEL bleibt, wie der Bootloader es
+	 * hinterlässt (Android schreibt PCTRLSEL nie). Für Schienen, deren
+	 * Signal nicht über samsung,ext-control gewählt werden soll
+	 * (LDO2S, AoC-Retention).
+	 */
+	if (of_property_read_bool(np, "google,opmode-suspend")) {
+		s2mpg10_desc->desc.enable_val = S2MPG10_PMIC_CTRL_ENABLE_EXT;
+		s2mpg10_desc->desc.enable_val <<= (ffs(desc->enable_mask) - 1);
+		return 0;
+	}
 
 	if (of_property_read_u32(np, "samsung,ext-control", &ext_control))
 		return 0;
@@ -2160,6 +2177,35 @@ static int s2mps11_handle_ext_control(struct s2mps11_info *s2mps11,
 	return ret;
 }
 
+/*
+ * Lokal (Pixel 6, S.2.3), wie Androids s2mpg10-/s2mpg11-regulator.c: die
+ * Schienen LDO15M (VDD_SLC_M, S2MPG10 DCTRLSEL7[7:4]) und BUCK3S (Vorregler,
+ * S2MPG11 DCTRLSEL2[3:0]) folgen im Betrieb AP_ACTIVE_N und im Systemschlaf
+ * PWREN_MIF.
+ */
+#define S2MPG1X_DCTRLSEL_PWREN_MIF	0x3
+#define S2MPG1X_DCTRLSEL_AP_ACTIVE_N	0x5
+
+static int s2mpg1x_dctrlsel(struct s2mps11_info *s2mps11, bool schlaf)
+{
+	unsigned int v = schlaf ? S2MPG1X_DCTRLSEL_PWREN_MIF :
+				  S2MPG1X_DCTRLSEL_AP_ACTIVE_N;
+
+	if (!s2mps11 || !s2mps11->regmap)
+		return 0;
+
+	switch (s2mps11->dev_type) {
+	case S2MPG10:
+		return regmap_update_bits(s2mps11->regmap, S2MPG10_PMIC_DCTRLSEL7,
+					  GENMASK(7, 4), v << 4);
+	case S2MPG11:
+		return regmap_update_bits(s2mps11->regmap, S2MPG11_PMIC_DCTRLSEL2,
+					  GENMASK(3, 0), v);
+	default:
+		return 0;
+	}
+}
+
 static int s2mps11_pmic_probe(struct platform_device *pdev)
 {
 	struct sec_pmic_dev *iodev = dev_get_drvdata(pdev->dev.parent);
@@ -2262,8 +2308,22 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
 			return ret;
 	}
 
-	return 0;
+	s2mps11->regmap = iodev->regmap_pmic;
+	return s2mpg1x_dctrlsel(s2mps11, false);
 }
+
+static int s2mps11_pmic_suspend(struct device *dev)
+{
+	return s2mpg1x_dctrlsel(dev_get_drvdata(dev), true);
+}
+
+static int s2mps11_pmic_resume(struct device *dev)
+{
+	return s2mpg1x_dctrlsel(dev_get_drvdata(dev), false);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(s2mps11_pmic_pm_ops, s2mps11_pmic_suspend,
+				s2mps11_pmic_resume);
 
 static const struct platform_device_id s2mps11_pmic_id[] = {
 	{ .name = "s2mpg10-regulator", .driver_data = S2MPG10 },
@@ -2282,6 +2342,7 @@ static struct platform_driver s2mps11_pmic_driver = {
 	.driver = {
 		.name = "s2mps11-pmic",
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+		.pm = pm_sleep_ptr(&s2mps11_pmic_pm_ops),
 	},
 	.probe = s2mps11_pmic_probe,
 	.id_table = s2mps11_pmic_id,

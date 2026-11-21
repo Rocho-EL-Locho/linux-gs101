@@ -598,6 +598,13 @@
 				regulator-max-microvolt = <950000>;
 				regulator-ramp-delay = <12500>;
 				regulator-always-on;
+				/*
+				 * Lokal (S.2.3): wie Android (LDO2S
+				 * regulator-initial-mode = SEC_OPMODE_SUSPEND):
+				 * die Retention-Schiene des AoC folgt dem
+				 * Steuersignal statt dauernd an zu sein.
+				 */
+				google,opmode-suspend;
 			};
 
 			/* ldo3s & ldo5s are unused, ldo4s is board specific */

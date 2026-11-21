@@ -12,10 +12,9 @@
  * stammen aus Androids flexpmu_cal_system_gs101.h (gs101-sleep-cal.h, erzeugt
  * mit scripts/gen-gs101-sleep-cal.py).
  *
- * Noch nicht wie Android: Die Erkennung eines vorzeitigen Aufwachens (ACPM-
- * Zähler „apsocdn“ im Puffer FLEXPMU_DBG → earlywkup_sleep statt exit_sleep)
- * fehlt; es läuft immer exit_sleep. Ebenso fehlt der einmalige ACPM-Aufruf,
- * der die TCXO-Anforderung von HSI0 zurücknimmt.
+ * Vorzeitiges Aufwachen wie Android (exynos_pm_syscore_resume): Hat sich der
+ * ACPM-Zähler „apsocdn“ im Puffer FLEXPMU_DBG über den Schlaf nicht erhöht,
+ * war der SoC nie aus – dann earlywkup_sleep statt exit_sleep.
  */
 #include <linux/bitmap.h>
 #include <linux/delay.h>
@@ -217,6 +216,81 @@ static int gs101_slp_probe_set(const char *val, const struct kernel_param *kp)
 static const struct kernel_param_ops gs101_slp_probe_ops = { .set = gs101_slp_probe_set };
 module_param_cb(gs101_deep_probe, &gs101_slp_probe_ops, NULL, 0200);
 
+/*
+ * ACPM-Puffer FLEXPMU_DBG im APM-SRAM, nur lesend (wie Androids
+ * acpm_flexpmu_dbg.c / scripts/acpm-flexpmu.py). Der Anfang des SRAM ist
+ * geschützt – dort hängt jeder Lesezugriff das Gerät auf; darum wird jede
+ * Adresse geprüft, bevor ihr gefolgt wird.
+ */
+#define GS101_SRAM_BASIS	0x02039000
+#define GS101_SRAM_LAENGE	0x40000
+#define GS101_SRAM_FREI_AB	0x5250
+#define GS101_SRAM_INITDATA	0xa000
+#define GS101_FLEXPMU_APSOCDN	(16 * 22 + 8 + 4)	/* DID_AP_COUNT_SLEEP, Wort 1 */
+
+static void __iomem *gs101_sram;
+static u32 gs101_flexpmu;	/* Offset des Puffers, 0 = nicht gefunden */
+static u32 gs101_apsocdn_vor;
+static unsigned int gs101_deep_frueh;
+module_param(gs101_deep_frueh, uint, 0444);
+
+static bool gs101_sram_ok(u32 off)
+{
+	return off >= GS101_SRAM_FREI_AB && off <= GS101_SRAM_LAENGE - 0x40 &&
+	       !(off & 3);
+}
+
+static void gs101_flexpmu_suchen(struct device *dev)
+{
+	u32 plugins, anzahl, i;
+
+	gs101_sram = devm_ioremap(dev, GS101_SRAM_BASIS, GS101_SRAM_LAENGE);
+	if (!gs101_sram)
+		return;
+	plugins = readl(gs101_sram + GS101_SRAM_INITDATA);
+	anzahl = readl(gs101_sram + GS101_SRAM_INITDATA + 4);
+	if (anzahl > 32)
+		return;
+	for (i = 0; i < anzahl; i++) {
+		u32 p = plugins + 48 * i, ops, nxt, runden = 0;
+
+		if (!gs101_sram_ok(p))
+			return;
+		ops = readl(gs101_sram + p + 12);
+		if (!ops)
+			continue;
+		if (!gs101_sram_ok(ops))
+			return;
+		/* ops + 60: Byte 3 = „stream“, ops + 64: Byte 0 = major */
+		if ((readl(gs101_sram + ops + 60) >> 24) ||
+		    !(readl(gs101_sram + ops + 64) & 0xff))
+			continue;
+		nxt = readl(gs101_sram + ops + 68);
+		while (nxt && runden++ < 64) {
+			u32 adr;
+
+			if (!gs101_sram_ok(nxt))
+				return;
+			adr = readl(gs101_sram + nxt + 4);
+			/* Name „FLEXPMU_DBG“ ab nxt + 12 */
+			if (readl(gs101_sram + nxt + 12) == 0x58454c46 &&
+			    readl(gs101_sram + nxt + 16) == 0x5f554d50 &&
+			    (readl(gs101_sram + nxt + 20) & 0xffffff) == 0x474244) {
+				if (gs101_sram_ok(adr))
+					gs101_flexpmu = adr;
+				return;
+			}
+			nxt = readl(gs101_sram + nxt + 8);
+		}
+	}
+}
+
+static u32 gs101_apsocdn(void)
+{
+	return gs101_flexpmu ?
+	       readl(gs101_sram + gs101_flexpmu + GS101_FLEXPMU_APSOCDN) : 0;
+}
+
 static int gs101_slp_suspend(void *data)
 {
 	if (!gs101_deep) {
@@ -235,12 +309,14 @@ static int gs101_slp_suspend(void *data)
 	gs101_slp_sichern();
 	gs101_slp_folge(gs101_slp_enter, ARRAY_SIZE(gs101_slp_enter));
 	gs101_deep_zahl++;
+	gs101_apsocdn_vor = gs101_apsocdn();
 	return 0;
 }
 
 static void gs101_slp_resume(void *data)
 {
 	unsigned int v;
+	bool frueh;
 
 	if (!gs101_deep)
 		return;
@@ -255,11 +331,21 @@ static void gs101_slp_resume(void *data)
 	 */
 	samsung_pinctrl_frueh_zurueck();
 
-	/* pmucal_system_exit(SYS_SLEEP) */
-	gs101_slp_folge(gs101_slp_exit, ARRAY_SIZE(gs101_slp_exit));
+	/*
+	 * pmucal_system_exit(SYS_SLEEP) bzw. pmucal_system_earlywakeup(),
+	 * wenn der SoC laut ACPM-Zähler nie aus war.
+	 */
+	frueh = gs101_flexpmu && gs101_apsocdn() == gs101_apsocdn_vor;
+	if (frueh) {
+		gs101_deep_frueh++;
+		gs101_slp_folge(gs101_slp_early, ARRAY_SIZE(gs101_slp_early));
+	} else {
+		gs101_slp_folge(gs101_slp_exit, ARRAY_SIZE(gs101_slp_exit));
+	}
 	gs101_slp_zurueckschreiben();
 	regmap_write(gs101_slp_pmu, GS101_CPU_INFORM(smp_processor_id()), 0);
-	pr_info("gs101-sleep: aufgewacht, WAKEUP_STAT 0x%08x WAKEUP2_STAT 0x%08x, %u Register, Fehler %u\n",
+	pr_info("gs101-sleep: aufgewacht%s, WAKEUP_STAT 0x%08x WAKEUP2_STAT 0x%08x, %u Register, Fehler %u\n",
+		frueh ? " (vorzeitig, SoC war nicht aus)" : "",
 		gs101_deep_wakeup_stat, gs101_deep_wakeup2_stat, gs101_deep_gesichert,
 		gs101_deep_fehler);
 }
@@ -341,7 +427,6 @@ int gs101_sleep_init(struct device *dev, struct regmap *pmureg)
 {
 	unsigned int i;
 
-	BUILD_BUG_ON(ARRAY_SIZE(gs101_slp_early) == 0);	/* Tabelle für später */
 	for (i = 0; i < ARRAY_SIZE(gs101_slp_basen); i++) {
 		if (gs101_slp_basen[i] == GS101_SLP_PMU)
 			continue;
@@ -350,6 +435,9 @@ int gs101_sleep_init(struct device *dev, struct regmap *pmureg)
 			return -ENOMEM;
 	}
 	gs101_slp_pmu = pmureg;
+	gs101_flexpmu_suchen(dev);
+	dev_info(dev, "gs101-sleep: FLEXPMU_DBG %s (0x%x)\n",
+		 gs101_flexpmu ? "gefunden" : "nicht gefunden", gs101_flexpmu);
 	register_syscore(&gs101_slp_syscore);
 	return 0;
 }

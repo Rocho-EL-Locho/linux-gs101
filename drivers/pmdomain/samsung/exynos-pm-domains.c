@@ -19,6 +19,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/pm_domain.h>
 #include <linux/delay.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/pm_runtime.h>
@@ -109,6 +110,10 @@ struct exynos_pm_domain {
 	bool *cal_need_restore;
 	unsigned int cal_restores;
 };
+
+/* gs101: HSI0 (USB) nie abschalten – Verhalten vor der HSI0-Portierung */
+static bool hsi0_immer_an = true;
+module_param(hsi0_immer_an, bool, 0444);
 
 static int exynos_pd_access_controller_power(struct exynos_pm_domain *pd,
 					     bool power_on)
@@ -257,10 +262,14 @@ static void exynos_pd_cal_pre_off(struct exynos_pm_domain *pd)
 	for (i = 0; i < cal->num_pre_off; i++) {
 		const struct gs101_pd_cal_op *op = &cal->pre_off[i];
 		void __iomem *va = exynos_pd_cal_va(pd, op->pa);
-		u32 cond = readl(exynos_pd_cal_va(pd, op->cond_pa));
 
-		if ((cond & op->cond_mask) != op->cond_value)
-			continue;
+		/* hsi0_off schreibt unbedingt (PLL_USB auf Umgehung) */
+		if (op->type == GS101_CAL_COND_WRITE) {
+			u32 cond = readl(exynos_pd_cal_va(pd, op->cond_pa));
+
+			if ((cond & op->cond_mask) != op->cond_value)
+				continue;
+		}
 		writel((readl(va) & ~op->mask) | (op->value & op->mask), va);
 	}
 }
@@ -638,6 +647,13 @@ static int exynos_pd_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to read status\n");
 
 	on = val & pd->cfg->local_pwr_cfg;
+
+	/*
+	 * Lokal (Pixel 6, S.2.3): HSI0 (USB) vorerst nie abschalten, bis PHY,
+	 * dwc3 und CMU_HSI0 als Verbraucher mit Runtime-PM angehängt sind.
+	 */
+	if (hsi0_immer_an && on && !strcmp(pd->pd.name, "hsi0"))
+		pd->pd.flags |= GENPD_FLAG_ALWAYS_ON;
 
 	pm_genpd_init(&pd->pd, NULL, !on);
 	ret = of_genpd_add_provider_simple(np, &pd->pd);

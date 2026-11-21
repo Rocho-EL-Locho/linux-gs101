@@ -2104,6 +2104,11 @@
 			};
 		};
 
+		dtzpc_hsi0: dtzpc@11010000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x11010000 0x10000>;
+		};
+
 		cmu_hsi0: clock-controller@11000000 {
 			compatible = "google,gs101-cmu-hsi0";
 			reg = <0x11000000 0x10000>;
@@ -2393,6 +2398,21 @@
 				#power-domain-cells = <0>;
 				label = "eh";
 				samsung,dtzpc = <&dtzpc_eh>;
+			};
+
+			/*
+			 * Lokal (S.2.3): HSI0 (USB) wie Android – an, solange
+			 * der Typ-C-Port eine Datenrolle hat. Verbraucher
+			 * (cmu_hsi0, PHY, dwc3-Glue mit Runtime-PM) kommen
+			 * schrittweise dazu; bis dahin hält
+			 * exynos_pm_domains.hsi0_immer_an die Domäne an.
+			 */
+			pd_hsi0: power-domain@2080 {
+				compatible = "google,gs101-pd";
+				reg = <0x2080 0x80>;
+				#power-domain-cells = <0>;
+				label = "hsi0";
+				samsung,dtzpc = <&dtzpc_hsi0>;
 			};
 
 			pd_g3d: power-domain@1e00 {

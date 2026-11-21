@@ -273,6 +273,70 @@ static struct syscore gs101_slp_syscore = {
 	.ops = &gs101_slp_syscore_ops,
 };
 
+/*
+ * Androids pmucal_lpm_init (cal_if_init): einmalige Grundeinstellung der
+ * Energieverwaltung – TCXO_DURATION, DRCG/MEMCLK der Buskomponenten,
+ * HCHGEN/SHORTSTOP/CLKDIVSTEP der CMUs, Schlafmodus der Speicher-Controller.
+ * Abschalten: exynos_pmu.gs101_lpm_init=0 auf der Kernel-Zeile.
+ */
+#include "gs101-lpm-cal.h"
+
+static bool gs101_lpm_init_an = true;
+module_param_named(gs101_lpm_init, gs101_lpm_init_an, bool, 0444);
+static unsigned int gs101_lpm_geschrieben;
+module_param(gs101_lpm_geschrieben, uint, 0444);
+
+static int gs101_lpm_lesen(u32 base, u32 off, u32 *v, void __iomem **va)
+{
+	*va = NULL;
+	if (base == GS101_SLP_PMU)
+		return regmap_read(gs101_slp_pmu, off, v);
+	*va = ioremap(base + (off & ~0xfff), 0x1000);
+	if (!*va)
+		return -ENOMEM;
+	*v = readl(*va + (off & 0xfff));
+	return 0;
+}
+
+static int __init gs101_lpm_init(void)
+{
+	const struct gs101_lpm_op *op = gs101_lpm_ops;
+	unsigned int i;
+
+	if (!gs101_slp_pmu || !gs101_lpm_init_an)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(gs101_lpm_ops); i++, op++) {
+		void __iomem *va;
+		u32 alt, soll;
+
+		if (op->cmask) {
+			if (gs101_lpm_lesen(op->cbase, op->coff, &alt, &va))
+				continue;
+			if (va)
+				iounmap(va);
+			if ((alt & op->cmask) != op->cval)
+				continue;
+		}
+		if (gs101_lpm_lesen(op->base, op->off, &alt, &va))
+			continue;
+		soll = (alt & ~op->mask) | (op->val & op->mask);
+		if (alt != soll) {
+			if (va)
+				writel(soll, va + (op->off & 0xfff));
+			else
+				regmap_write(gs101_slp_pmu, op->off, soll);
+			gs101_lpm_geschrieben++;
+		}
+		if (va)
+			iounmap(va);
+	}
+	pr_info("gs101-sleep: lpm_init, %u von %zu Registern angepasst\n",
+		gs101_lpm_geschrieben, ARRAY_SIZE(gs101_lpm_ops));
+	return 0;
+}
+late_initcall(gs101_lpm_init);
+
 int gs101_sleep_init(struct device *dev, struct regmap *pmureg)
 {
 	unsigned int i;

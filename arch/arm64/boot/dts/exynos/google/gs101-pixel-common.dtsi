@@ -310,7 +310,7 @@
 				samsung,ext-control = <S2MPG10_EXTCTRL_PWREN_MIF>;
 			};
 
-			ldo7m {
+			ldo7m_reg: ldo7m {
 				/* IO (HSI (USB)) */
 				regulator-name = "vdd_hsi";
 				regulator-min-microvolt = <450000>;
@@ -323,21 +323,21 @@
 				regulator-always-on;
 			};
 
-			ldo8m {
+			ldo8m_reg: ldo8m {
 				regulator-name = "vdd085_usb";
 				regulator-min-microvolt = <725000>;
 				regulator-max-microvolt = <1300000>;
 				regulator-always-on;
 			};
 
-			ldo9m {
+			ldo9m_reg: ldo9m {
 				regulator-name = "vdd18_usb";
 				regulator-min-microvolt = <1600000>;
 				regulator-max-microvolt = <1950000>;
 				regulator-always-on;
 			};
 
-			ldo10m {
+			ldo10m_reg: ldo10m {
 				regulator-name = "vdd33_usb";
 				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <3350000>;
@@ -1362,4 +1362,12 @@
 	sensor_1v8-supply = <&ldo7s_reg>;
 	sensor_3v3-supply = <&ldo6s_reg>;
 	sensor_power_list = "sensor_1v8", "sensor_3v3";
+};
+
+/* Lokal (S.2.3): USB-Schienen an der Domäne HSI0 wie Androids exynos-pd-hsi0 */
+&pd_hsi0 {
+	vdd-hsi-supply = <&ldo7m_reg>;
+	vdd085-supply = <&ldo8m_reg>;
+	vdd18-supply = <&ldo9m_reg>;
+	vdd30-supply = <&ldo10m_reg>;
 };

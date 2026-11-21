@@ -4,6 +4,27 @@
  * cal-if/gs101/flexpmu_cal_local_gs101.h – nicht von Hand ändern.
  */
 
+static const struct gs101_pd_cal_op gs101_cal_eh_save[] = {
+	{ GS101_CAL_SAVE_RESTORE, 0x17001800, 0xffffffff, 0x00000000, 0, 0, 0 }, /* CLK_CON_DIV_DIV_CLK_EH_BUSP */
+	{ GS101_CAL_SAVE_RESTORE, 0x17000610, 0xffffffff, 0x00000000, 0, 0, 0 }, /* PLL_CON0_MUX_CLKCMU_EH_PLL_CORE_USER */
+	{ GS101_CAL_SAVE_RESTORE, 0x17000600, 0xffffffff, 0x00000000, 0, 0, 0 }, /* PLL_CON0_MUX_CLKCMU_EH_BUS_USER */
+	{ GS101_CAL_SAVE_RESTORE, 0x17003034, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_UASC_EH_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x17003030, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_SYSREG_EH_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1700302c, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_SYSMMU_EH_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x17003028, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_SSMT_EH_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x17003024, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_QE_EH_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x17003020, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_PPMU_EH_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1700301c, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_LHS_ACEL_D_EH_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x17003018, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_LHM_AXI_P_EH_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x17003014, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_GPC_EH_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x17003010, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_EH_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x1700300c, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_EH_CMU_EH_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x17003008, 0xffffffff, 0x00000000, 0, 0, 0 }, /* QCH_CON_D_TZPC_EH_QCH */
+	{ GS101_CAL_SAVE_RESTORE, 0x17000800, 0xffffffff, 0x00000000, 0, 0, 0 }, /* EH_CMU_EH_CONTROLLER_OPTION */
+	{ GS101_CAL_SAVE_RESTORE, 0x17020104, 0xffffffff, 0x00000000, 0, 0, 0 }, /* SYSREG_EH_BUS_COMPONENT_DRCG_EN */
+	{ GS101_CAL_SAVE_RESTORE, 0x17020108, 0xffffffff, 0x00000000, 0, 0, 0 }, /* SYSREG_DPU_MEMCLK */
+};
+
 static const struct gs101_pd_cal_op gs101_cal_dpu_save[] = {
 	{ GS101_CAL_SAVE_RESTORE, 0x1c001800, 0xffffffff, 0x00000000, 0, 0, 0 }, /* CLK_CON_DIV_DIV_CLK_DPU_BUSP */
 	{ GS101_CAL_SAVE_RESTORE, 0x1c000600, 0xffffffff, 0x00000000, 0, 0, 0 }, /* PLL_CON0_MUX_CLKCMU_DPU_BUS_USER */
@@ -642,6 +663,7 @@ static const struct gs101_pd_cal_op gs101_cal_embedded_g3d_post_off[] = {
 };
 
 static const struct gs101_pd_cal gs101_pd_cals[] = {
+	{ 0x1c00, gs101_cal_eh_save, ARRAY_SIZE(gs101_cal_eh_save), NULL, 0, NULL, 0, NULL, 0 }, /* eh */
 	{ 0x2200, gs101_cal_dpu_save, ARRAY_SIZE(gs101_cal_dpu_save), NULL, 0, NULL, 0, NULL, 0 }, /* dpu */
 	{ 0x2280, gs101_cal_disp_save, ARRAY_SIZE(gs101_cal_disp_save), NULL, 0, NULL, 0, NULL, 0 }, /* disp */
 	{ 0x2300, gs101_cal_g2d_save, ARRAY_SIZE(gs101_cal_g2d_save), NULL, 0, NULL, 0, NULL, 0 }, /* g2d */

@@ -1364,10 +1364,10 @@
 	sensor_power_list = "sensor_1v8", "sensor_3v3";
 };
 
-/* Lokal (S.2.3): USB-Schienen an der Domäne HSI0 wie Androids exynos-pd-hsi0 */
-&pd_hsi0 {
-	vdd-hsi-supply = <&ldo7m_reg>;
-	vdd085-supply = <&ldo8m_reg>;
-	vdd18-supply = <&ldo9m_reg>;
-	vdd30-supply = <&ldo10m_reg>;
-};
+/*
+ * Lokal (S.2.3): Die USB-Schienen (ldo7m…ldo10m) hängen noch NICHT als
+ * *-supply an pd_hsi0: fw_devlink ließe die Domäne dann auf den PMIC warten,
+ * und CMU_HSI0 (Probe im __init-Abschnitt) käme erst nach dem Ende der
+ * Initialisierung an die Reihe – r227/r228 starteten so ohne USB. Die Regler
+ * kommen in Schritt 8 über ein eigenes Gerät wie Androids exynos-pd-hsi0.
+ */

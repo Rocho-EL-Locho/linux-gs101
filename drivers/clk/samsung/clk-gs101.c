@@ -2321,12 +2321,14 @@ static const struct samsung_cmu_info dpu_cmu_info __initconst = {
 #define QUEUE_CTRL_REG_BLK_HSI0_CMU_HSI0						0x3c00
 
 static const unsigned long hsi0_clk_regs[] __initconst = {
-	PLL_LOCKTIME_PLL_USB,
-	PLL_CON0_PLL_USB,
-	PLL_CON1_PLL_USB,
-	PLL_CON2_PLL_USB,
-	PLL_CON3_PLL_USB,
-	PLL_CON4_PLL_USB,
+	/*
+	 * Lokal (Pixel 6, S.2.3): PLL_USB (LOCKTIME, CON0–CON4) steht nicht in
+	 * dieser Liste. Nach einem Aus der Domäne HSI0 stellt exynos-pd die PLL
+	 * in Androids Reihenfolge wieder her (einschalten, Lock abwarten, dann
+	 * der Mux; Liste hsi0_save). Das Runtime-Resume der CMU schriebe sonst
+	 * gleich danach den Zustand "PLL aus" darüber. Ohne Aus der Domäne
+	 * behalten die Register ihren Wert.
+	 */
 	PLL_CON0_MUX_CLKCMU_HSI0_ALT_USER,
 	PLL_CON1_MUX_CLKCMU_HSI0_ALT_USER,
 	PLL_CON0_MUX_CLKCMU_HSI0_BUS_USER,

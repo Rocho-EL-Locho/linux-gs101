@@ -76,6 +76,7 @@ struct gs101_pd_cal {
 #include "exynos-pd-gs101-cal.h"
 
 #define GS101_CAL_WAIT_US	5000	/* wie pmucal_rae_wait() */
+#define GS101_HSI0_PLL_CON3_PLL_USB	0x1100014c
 
 struct exynos_pd_cal_page {
 	phys_addr_t pa;
@@ -377,6 +378,20 @@ static int exynos_pd_cal_restore(struct exynos_pm_domain *pd)
 			if (!pd->cal_need_restore[i])
 				break;
 			pd->cal_need_restore[i] = false;
+			/*
+			 * HSI0: PLL_USB immer eingeschaltet zurückschreiben.
+			 * Androids Liste setzt das voraus (dort ist die PLL
+			 * beim Sichern an): PLL_CON3 schreiben, auf den Lock
+			 * warten, erst dann den Mux (PLL_CON0) auf die PLL.
+			 * Bei uns schaltet der Taktrahmen die unbenutzte PLL
+			 * vor dem Aus der Domäne ab; so zurückgeschrieben
+			 * (Mux auf die stehende PLL, Einschalten erst später
+			 * durch clk_enable) verriegelte sie nach dem
+			 * Wiedereinschalten nie (r241/r242: PLL_CON3
+			 * 0x80640206, "Could not lock PLL fout_usb_pll").
+			 */
+			if (pd->hsi0 && op->pa == GS101_HSI0_PLL_CON3_PLL_USB)
+				pd->cal_saved[i] |= BIT(31);
 			if (op->mask == U32_MAX)
 				writel(pd->cal_saved[i], va);
 			else

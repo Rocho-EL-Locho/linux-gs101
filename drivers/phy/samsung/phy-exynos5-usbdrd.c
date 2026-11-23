@@ -18,6 +18,7 @@
 #include <linux/iopoll.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/mutex.h>
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
@@ -531,6 +532,12 @@ struct exynos5_usbdrd_phy {
 
 	struct typec_switch_dev *sw;
 	enum typec_orientation orientation;
+	/*
+	 * Lokal (Pixel 6, S.2.3): UTMI-PHY abgebaut (phy_exit). Dann darf der
+	 * Orientierungsschalter weder Takte noch Register anfassen – die
+	 * Energiedomäne HSI0 kann aus sein. Unter phy_mutex.
+	 */
+	bool utmi_aus;
 };
 
 static inline
@@ -1573,13 +1580,27 @@ static int exynos850_usbdrd_utmi_init(struct exynos5_usbdrd_phy *phy_drd)
 	reg |= FIELD_PREP(LINKCTRL_BUS_FILTER_BYPASS, 0xf);
 	writel(reg, regs_base + EXYNOS850_DRD_LINKCTRL);
 
-	if (!phy_drd->sw) {
+	/*
+	 * Lokal (Pixel 6, S.2.3): mit Orientierungsschalter die VBUS-Erzwingung
+	 * aus der gemerkten Orientierung herstellen – nach einem Aus der
+	 * Energiedomäne HSI0 überleben die Register den PHY-Abbau nicht mehr.
+	 */
+	if (!phy_drd->sw || phy_drd->orientation != TYPEC_ORIENTATION_NONE) {
 		reg = readl(regs_base + EXYNOS850_DRD_UTMI);
 		reg |= UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID;
 		writel(reg, regs_base + EXYNOS850_DRD_UTMI);
 
 		reg = readl(regs_base + EXYNOS850_DRD_HSP);
 		reg |= HSP_VBUSVLDEXT | HSP_VBUSVLDEXTSEL;
+		writel(reg, regs_base + EXYNOS850_DRD_HSP);
+	} else {
+		reg = readl(regs_base + EXYNOS850_DRD_UTMI);
+		reg &= ~(UTMI_FORCE_VBUSVALID | UTMI_FORCE_BVALID);
+		writel(reg, regs_base + EXYNOS850_DRD_UTMI);
+
+		reg = readl(regs_base + EXYNOS850_DRD_HSP);
+		reg |= HSP_VBUSVLDEXTSEL;
+		reg &= ~HSP_VBUSVLDEXT;
 		writel(reg, regs_base + EXYNOS850_DRD_HSP);
 	}
 
@@ -1785,8 +1806,19 @@ static int exynos5_usbdrd_gs101_phy_init(struct phy *phy)
 	 */
 	exynos5_usbdrd_phy_isol(inst, false);
 
+	/*
+	 * Ab hier schreibt der Orientierungsschalter wieder selbst; die
+	 * UTMI-Init stellt die VBUS-Erzwingung aus dem Merker her.
+	 */
+	if (inst->phy_cfg->id == EXYNOS5_DRDPHY_UTMI)
+		scoped_guard(mutex, &phy_drd->phy_mutex)
+			phy_drd->utmi_aus = false;
+
 	ret = exynos850_usbdrd_phy_init(phy);
 	if (ret) {
+		if (inst->phy_cfg->id == EXYNOS5_DRDPHY_UTMI)
+			scoped_guard(mutex, &phy_drd->phy_mutex)
+				phy_drd->utmi_aus = true;
 		exynos5_usbdrd_phy_isol(inst, true);
 		if (inst->phy_cfg->id == EXYNOS5_DRDPHY_UTMI)
 			regulator_bulk_disable(phy_drd->drv_data->n_regulators,
@@ -1803,6 +1835,9 @@ static int exynos5_usbdrd_gs101_phy_exit(struct phy *phy)
 	int ret;
 
 	if (inst->phy_cfg->id == EXYNOS5_DRDPHY_UTMI) {
+		scoped_guard(mutex, &phy_drd->phy_mutex)
+			phy_drd->utmi_aus = true;
+
 		ret = exynos850_usbdrd_phy_exit(phy);
 		if (ret)
 			return ret;
@@ -1896,13 +1931,27 @@ static int exynos5_usbdrd_orien_sw_set(struct typec_switch_dev *sw,
 	struct exynos5_usbdrd_phy *phy_drd = typec_switch_get_drvdata(sw);
 	int ret;
 
+	/*
+	 * Lokal (Pixel 6, S.2.3): Die Orientierung immer merken; ist der PHY
+	 * abgebaut, ohne Takt- und Registerzugriff zurück (HSI0 kann aus
+	 * sein). Die nächste UTMI-Init stellt den Zustand aus dem Merker her.
+	 * phy_mutex über die ganze Funktion, damit ein phy_exit nicht zwischen
+	 * Prüfung und Schreiben fällt.
+	 */
+	guard(mutex)(&phy_drd->phy_mutex);
+
+	if (phy_drd->utmi_aus) {
+		phy_drd->orientation = orientation;
+		return 0;
+	}
+
 	ret = clk_bulk_prepare_enable(phy_drd->drv_data->n_clks, phy_drd->clks);
 	if (ret) {
 		dev_err(phy_drd->dev, "Failed to enable PHY clocks(s)\n");
 		return ret;
 	}
 
-	scoped_guard(mutex, &phy_drd->phy_mutex) {
+	{
 		void __iomem * const regs_base = phy_drd->reg_phy;
 		unsigned int reg;
 
@@ -3073,6 +3122,17 @@ static int exynos5_usbdrd_phy_probe(struct platform_device *pdev)
 	ret = exynos5_usbdrd_setup_notifiers(phy_drd);
 	if (ret)
 		return ret;
+
+	/*
+	 * Lokal (Pixel 6, S.2.3): mit Runtime-PM am PHY-Gerät hält der
+	 * PHY-Kern die Energiedomäne (HSI0) von phy_power_on bis phy_power_off
+	 * und während phy_init/phy_exit. Eigene Callbacks braucht es nicht.
+	 */
+	if (of_device_is_compatible(dev->of_node, "google,gs101-usb31drd-phy")) {
+		ret = devm_pm_runtime_enable(dev);
+		if (ret)
+			return ret;
+	}
 
 	dev_vdbg(dev, "Creating usbdrd_phy phy\n");
 

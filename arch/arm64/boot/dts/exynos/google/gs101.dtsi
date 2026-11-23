@@ -2164,6 +2164,8 @@
 				 <&cmu_hsi0 CLK_GOUT_HSI0_UASC_HSI0_LINK_ACLK>,
 				 <&cmu_hsi0 CLK_GOUT_HSI0_UASC_HSI0_LINK_PCLK>;
 			clock-names = "bus_early", "susp_clk", "link_aclk", "link_pclk";
+			/* Lokal (S.2.3): Verbraucher der Domäne HSI0 */
+			power-domains = <&pd_hsi0>;
 			#address-cells = <1>;
 			#size-cells = <1>;
 

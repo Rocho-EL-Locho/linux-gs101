@@ -8,8 +8,10 @@
  */
 
 #include <linux/extcon.h>
+#include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/property.h>
 
 #include "debug.h"
@@ -468,6 +470,22 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 		break;
 	}
 
+	/*
+	 * Lokal (Pixel 6, S.2.3): Kabel an (Rolle Gerät/Host) = Kern wach;
+	 * Kabel ab (Rolle none) = Referenz zurück, der Kern ruht nach dem
+	 * Autosuspend. Aufrufe sind durch die Sperre des Rollenschalters
+	 * serialisiert.
+	 */
+	if (dwc->rolle_haelt_wach) {
+		if (role != USB_ROLE_NONE && !dwc->rolle_gehalten) {
+			pm_runtime_get_sync(dwc->dev);
+			dwc->rolle_gehalten = true;
+		} else if (role == USB_ROLE_NONE && dwc->rolle_gehalten) {
+			dwc->rolle_gehalten = false;
+			pm_runtime_put_autosuspend(dwc->dev);
+		}
+	}
+
 	dwc3_pre_set_role(dwc, role);
 	dwc3_set_mode(dwc, mode);
 	return 0;
@@ -514,6 +532,8 @@ static int dwc3_setup_role_switch(struct dwc3 *dwc)
 		mode = DWC3_GCTL_PRTCAP_DEVICE;
 	}
 	dwc3_set_mode(dwc, mode);
+
+	dwc->rolle_haelt_wach = of_machine_is_compatible("google,gs101");
 
 	dwc3_role_switch.fwnode = dev_fwnode(dwc->dev);
 	dwc3_role_switch.set = dwc3_usb_role_switch_set;

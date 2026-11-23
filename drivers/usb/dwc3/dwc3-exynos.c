@@ -15,6 +15,7 @@
 #include <linux/clk.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 
 #define DWC3_EXYNOS_MAX_CLOCKS	4
@@ -23,7 +24,17 @@ struct dwc3_exynos_driverdata {
 	const char		*clk_names[DWC3_EXYNOS_MAX_CLOCKS];
 	int			num_clks;
 	int			suspend_clk_idx;
+	/* lokal (Pixel 6, S.2.3): Glue mit Runtime-PM wie Androids dwc3-exynos */
+	bool			rpm;
 };
+
+/*
+ * Lokal (Pixel 6, S.2.3): den dwc3-Kern für Runtime-PM freigeben (Android:
+ * pm_runtime_allow im Glue). Vorgabe aus = Kern ruht nie, wie bisher; zum
+ * Test genügt "auto" in power/control des Kerns.
+ */
+static bool gs101_rpm;
+module_param(gs101_rpm, bool, 0444);
 
 struct dwc3_exynos {
 	struct device		*dev;
@@ -32,6 +43,7 @@ struct dwc3_exynos {
 	struct clk		*clks[DWC3_EXYNOS_MAX_CLOCKS];
 	int			num_clks;
 	int			suspend_clk_idx;
+	bool			rpm;
 
 	struct regulator	*vdd33;
 	struct regulator	*vdd10;
@@ -54,6 +66,13 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 	exynos->num_clks = driver_data->num_clks;
 	exynos->clk_names = (const char **)driver_data->clk_names;
 	exynos->suspend_clk_idx = driver_data->suspend_clk_idx;
+	exynos->rpm = driver_data->rpm;
+	/*
+	 * Mit Runtime-PM keine zweite Freigabe von susp_clk: sonst bliebe
+	 * immer ein HSI0-Takt vorbereitet und CMU_HSI0 ruhte nie.
+	 */
+	if (exynos->rpm)
+		exynos->suspend_clk_idx = -1;
 
 	platform_set_drvdata(pdev, exynos);
 
@@ -100,6 +119,12 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 		goto vdd10_err;
 	}
 
+	/* Kind aktiv => Eltern aktiv: vor dem Anlegen des Kerns einschalten */
+	if (exynos->rpm) {
+		pm_runtime_set_active(dev);
+		pm_runtime_enable(dev);
+	}
+
 	if (node) {
 		ret = of_platform_populate(node, NULL, NULL, dev);
 		if (ret) {
@@ -112,9 +137,27 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 		goto populate_err;
 	}
 
+	if (exynos->rpm && gs101_rpm) {
+		struct device_node *kn = of_get_compatible_child(node, "snps,dwc3");
+		struct platform_device *kern = kn ? of_find_device_by_node(kn) : NULL;
+
+		/* nur ein schon gebundener Kern: sein Probe sperrt sonst wieder */
+		if (kern && kern->dev.driver)
+			pm_runtime_allow(&kern->dev);
+		else
+			dev_warn(dev, "dwc3-Kern noch nicht gebunden, Runtime-PM bleibt gesperrt\n");
+		if (kern)
+			put_device(&kern->dev);
+		of_node_put(kn);
+	}
+
 	return 0;
 
 populate_err:
+	if (exynos->rpm) {
+		pm_runtime_disable(dev);
+		pm_runtime_set_suspended(dev);
+	}
 	regulator_disable(exynos->vdd10);
 vdd10_err:
 	regulator_disable(exynos->vdd33);
@@ -133,7 +176,17 @@ static void dwc3_exynos_remove(struct platform_device *pdev)
 	struct dwc3_exynos	*exynos = platform_get_drvdata(pdev);
 	int i;
 
+	/* Takte müssen an sein, bevor sie unten abgeschaltet werden */
+	if (exynos->rpm)
+		pm_runtime_get_sync(&pdev->dev);
+
 	of_platform_depopulate(&pdev->dev);
+
+	if (exynos->rpm) {
+		pm_runtime_disable(&pdev->dev);
+		pm_runtime_put_noidle(&pdev->dev);
+		pm_runtime_set_suspended(&pdev->dev);
+	}
 
 	for (i = exynos->num_clks - 1; i >= 0; i--)
 		clk_disable_unprepare(exynos->clks[i]);
@@ -185,6 +238,7 @@ static const struct dwc3_exynos_driverdata gs101_drvdata = {
 	.clk_names = { "bus_early", "susp_clk", "link_aclk", "link_pclk" },
 	.num_clks = 4,
 	.suspend_clk_idx = 1,
+	.rpm = true,
 };
 
 static const struct dwc3_exynos_driverdata exynosautov920_drvdata = {
@@ -223,10 +277,47 @@ static const struct of_device_id exynos_dwc3_match[] = {
 };
 MODULE_DEVICE_TABLE(of, exynos_dwc3_match);
 
+/*
+ * Lokal (Pixel 6, S.2.3): Runtime-PM nach Androids Muster
+ * (dwc3_exynos_runtime_suspend/_resume): nur die Takte. Ruht auch der Glue,
+ * ruht CMU_HSI0, und die Energiedomäne HSI0 darf aus.
+ */
+static int dwc3_exynos_runtime_suspend(struct device *dev)
+{
+	struct dwc3_exynos *exynos = dev_get_drvdata(dev);
+	int i;
+
+	for (i = exynos->num_clks - 1; i >= 0; i--)
+		clk_disable_unprepare(exynos->clks[i]);
+
+	return 0;
+}
+
+static int dwc3_exynos_runtime_resume(struct device *dev)
+{
+	struct dwc3_exynos *exynos = dev_get_drvdata(dev);
+	int i, ret;
+
+	for (i = 0; i < exynos->num_clks; i++) {
+		ret = clk_prepare_enable(exynos->clks[i]);
+		if (ret) {
+			while (i-- > 0)
+				clk_disable_unprepare(exynos->clks[i]);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
 static int dwc3_exynos_suspend(struct device *dev)
 {
 	struct dwc3_exynos *exynos = dev_get_drvdata(dev);
 	int i;
+
+	/* schon zur Laufzeit ruhend: Takte sind aus (Android ebenso) */
+	if (exynos->rpm && pm_runtime_status_suspended(dev))
+		return 0;
 
 	for (i = exynos->num_clks - 1; i >= 0; i--)
 		clk_disable_unprepare(exynos->clks[i]);
@@ -241,6 +332,9 @@ static int dwc3_exynos_resume(struct device *dev)
 {
 	struct dwc3_exynos *exynos = dev_get_drvdata(dev);
 	int i, ret;
+
+	if (exynos->rpm && pm_runtime_status_suspended(dev))
+		return 0;
 
 	ret = regulator_enable(exynos->vdd33);
 	if (ret) {
@@ -265,8 +359,11 @@ static int dwc3_exynos_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(dwc3_exynos_dev_pm_ops,
-				dwc3_exynos_suspend, dwc3_exynos_resume);
+static const struct dev_pm_ops dwc3_exynos_dev_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(dwc3_exynos_suspend, dwc3_exynos_resume)
+	RUNTIME_PM_OPS(dwc3_exynos_runtime_suspend,
+		       dwc3_exynos_runtime_resume, NULL)
+};
 
 static struct platform_driver dwc3_exynos_driver = {
 	.probe		= dwc3_exynos_probe,
@@ -274,7 +371,7 @@ static struct platform_driver dwc3_exynos_driver = {
 	.driver		= {
 		.name	= "exynos-dwc3",
 		.of_match_table = exynos_dwc3_match,
-		.pm	= pm_sleep_ptr(&dwc3_exynos_dev_pm_ops),
+		.pm	= pm_ptr(&dwc3_exynos_dev_pm_ops),
 	},
 };
 

@@ -183,18 +183,37 @@ static int exynos_pd_cal_map(struct exynos_pm_domain *pd, u32 pa)
 static int exynos_pd_cal_show(struct seq_file *s, void *unused)
 {
 	struct exynos_pm_domain *pd = s->private;
-	unsigned int i;
+	unsigned int i, status = 0;
+	bool live = false;
 
 	if (pd->hsi0)
 		seq_printf(s, "# hsi0: Aus im Systemschlaf %u× übersprungen\n",
 			   pd->hsi0_uebersprungen);
 	seq_printf(s, "# %s: %u× zurückgeschrieben\n", pd->pd.name,
 		   pd->cal_restores);
-	for (i = 0; i < pd->cal->num_save; i++)
-		if (pd->cal->save[i].type == GS101_CAL_SAVE_RESTORE)
-			seq_printf(s, "%08x: %08x%s\n", pd->cal->save[i].pa,
-				   pd->cal_saved[i],
-				   pd->cal_need_restore[i] ? "" : " (alt)");
+	/*
+	 * Nur HSI0: ist die Domäne an, zusätzlich den aktuellen Registerwert
+	 * lesen (Fehlersuche PLL_USB nach dem Wiedereinschalten). Bei den
+	 * übrigen Domänen bleibt es ohne Hardwarezugriff.
+	 */
+	if (pd->hsi0) {
+		regmap_read(pd->regmap, pd->status_reg, &status);
+		live = (status & pd->cfg->local_pwr_cfg) == pd->cfg->local_pwr_cfg &&
+		       !pd->hsi0_aus_uebersprungen;
+		seq_printf(s, "# hsi0: STATUS 0x%x, %s\n", status,
+			   live ? "Spalte 3 = jetzt gelesen" : "aus, nichts gelesen");
+	}
+	for (i = 0; i < pd->cal->num_save; i++) {
+		if (pd->cal->save[i].type != GS101_CAL_SAVE_RESTORE)
+			continue;
+		seq_printf(s, "%08x: %08x%s", pd->cal->save[i].pa,
+			   pd->cal_saved[i],
+			   pd->cal_need_restore[i] ? "" : " (alt)");
+		if (live)
+			seq_printf(s, " %08x",
+				   readl(exynos_pd_cal_va(pd, pd->cal->save[i].pa)));
+		seq_putc(s, '\n');
+	}
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(exynos_pd_cal);

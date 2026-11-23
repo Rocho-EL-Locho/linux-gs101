@@ -119,10 +119,18 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 		goto vdd10_err;
 	}
 
-	/* Kind aktiv => Eltern aktiv: vor dem Anlegen des Kerns einschalten */
+	/*
+	 * Kind aktiv => Eltern aktiv: vor dem Anlegen des Kerns einschalten.
+	 * Der Glue bleibt gesperrt wach (forbid), bis feststeht, dass der Kern
+	 * gebunden ist: bindet der Kern erst später (verzögertes Probe, so
+	 * nach einem Kaltstart mit r239), ruhte der Glue sonst sofort, nähme
+	 * dem Controller die Takte und der Kern käme nie in Betrieb (Gerät
+	 * meldet sich am Rechner an, antwortet aber nicht).
+	 */
 	if (exynos->rpm) {
 		pm_runtime_set_active(dev);
 		pm_runtime_enable(dev);
+		pm_runtime_forbid(dev);
 	}
 
 	if (node) {
@@ -137,15 +145,19 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 		goto populate_err;
 	}
 
-	if (exynos->rpm && gs101_rpm) {
+	if (exynos->rpm) {
 		struct device_node *kn = of_get_compatible_child(node, "snps,dwc3");
 		struct platform_device *kern = kn ? of_find_device_by_node(kn) : NULL;
+		bool gebunden = kern && kern->dev.driver;
 
+		dev_info(dev, "dwc3-Kern beim Anlegen %s, Runtime-PM %s\n",
+			 gebunden ? "gebunden" : "noch nicht gebunden",
+			 gs101_rpm && gebunden ? "freigegeben" : "gesperrt");
 		/* nur ein schon gebundener Kern: sein Probe sperrt sonst wieder */
-		if (kern && kern->dev.driver)
+		if (gs101_rpm && gebunden) {
 			pm_runtime_allow(&kern->dev);
-		else
-			dev_warn(dev, "dwc3-Kern noch nicht gebunden, Runtime-PM bleibt gesperrt\n");
+			pm_runtime_allow(dev);
+		}
 		if (kern)
 			put_device(&kern->dev);
 		of_node_put(kn);

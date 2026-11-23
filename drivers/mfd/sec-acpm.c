@@ -8,6 +8,7 @@
 
 #include <linux/array_size.h>
 #include <linux/bitops.h>
+#include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/firmware/samsung/exynos-acpm-protocol.h>
 #include <linux/mfd/samsung/core.h>
@@ -20,6 +21,8 @@
 #include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/seq_file.h>
+#include <linux/uaccess.h>
 #include "sec-core.h"
 
 #define ACPM_ADDR_BITS       8
@@ -474,6 +477,102 @@ static struct regmap *sec_pmic_acpm_regmap_init(struct device *dev,
 	return regmap;
 }
 
+/*
+ * Lokal (Pixel 6): Zugriff auf die Leistungsmesser-Register (Regmap "meter")
+ * von S2MPG10/S2MPG11 über debugfs, damit ein Userspace-Werkzeug Androids
+ * ODPM-Ablauf (drivers/iio/power/odpm.c, s2mpg1x-meter.h) nachvollziehen und
+ * den Verbrauch je Schiene messen kann – auch über den Schlaf, die
+ * Akkumulatoren laufen im PMIC weiter.
+ *   /sys/kernel/debug/gs101-meter/<Gerät>:
+ *     schreiben "r <adr> <n>"  wählt den Lesebereich (hex), lesen liefert n Bytes
+ *     schreiben "w <adr> <wert>" schreibt ein Register
+ * Gelesen wird am Zwischenspeicher vorbei (selbstlöschende Bits, Messdaten).
+ */
+struct gs101_meter_dbg {
+	struct regmap *map;
+	struct mutex lock;
+	unsigned int adr, n;
+};
+
+static struct dentry *gs101_meter_dbg_dir;
+
+static int gs101_meter_dbg_show(struct seq_file *s, void *unused)
+{
+	struct gs101_meter_dbg *d = s->private;
+	unsigned int i, v;
+	int ret = 0;
+
+	mutex_lock(&d->lock);
+	regcache_cache_bypass(d->map, true);
+	for (i = 0; i < d->n; i++) {
+		ret = regmap_read(d->map, d->adr + i, &v);
+		if (ret)
+			break;
+		seq_printf(s, "%02x%c", v, i + 1 == d->n ? '\n' : ' ');
+	}
+	regcache_cache_bypass(d->map, false);
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static int gs101_meter_dbg_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, gs101_meter_dbg_show, inode->i_private);
+}
+
+static ssize_t gs101_meter_dbg_write(struct file *file, const char __user *ubuf,
+				     size_t len, loff_t *ppos)
+{
+	struct gs101_meter_dbg *d = ((struct seq_file *)file->private_data)->private;
+	unsigned int a, b;
+	char buf[32], c;
+	int ret = 0;
+
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = 0;
+	if (sscanf(buf, "%c %x %x", &c, &a, &b) != 3)
+		return -EINVAL;
+
+	mutex_lock(&d->lock);
+	if (c == 'r' && b >= 1 && b <= 64) {
+		d->adr = a;
+		d->n = b;
+	} else if (c == 'w' && b <= 0xff) {
+		ret = regmap_write(d->map, a, b);
+	} else {
+		ret = -EINVAL;
+	}
+	mutex_unlock(&d->lock);
+	return ret ? ret : len;
+}
+
+static const struct file_operations gs101_meter_dbg_fops = {
+	.owner = THIS_MODULE,
+	.open = gs101_meter_dbg_open,
+	.read = seq_read,
+	.write = gs101_meter_dbg_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static void gs101_meter_dbg_add(struct device *dev, struct regmap *map)
+{
+	struct gs101_meter_dbg *d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
+
+	if (!d)
+		return;
+	d->map = map;
+	d->n = 1;
+	mutex_init(&d->lock);
+	if (!gs101_meter_dbg_dir)
+		gs101_meter_dbg_dir = debugfs_create_dir("gs101-meter", NULL);
+	debugfs_create_file(dev_name(dev), 0600, gs101_meter_dbg_dir, d,
+			    &gs101_meter_dbg_fops);
+}
+
 static int sec_pmic_acpm_probe(struct platform_device *pdev)
 {
 	struct regmap *regmap_common, *regmap_pmic, *regmap;
@@ -524,6 +623,7 @@ static int sec_pmic_acpm_probe(struct platform_device *pdev)
 					   pdata->regmap_cfg_meter, true);
 	if (IS_ERR(regmap))
 		return PTR_ERR(regmap);
+	gs101_meter_dbg_add(dev, regmap);
 
 	ret = sec_pmic_probe(dev, pdata->device_type, irq, regmap_pmic, NULL);
 	if (ret)

@@ -2443,15 +2443,27 @@ PNAME(mout_hsi0_usb31drd_p)		= { "fout_usb_pll",
 					    "dout_hsi0_usb31drd",
 					    "fout_usb_pll" };
 
-static const struct samsung_pll_rate_table hsi0_usb_pll_rates[] __initconst = {
+static const struct samsung_pll_rate_table hsi0_usb_pll_rates[] __initconst __maybe_unused = {
 	PLL_35XX_RATE(24576000, 19200000, 150, 6, 5),
 	{ /* sentinel */ }
 };
 
 static const struct samsung_pll_clock hsi0_pll_clks[] __initconst = {
+	/*
+	 * Lokal (Pixel 6, S.2.3): PLL_USB ohne Ratentabelle = ohne
+	 * enable/disable/set_rate im Taktrahmen. Mit der automatischen
+	 * Taktsteuerung der CMU (CONTROLLER_OPTION) hält die Hardware die
+	 * unbenutzte PLL selbst an; das Lock-Bit fällt dann, obwohl das
+	 * Freigabebit steht, und ein clk_enable, das auf den Lock wartet,
+	 * läuft in die Zeitgrenze (nach dem Wiedereinschalten der Domäne HSI0:
+	 * "Could not lock PLL fout_usb_pll", USB tot; Diagnose r244). Android
+	 * schaltet PLL_USB nie per Software: sie bleibt eingeschaltet, vor dem
+	 * Aus der Domäne geht nur der Mux auf den Oszillator, nach dem An
+	 * stellt die Liste hsi0_save sie mit Lock-Warten wieder her (exynos-pd).
+	 */
 	PLL(pll_0518x, CLK_FOUT_USB_PLL, "fout_usb_pll", "oscclk",
 	    PLL_LOCKTIME_PLL_USB, PLL_CON3_PLL_USB,
-	    hsi0_usb_pll_rates),
+	    NULL),
 };
 
 static const struct samsung_mux_clock hsi0_mux_clks[] __initconst = {

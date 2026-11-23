@@ -1756,6 +1756,30 @@ static int exynos5_usbdrd_gs101_phy_init(struct phy *phy)
 		}
 	}
 	/*
+	 * Lokal (Pixel 6, S.2.3): wie Android als erster Schritt der UTMI-Init
+	 * der Link-Reset (exynos_usbdrd_utmi_init():
+	 * phy_exynos_usb_v3p1_link_sw_reset(), vor dem Aufheben der
+	 * Isolation). Mainline setzt den Link nur in phy_exit zurück; beim
+	 * ersten Init aus dem Zustand des Bootloaders verriegelte die PLL der
+	 * USB3-PMA sonst nicht, sobald CMU_HSI0 an der Domäne hängt (r229).
+	 */
+	if (inst->phy_cfg->id == EXYNOS5_DRDPHY_UTMI) {
+		ret = clk_bulk_prepare_enable(phy_drd->drv_data->n_clks,
+					      phy_drd->clks);
+		if (!ret) {
+			u32 reg = readl(phy_drd->reg_phy + EXYNOS850_DRD_CLKRST);
+
+			reg |= CLKRST_LINK_SW_RST;
+			writel(reg, phy_drd->reg_phy + EXYNOS850_DRD_CLKRST);
+			usleep_range(10, 15);
+			reg &= ~CLKRST_LINK_SW_RST;
+			writel(reg, phy_drd->reg_phy + EXYNOS850_DRD_CLKRST);
+			clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks,
+						   phy_drd->clks);
+		}
+	}
+
+	/*
 	 * ... and ungate power via PMU. Without this here, we get an SError
 	 * trying to access PMA registers
 	 */

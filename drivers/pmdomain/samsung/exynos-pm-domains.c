@@ -16,6 +16,7 @@
 #include <linux/iopoll.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/mfd/syscon.h>
 #include <linux/pm_domain.h>
 #include <linux/delay.h>
@@ -113,6 +114,14 @@ struct exynos_pm_domain {
 	struct regulator *hsi0_reg[4];
 	bool hsi0;		/* dies ist die Domäne HSI0 */
 	bool hsi0_reg_da;	/* Schienen geholt (erst nach dem PMIC möglich) */
+	/*
+	 * Aus im Systemschlaf übersprungen (Android: power_down_ok /
+	 * power_down_skipped): genpd schaltet in der noirq-Phase auch
+	 * Domänen mit aktiven Verbrauchern ab – HSI0 mit gestecktem Kabel
+	 * bleibt wie bei Android über den Schlaf an.
+	 */
+	bool hsi0_aus_uebersprungen;
+	unsigned int hsi0_uebersprungen;
 };
 
 /* Einschaltreihenfolge; aus: erst [1..3], dann [0] (Android exynos-pd.c) */
@@ -120,8 +129,12 @@ static const char * const gs101_hsi0_supplies[] = {
 	"vdd-hsi", "vdd085", "vdd18", "vdd30",
 };
 
-/* gs101: HSI0 (USB) nie abschalten – Verhalten vor der HSI0-Portierung */
-static bool hsi0_immer_an = true;
+/*
+ * gs101: HSI0 (USB) nie abschalten – Verhalten vor der HSI0-Portierung.
+ * Vorgabe ab Schritt 6 aus: die Domäne geht aus, wenn dwc3-Kern, Glue, PHY
+ * und CMU_HSI0 ruhen (Kabel ab). Notschalter: exynos_pm_domains.hsi0_immer_an=1
+ */
+static bool hsi0_immer_an;
 module_param(hsi0_immer_an, bool, 0444);
 
 static int exynos_pd_access_controller_power(struct exynos_pm_domain *pd,
@@ -172,6 +185,9 @@ static int exynos_pd_cal_show(struct seq_file *s, void *unused)
 	struct exynos_pm_domain *pd = s->private;
 	unsigned int i;
 
+	if (pd->hsi0)
+		seq_printf(s, "# hsi0: Aus im Systemschlaf %u× übersprungen\n",
+			   pd->hsi0_uebersprungen);
 	seq_printf(s, "# %s: %u× zurückgeschrieben\n", pd->pd.name,
 		   pd->cal_restores);
 	for (i = 0; i < pd->cal->num_save; i++)
@@ -501,6 +517,12 @@ static int exynos_pd_power_on(struct generic_pm_domain *domain)
 	struct exynos_pm_domain *pd = to_exynos_pd(domain);
 	int ret;
 
+	/* im Systemschlaf nicht abgeschaltet: nichts einzuschalten */
+	if (pd->hsi0_aus_uebersprungen) {
+		pd->hsi0_aus_uebersprungen = false;
+		return 0;
+	}
+
 	ret = exynos_pd_regulator_enable(pd->supply);
 	if (ret)
 		return ret;
@@ -525,6 +547,18 @@ static int exynos_pd_power_off(struct generic_pm_domain *domain)
 {
 	struct exynos_pm_domain *pd = to_exynos_pd(domain);
 	int ret;
+
+	/*
+	 * Zur Laufzeit ruft genpd dies nur, wenn alle Verbraucher ruhen
+	 * (Kabel ab). Im Systemschlaf kommt der Aufruf auch mit gestecktem
+	 * Kabel: dann melden wir "aus", lassen die Domäne aber an – ohne
+	 * Sichern, SMC und Regler (Android exynos-pd.c, power_down_skipped).
+	 */
+	if (pd->hsi0 && pm_suspend_target_state != PM_SUSPEND_ON) {
+		pd->hsi0_aus_uebersprungen = true;
+		pd->hsi0_uebersprungen++;
+		return 0;
+	}
 
 	exynos_pd_hsi0_holen(pd, true);
 	ret = exynos_pd_power(domain, false);

@@ -30,10 +30,11 @@ struct dwc3_exynos_driverdata {
 
 /*
  * Lokal (Pixel 6, S.2.3): den dwc3-Kern für Runtime-PM freigeben (Android:
- * pm_runtime_allow im Glue). Vorgabe aus = Kern ruht nie, wie bisher; zum
- * Test genügt "auto" in power/control des Kerns.
+ * pm_runtime_allow im Glue). Vorgabe an ab Schritt 6: ohne Datenrolle am
+ * Typ-C-Port ruhen Kern und Glue, und die Domäne HSI0 geht aus.
+ * Notschalter: dwc3_exynos.gs101_rpm=0 (Kern und Glue ruhen nie).
  */
-static bool gs101_rpm;
+static bool gs101_rpm = true;
 module_param(gs101_rpm, bool, 0444);
 
 struct dwc3_exynos {

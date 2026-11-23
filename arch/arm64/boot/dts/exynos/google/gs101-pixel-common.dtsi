@@ -317,31 +317,33 @@
 				regulator-max-microvolt = <950000>;
 				regulator-ramp-delay = <6250>;
 				/*
-				 * TODO: link to HSI power domain, without this,
-				 * Linux hangs during USB access.
+				 * Lokal (S.2.3): gehört zur Energiedomäne HSI0
+				 * (pd_hsi0_schienen), an nur mit der Domäne –
+				 * das war die fehlende Verknüpfung ("Linux hangs
+				 * during USB access").
 				 */
-				regulator-always-on;
+				regulator-boot-on;
 			};
 
 			ldo8m_reg: ldo8m {
 				regulator-name = "vdd085_usb";
 				regulator-min-microvolt = <725000>;
 				regulator-max-microvolt = <1300000>;
-				regulator-always-on;
+				regulator-boot-on;
 			};
 
 			ldo9m_reg: ldo9m {
 				regulator-name = "vdd18_usb";
 				regulator-min-microvolt = <1600000>;
 				regulator-max-microvolt = <1950000>;
-				regulator-always-on;
+				regulator-boot-on;
 			};
 
 			ldo10m_reg: ldo10m {
 				regulator-name = "vdd33_usb";
 				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <3350000>;
-				regulator-always-on;
+				regulator-boot-on;
 			};
 
 			ldo11m {
@@ -1365,9 +1367,19 @@
 };
 
 /*
- * Lokal (S.2.3): Die USB-Schienen (ldo7m…ldo10m) hängen noch NICHT als
- * *-supply an pd_hsi0: fw_devlink ließe die Domäne dann auf den PMIC warten,
- * und CMU_HSI0 (Probe im __init-Abschnitt) käme erst nach dem Ende der
- * Initialisierung an die Reihe – r227/r228 starteten so ohne USB. Die Regler
- * kommen in Schritt 8 über ein eigenes Gerät wie Androids exynos-pd-hsi0.
+ * Lokal (S.2.3): Die USB-Schienen hängen wie bei Android (sub_pd_hsi0,
+ * "exynos-pd-hsi0") an einem eigenen Gerät und nicht als *-supply an pd_hsi0:
+ * fw_devlink ließe die Domäne sonst auf den PMIC warten, und CMU_HSI0 (Probe
+ * im __init-Abschnitt) käme erst nach dem Ende der Initialisierung an die
+ * Reihe (r227/r228 starteten so ohne USB). exynos-pd schaltet sie mit der
+ * Domäne: an vdd-hsi, vdd085, vdd18, vdd30; aus vdd085, vdd18, vdd30, vdd-hsi.
  */
+/ {
+	pd_hsi0_schienen: pd-hsi0-supplies {
+		compatible = "google,gs101-pd-hsi0-supplies";
+		vdd-hsi-supply = <&ldo7m_reg>;
+		vdd085-supply = <&ldo8m_reg>;
+		vdd18-supply = <&ldo9m_reg>;
+		vdd30-supply = <&ldo10m_reg>;
+	};
+};

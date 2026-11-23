@@ -491,43 +491,28 @@ static int exynos_pd_regulator_disable(struct regulator *supply)
 }
 
 /*
- * Die Schienen erst beim ersten Schalten holen, nicht im Probe: der PMIC
- * erscheint spät, ein verzögerter Probe der Domäne würde CMU_HSI0 (Probe im
- * __init-Abschnitt) hinter das Ende der Initialisierung schieben. Ist die
- * Domäne beim Holen an, die Stimmen abgeben wie Androids exynos_pd_hsi0_probe.
+ * gs101 HSI0: Die vier USB-Schienen (L7M vdd_hsi, L8M 0,85 V, L9M 1,8 V,
+ * L10M 3,0 V) hängen wie bei Android nicht an der Domäne selbst, sondern an
+ * einem eigenen Gerät (Android: "exynos-pd-hsi0", hier
+ * "google,gs101-pd-hsi0-supplies"). Als *-supply an pd_hsi0 ließe fw_devlink
+ * die Domäne auf den PMIC warten (r227/r228: kein USB). Das Gerät meldet die
+ * Regler hier an; ist die Domäne dann an, gibt es die Stimmen ab wie Androids
+ * exynos_pd_hsi0_probe ("vote on due to the regulators already turned on").
+ * gs101_hsi0_lock schützt Anmeldung gegen An/Aus der Domäne.
  */
-static void exynos_pd_hsi0_holen(struct exynos_pm_domain *pd, bool ist_an)
-{
-	struct regulator *r[ARRAY_SIZE(pd->hsi0_reg)];
-	int i;
+static struct exynos_pm_domain *gs101_hsi0_pd;
+static DEFINE_MUTEX(gs101_hsi0_lock);
 
-	if (!pd->hsi0 || pd->hsi0_reg_da)
-		return;
-	for (i = 0; i < ARRAY_SIZE(r); i++) {
-		r[i] = regulator_get_optional(pd->dev, gs101_hsi0_supplies[i]);
-		if (IS_ERR(r[i])) {
-			if (PTR_ERR(r[i]) != -ENODEV) {
-				/* noch nicht da: später erneut versuchen */
-				while (--i >= 0)
-					if (r[i])
-						regulator_put(r[i]);
-				return;
-			}
-			r[i] = NULL;
-		}
-	}
-	for (i = 0; i < ARRAY_SIZE(r); i++) {
-		pd->hsi0_reg[i] = r[i];
-		if (ist_an && r[i] && regulator_enable(r[i]))
-			dev_warn(pd->dev, "%s nicht einschaltbar\n",
-				 gs101_hsi0_supplies[i]);
-	}
-	pd->hsi0_reg_da = true;
-}
+/* Notschalter exynos_pm_domains.hsi0_schienen=0: Schienen nie abschalten */
+static bool hsi0_schienen = true;
+module_param(hsi0_schienen, bool, 0444);
 
 static int exynos_pd_hsi0_regulators(struct exynos_pm_domain *pd, bool an)
 {
 	int i, ret;
+
+	if (!pd->hsi0_reg_da)
+		return 0;
 
 	if (an) {
 		for (i = 0; i < ARRAY_SIZE(pd->hsi0_reg); i++) {
@@ -551,21 +536,25 @@ static int exynos_pd_power_on(struct generic_pm_domain *domain)
 	struct exynos_pm_domain *pd = to_exynos_pd(domain);
 	int ret;
 
+	if (pd->hsi0)
+		mutex_lock(&gs101_hsi0_lock);
+
 	/* im Systemschlaf nicht abgeschaltet: nichts einzuschalten */
 	if (pd->hsi0_aus_uebersprungen) {
 		pd->hsi0_aus_uebersprungen = false;
-		return 0;
+		ret = 0;
+		goto aus;
 	}
 
 	ret = exynos_pd_regulator_enable(pd->supply);
 	if (ret)
-		return ret;
+		goto aus;
 
-	exynos_pd_hsi0_holen(pd, false);
+	/* Android exynos_pd_power_on_pre: erst vdd_hsi, dann 0,85/1,8/3,0 V */
 	ret = exynos_pd_hsi0_regulators(pd, true);
 	if (ret) {
 		exynos_pd_regulator_disable(pd->supply);
-		return ret;
+		goto aus;
 	}
 
 	ret = exynos_pd_power(domain, true);
@@ -573,7 +562,9 @@ static int exynos_pd_power_on(struct generic_pm_domain *domain)
 		exynos_pd_hsi0_regulators(pd, false);
 		exynos_pd_regulator_disable(pd->supply);
 	}
-
+aus:
+	if (pd->hsi0)
+		mutex_unlock(&gs101_hsi0_lock);
 	return ret;
 }
 
@@ -588,23 +579,83 @@ static int exynos_pd_power_off(struct generic_pm_domain *domain)
 	 * Kabel: dann melden wir "aus", lassen die Domäne aber an – ohne
 	 * Sichern, SMC und Regler (Android exynos-pd.c, power_down_skipped).
 	 */
+	if (pd->hsi0)
+		mutex_lock(&gs101_hsi0_lock);
+
 	if (pd->hsi0 && pm_suspend_target_state != PM_SUSPEND_ON) {
 		pd->hsi0_aus_uebersprungen = true;
 		pd->hsi0_uebersprungen++;
-		return 0;
+		ret = 0;
+		goto aus;
 	}
 
-	exynos_pd_hsi0_holen(pd, true);
 	ret = exynos_pd_power(domain, false);
 	if (ret)
-		return ret;
+		goto aus;
 
-	/* Ignore regulator errors - the domain was disabled after all. */
+	/*
+	 * Ignore regulator errors - the domain was disabled after all.
+	 * Android exynos_pd_power_off_post: 0,85/1,8/3,0 V, danach vdd_hsi.
+	 */
 	exynos_pd_hsi0_regulators(pd, false);
 	exynos_pd_regulator_disable(pd->supply);
+aus:
+	if (pd->hsi0)
+		mutex_unlock(&gs101_hsi0_lock);
+	return ret;
+}
 
+/* Das Gerät mit den USB-Schienen (Gegenstück zu Androids exynos-pd_hsi0.c) */
+static int gs101_pd_hsi0_schienen_probe(struct platform_device *pdev)
+{
+	struct exynos_pm_domain *pd = gs101_hsi0_pd;
+	struct regulator *r[ARRAY_SIZE(pd->hsi0_reg)];
+	unsigned int status = 0;
+	bool an;
+	int i;
+
+	if (!pd)
+		return -EPROBE_DEFER;
+	for (i = 0; i < ARRAY_SIZE(r); i++) {
+		r[i] = devm_regulator_get(&pdev->dev, gs101_hsi0_supplies[i]);
+		if (IS_ERR(r[i]))
+			return dev_err_probe(&pdev->dev, PTR_ERR(r[i]),
+					     "Schiene %s\n", gs101_hsi0_supplies[i]);
+	}
+
+	mutex_lock(&gs101_hsi0_lock);
+	regmap_read(pd->regmap, pd->status_reg, &status);
+	an = (status & pd->cfg->local_pwr_cfg) == pd->cfg->local_pwr_cfg;
+	for (i = 0; i < ARRAY_SIZE(r); i++) {
+		/* Domäne an (oder Notschalter): Stimme abgeben */
+		if ((an || !hsi0_schienen) && regulator_enable(r[i]))
+			dev_warn(&pdev->dev, "%s nicht einschaltbar\n",
+				 gs101_hsi0_supplies[i]);
+		pd->hsi0_reg[i] = r[i];
+	}
+	/* mit Notschalter bleiben die Stimmen für immer stehen */
+	pd->hsi0_reg_da = hsi0_schienen;
+	mutex_unlock(&gs101_hsi0_lock);
+
+	dev_info(&pdev->dev, "USB-Schienen angemeldet, Domäne HSI0 %s, Schalten %s\n",
+		 an ? "an" : "aus", hsi0_schienen ? "ein" : "gesperrt");
 	return 0;
 }
+
+static const struct of_device_id gs101_pd_hsi0_schienen_match[] = {
+	{ .compatible = "google,gs101-pd-hsi0-supplies" },
+	{ }
+};
+
+static struct platform_driver gs101_pd_hsi0_schienen_driver = {
+	.probe = gs101_pd_hsi0_schienen_probe,
+	.driver = {
+		.name = "gs101-pd-hsi0-supplies",
+		.of_match_table = gs101_pd_hsi0_schienen_match,
+		.suppress_bind_attrs = true,
+	},
+};
+builtin_platform_driver(gs101_pd_hsi0_schienen_driver);
 
 static const struct exynos_pm_domain_config exynos4210_cfg = {
 	.local_pwr_cfg		= 0x7,
@@ -794,6 +845,8 @@ static int exynos_pd_probe(struct platform_device *pdev)
 
 	pd->hsi0 = of_device_is_compatible(np, "google,gs101-pd") &&
 		   !strcmp(pd->pd.name, "hsi0");
+	if (pd->hsi0)
+		gs101_hsi0_pd = pd;
 
 	/*
 	 * Lokal (Pixel 6, S.2.3): HSI0 (USB) vorerst nie abschalten, bis PHY,

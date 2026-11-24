@@ -847,8 +847,8 @@ static int gs101_pcie_suspend_noirq(struct device *dev)
  * Android exynos_pcie_rc_resumed_phydown (resume_noirq bei Link aus): nach dem
  * Systemschlaf steht die PHY im Reset-Zustand des Blocks, nicht im
  * abgeschalteten. Takte an, Interrupt-Freigaben 0, Bypass, OSCCLK-Gating aus,
- * CAL phy_all_pwrdn, Takte aus. Bypass und Gating bleiben wie bei Android so
- * stehen, bis der Link aufgebaut oder das System wieder schlafen gelegt wird.
+ * CAL phy_all_pwrdn, Takte aus. Das Gating bleibt wie bei Android aus, bis der
+ * Link aufgebaut wird; den Bypass nimmt .complete wieder zurück.
  * TCXO_BUF_CTRL (PMU 0x3C10) prüft Android hier nur; der Wert stimmt
  * (0xf0f, gelesen 2026-11-24).
  */
@@ -873,8 +873,35 @@ static int gs101_pcie_resume_noirq(struct device *dev)
 	return 0;
 }
 
+/*
+ * Android exynos_pcie_suspend_prepare/exynos_pcie_resume_complete (Kanal 1:
+ * use-phy-isol-en): vor dem Schlaf Bypass, nach dem Aufwachen bei Link aus
+ * wieder isolieren. Ohne .complete bliebe die PHY nach jedem Aufwachen ohne
+ * Link-Aufbau (WLAN aus) im Bypass.
+ */
+static int gs101_pcie_prepare(struct device *dev)
+{
+	struct gs101_pcie *p = dev_get_drvdata(dev);
+
+	guard(mutex)(&p->lock);
+	if (READ_ONCE(p->state) != GS101_PCIE_AN && !p->powered)
+		regmap_update_bits(p->pmu, p->pmu_off, PMU_PHY_BYPASS, PMU_PHY_BYPASS);
+	return 0;
+}
+
+static void gs101_pcie_complete(struct device *dev)
+{
+	struct gs101_pcie *p = dev_get_drvdata(dev);
+
+	guard(mutex)(&p->lock);
+	if (READ_ONCE(p->state) != GS101_PCIE_AN && !p->powered)
+		regmap_update_bits(p->pmu, p->pmu_off, PMU_PHY_BYPASS, 0);
+}
+
 static const struct dev_pm_ops gs101_pcie_pm_ops = {
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(gs101_pcie_suspend_noirq, gs101_pcie_resume_noirq)
+	.prepare = pm_sleep_ptr(gs101_pcie_prepare),
+	.complete = pm_sleep_ptr(gs101_pcie_complete),
 };
 
 static struct platform_driver gs101_pcie_driver = {

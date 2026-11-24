@@ -629,7 +629,6 @@ static int s3c64xx_wait_for_pio(struct s3c64xx_spi_driver_data *sdd,
 	/* microsecs to xfer 'len' bytes @ 'cur_speed' */
 	time_us = (xfer->len * 8 * 1000 * 1000) / sdd->cur_speed;
 	ms = (time_us / 1000);
-	ms += 10; /* some tolerance */
 	/* wie Androids Treiber: Zehnfaches plus 30 ms, mindestens 100 ms */
 	ms = max(ms * 10 + 30, 100);
 
@@ -955,6 +954,8 @@ static int s3c64xx_spi_transfer_one(struct spi_controller *host,
 				readl(sdd->regs + S3C64XX_SPI_STATUS),
 				readl(sdd->regs + S3C64XX_SPI_PACKET_CNT));
 			s3c64xx_flush_fifo(sdd);
+			/* wie Android abbrechen: sonst überschreibt das nächste Teilstück den Fehler */
+			break;
 		} else {
 			s3c64xx_flush_fifo(sdd);
 		}

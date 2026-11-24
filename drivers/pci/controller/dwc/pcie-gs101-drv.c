@@ -372,8 +372,17 @@ static int gs101_pcie_start_link(struct dw_pcie *pci)
 		case GS101_PCIE_NEXT_UP:
 			p->tries_last = tries;
 			p->bringups++;
-			dev_info(p->dev, "Link oben: Gen%u nach %u Versuch(en), PLL %d CDR %d OC %d\n",
-				 speed, tries, p->pll, p->cdr, p->oc);
+			/*
+			 * Mit bcmdhd-Runtime-PM kommt der Link nach jedem
+			 * Leerlauf neu hoch: nur Auffälliges melden, der Rest
+			 * steht in debugfs (status).
+			 */
+			if (tries > 1)
+				dev_info(p->dev, "Link oben: Gen%u nach %u Versuchen, PLL %d CDR %d OC %d\n",
+					 speed, tries, p->pll, p->cdr, p->oc);
+			else
+				dev_dbg(p->dev, "Link oben: Gen%u, PLL %d CDR %d OC %d\n",
+					speed, p->pll, p->cdr, p->oc);
 			return 0;
 		case GS101_PCIE_NEXT_GIVE_UP:
 			p->tries_last = tries;

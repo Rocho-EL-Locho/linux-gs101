@@ -629,6 +629,8 @@ static int s3c64xx_wait_for_pio(struct s3c64xx_spi_driver_data *sdd,
 	time_us = (xfer->len * 8 * 1000 * 1000) / sdd->cur_speed;
 	ms = (time_us / 1000);
 	ms += 10; /* some tolerance */
+	/* wie Androids Treiber: Zehnfaches plus 30 ms, mindestens 100 ms */
+	ms = max(ms * 10 + 30, 100);
 
 	/* sleep during signal transfer time */
 	status = readl(regs + S3C64XX_SPI_STATUS);
@@ -938,6 +940,20 @@ static int s3c64xx_spi_transfer_one(struct spi_controller *host,
 					dev_err(&spi->dev, "RX residue: %d\n", s.residue);
 				}
 			}
+			/*
+			 * Wie Androids Treiber: Register melden und den FIFO auch
+			 * im Fehlerfall leeren. Sonst bleibt je Fehlversuch ein
+			 * Byte im TX-FIFO liegen, bis er überläuft („TX overrun“,
+			 * Touch-Störung vom 2026-11-23).
+			 */
+			dev_err(&spi->dev,
+				"CH_CFG %08x MODE_CFG %08x CS_REG %08x STATUS %08x PACKET_CNT %08x\n",
+				readl(sdd->regs + S3C64XX_SPI_CH_CFG),
+				readl(sdd->regs + S3C64XX_SPI_MODE_CFG),
+				readl(sdd->regs + S3C64XX_SPI_CS_REG),
+				readl(sdd->regs + S3C64XX_SPI_STATUS),
+				readl(sdd->regs + S3C64XX_SPI_PACKET_CNT));
+			s3c64xx_flush_fifo(sdd);
 		} else {
 			s3c64xx_flush_fifo(sdd);
 		}

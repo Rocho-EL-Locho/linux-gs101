@@ -9,6 +9,14 @@
 #include <linux/bitmap.h>
 #include <linux/cpuhotplug.h>
 #include <linux/cpu_pm.h>
+#include <linux/cpuidle.h>
+#include <linux/debugfs.h>
+#include <linux/jump_label.h>
+#include <linux/math64.h>
+#include <linux/mutex.h>
+#include <linux/seq_file.h>
+#include <linux/smp.h>
+#include <linux/timekeeping.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/mfd/core.h>
@@ -25,6 +33,23 @@
 #include <linux/soc/samsung/exynos-pmu.h>
 
 #include "exynos-pmu.h"
+
+/*
+ * Lokal (Pixel 6): CPD im Betrieb, ein Modus je Cluster wie Androids
+ * struct power_mode (exynos-cpupm.c) samt Zählern für die debugfs-Anzeige.
+ */
+struct gs101_cpd_modus {
+	bool ruht;		/* Modus betreten (Android: CPUPM_STATE_IDLE) */
+	u64 seit_ns;		/* Zeitpunkt des Eintritts */
+	u64 eintritte;		/* Android: entry_count */
+	u64 zeit_ns;		/* Android: residency_time */
+	u64 hinweise;		/* Eintritte, bei denen der CPD-Hinweis geschrieben wurde */
+	u64 kurz;		/* Eintritte, die kürzer als die Zielzeit dauerten */
+	u64 versuche;		/* C2-Eintritte eines Kerns, für die geprüft wurde */
+	u64 wach;		/* abgelehnt: ein Kern des Clusters ruht nicht */
+	u64 knapp;		/* abgelehnt: nächster Timer näher als die Zielzeit */
+	u64 letzter;		/* abgelehnt: anderer Kern meldet gerade CPD/SICD */
+};
 
 struct exynos_pmu_context {
 	struct device *dev;
@@ -47,6 +72,14 @@ struct exynos_pmu_context {
 	unsigned long tief_idle;	/* CPUs im C2 (über CPU_PM_ENTER) */
 	int tief_cpd[3];		/* CPU, die für Cluster 1/2 CPD gemeldet hat, sonst -1 */
 	bool tief_sicd;
+	/* Lokal (Pixel 6): CPD im Betrieb und Trockenlauf, geschützt durch cpupm_lock */
+	bool betr_aktiv;		/* Buchführung läuft (Schalter oder Zählung an) */
+	bool betr_zaehlen;		/* Trockenlauf: entscheiden und zählen */
+	unsigned int betr_maske;	/* Bit je Cluster: CPD-Hinweis wirklich schreiben */
+	unsigned long betr_idle;	/* CPUs im C2 (Android: CPUPM_STATE_IDLE je Kern) */
+	ktime_t betr_timer[8];		/* nächster Timer je CPU beim C2-Eintritt */
+	struct gs101_cpd_modus betr[3];	/* Index = Cluster; Cluster 0 bleibt unbenutzt */
+	u64 betr_start_ns, betr_stop_ns;	/* Beginn/Ende der laufenden Zählung */
 };
 
 void __iomem *pmu_base_addr;
@@ -378,6 +411,326 @@ static void gs101_tief_reset(void)
 }
 
 /*
+ * Lokal (Pixel 6): CPD im Betrieb wie Androids exynos-cpupm
+ * (quellen/soc/gs/drivers/soc/google/exynos-cpupm.c, Modi cpd_cl1/cpd_cl2 aus
+ * gs101-cpu.dtsi). Geht ein Kern in C2, prüft er wie entry_allow(), ob sein
+ * Cluster stromlos werden darf: jeder Online-Kern des Clusters ruht, der
+ * nächste Timer jedes dieser Kerne liegt mindestens die Zielzeit entfernt und
+ * kein anderer Kern des Clusters meldet gerade selbst CPD/SICD, während er
+ * noch versorgt ist. Dann schreibt er in sein CPU_INFORM den Hinweis CPD
+ * statt C2 (cal_cluster_disable); den Rest erledigt die ACPM-Firmware. Der
+ * erste aufwachende Kern des Clusters beendet den Modus; sein Hinweis wird in
+ * __gs101_cpu_pmu_online() gelöscht (cal_cluster_enable/cal_cpu_enable).
+ *
+ * gs101_cpd_betrieb: Bit 1 = Cluster 1 (CPU 4–5), Bit 2 = Cluster 2
+ * (CPU 6–7); Cluster 0 nie (bei Android fehlt entry-allowed). Vorgabe 0.
+ * gs101_cpd_zaehlen: Trockenlauf – dieselbe Entscheidung, aber ohne Hinweis;
+ * Zähler und Zeiten in debugfs gs101-cpupm/time_in_state.
+ *
+ * Ist beides aus, bleibt der Leerlaufpfad bis auf einen statischen Zweig wie
+ * zuvor. Im Systemschlaf wird nichts entschieden (Android: system_suspended);
+ * in der s2idle-Schleife gilt allein gs101_tief (oben). SICD im Betrieb gibt
+ * es hier nicht: dafür fehlen die idle-ip-Prüfungen.
+ *
+ * Abweichungen von Android: Der Abbruch-Merker der EL3-Seite wird nicht
+ * gelesen, cancel_count bleibt 0 und abgebrochene Eintritte zählen mit ihrer
+ * Dauer; der Scheduler-Rückruf set_cluster_enabled_cb hat kein Gegenstück.
+ */
+#define GS101_CPD_ZIELZEIT_US	10000			/* Android: target-residency */
+#define GS101_CPD_ERLAUBT	(BIT(1) | BIT(2))	/* Android: entry-allowed */
+
+static DEFINE_STATIC_KEY_FALSE(gs101_betrieb_key);
+static DEFINE_MUTEX(gs101_betrieb_mutex);	/* Schalter, Zählung, statischer Zweig */
+static bool gs101_betrieb_bereit;
+static unsigned int gs101_cpd_betrieb;
+static bool gs101_cpd_zaehlen;
+static unsigned int gs101_cpd_zielzeit_us = GS101_CPD_ZIELZEIT_US;
+module_param(gs101_cpd_zielzeit_us, uint, 0644);
+MODULE_PARM_DESC(gs101_cpd_zielzeit_us,
+		 "gs101 CPD im Betrieb: Zielzeit in µs (Android: target-residency, 10000)");
+
+/* Android pmucal_is_lastcore_detecting(): Hinweis CPD/SICD und Kern noch versorgt */
+static bool gs101_letzter_kern_meldet(unsigned int cpu)
+{
+	static const unsigned int basis[] = {
+		GS101_CLUSTER0_OFFSET, GS101_CLUSTER1_OFFSET, GS101_CLUSTER2_OFFSET,
+	};
+	static const unsigned int erster[] = { 0, 4, 6 };
+	int cl = gs101_cluster(cpu);
+	u32 hinweis = 0, status = 0;
+
+	regmap_read(pmu_context->pmureg, GS101_CPU_INFORM(cpu), &hinweis);
+	regmap_read(pmu_context->pmureg,
+		    GS101_CLUSTER_CPU_STATUS(basis[cl], cpu - erster[cl]), &status);
+	if (!(status & BIT(0)))
+		return false;
+
+	return hinweis == CPU_INFORM_CPD || hinweis == CPU_INFORM_SICD;
+}
+
+/* Modus verlassen und Dauer buchen (Android: cpupm_profile_end, set_state_busy) */
+static void gs101_betrieb_modus_ende(struct gs101_cpd_modus *m)
+	__must_hold(&pmu_context->cpupm_lock)
+{
+	u64 dauer = ktime_get_mono_fast_ns() - m->seit_ns;
+
+	m->ruht = false;
+	m->zeit_ns += dauer;
+	if (dauer < (u64)READ_ONCE(gs101_cpd_zielzeit_us) * NSEC_PER_USEC)
+		m->kurz++;
+}
+
+/*
+ * CPU_PM_ENTER außerhalb des Systemschlafs, nach dem C2-Hinweis; IRQs aus,
+ * cpupm_lock gehalten. Entspricht exynos_cpupm_enter() ab set_state_idle().
+ */
+static void gs101_betrieb_enter(unsigned int cpu)
+	__must_hold(&pmu_context->cpupm_lock)
+{
+	struct exynos_pmu_context *c = pmu_context;
+	struct cpuidle_device *dev = cpuidle_get_device();
+	s64 ziel = READ_ONCE(gs101_cpd_zielzeit_us);
+	int cl = gs101_cluster(cpu);
+	struct gs101_cpd_modus *m = &c->betr[cl];
+	unsigned long kerne;
+	unsigned int i;
+	ktime_t jetzt;
+
+	/* Der statische Zweig kann dem Abschalten kurz nachlaufen */
+	if (!c->betr_aktiv)
+		return;
+
+	/*
+	 * Android kopiert dev->next_hrtimer im Vendor-Hook beim Leerlaufeintritt;
+	 * cpuidle_enter() setzt das Feld vor dem Eintritt und danach auf 0. Ohne
+	 * cpuidle-Gerät gilt 0 = Timer sofort fällig = kein CPD.
+	 */
+	c->betr_timer[cpu] = dev ? READ_ONCE(dev->next_hrtimer) : 0;
+	__set_bit(cpu, &c->betr_idle);
+
+	/* entry_allow(): Modus gesperrt bzw. Kern nicht in entry-allowed */
+	if (!(BIT(cl) & GS101_CPD_ERLAUBT))
+		return;
+	if (!(c->betr_maske & BIT(cl)) && !c->betr_zaehlen)
+		return;
+	m->versuche++;
+
+	/* cpus_busy(): jeder Online-Kern des Clusters ruht ... */
+	kerne = cpumask_bits(cpu_online_mask)[0] & gs101_cluster_maske(cl);
+	if (kerne & ~c->betr_idle) {
+		m->wach++;
+		return;
+	}
+	/* ... und sein nächster Timer liegt mindestens die Zielzeit entfernt */
+	jetzt = ktime_get();
+	for_each_set_bit(i, &kerne, 8) {
+		if (ktime_to_us(ktime_sub(c->betr_timer[i], jetzt)) < ziel) {
+			m->knapp++;
+			return;
+		}
+	}
+
+	/* cpus_last_core_detecting() */
+	for_each_set_bit(i, &kerne, 8) {
+		if (i != cpu && gs101_letzter_kern_meldet(i)) {
+			m->letzter++;
+			return;
+		}
+	}
+
+	/* enter_power_mode(): cal_cluster_disable() = Hinweis CPD im eigenen CPU_INFORM */
+	if (c->betr_maske & BIT(cl)) {
+		regmap_write(c->pmureg, GS101_CPU_INFORM(smp_processor_id()), CPU_INFORM_CPD);
+		m->hinweise++;
+	}
+	/*
+	 * Schon betreten heißt: ein Kern kam per Hotplug dazu, ohne dass einer
+	 * aufgewacht ist. Android zählt dann neu; hier vorher die Dauer buchen.
+	 */
+	if (m->ruht)
+		gs101_betrieb_modus_ende(m);
+	m->ruht = true;
+	m->seit_ns = ktime_get_mono_fast_ns();
+	m->eintritte++;
+}
+
+/*
+ * CPU_PM_EXIT, vor dem Löschen des Hinweises; IRQs aus, cpupm_lock gehalten.
+ * Entspricht exynos_cpupm_exit(): der erste aufwachende Kern beendet den Modus.
+ */
+static void gs101_betrieb_exit(unsigned int cpu)
+	__must_hold(&pmu_context->cpupm_lock)
+{
+	struct exynos_pmu_context *c = pmu_context;
+	struct gs101_cpd_modus *m = &c->betr[gs101_cluster(cpu)];
+
+	if (m->ruht)
+		gs101_betrieb_modus_ende(m);
+	__clear_bit(cpu, &c->betr_idle);
+}
+
+static void gs101_betrieb_nichts(void *unbenutzt)
+{
+}
+
+/*
+ * Schalter und Zählung übernehmen. Die Buchführung beginnt bei jedem
+ * Einschalten leer: Kerne, die gerade ruhen, gelten bis zu ihrem nächsten
+ * C2-Eintritt als wach. Danach wie Androids __disable_power_mode() und
+ * __enable_power_mode() die Kerne der Cluster 1/2 wecken, damit ein
+ * betretener Modus verlassen ist, wenn der Aufruf zurückkehrt.
+ */
+static void gs101_betrieb_anwenden(void)
+{
+	struct exynos_pmu_context *c = pmu_context;
+	bool an = gs101_cpd_betrieb || gs101_cpd_zaehlen;
+	unsigned int cpu, cl;
+	unsigned long flags;
+	bool war;
+
+	lockdep_assert_held(&gs101_betrieb_mutex);
+	if (!gs101_betrieb_bereit)
+		return;
+
+	raw_spin_lock_irqsave(&c->cpupm_lock, flags);
+	war = c->betr_aktiv;
+	if (an != war) {
+		c->betr_idle = 0;
+		if (an) {
+			memset(c->betr, 0, sizeof(c->betr));
+			c->betr_start_ns = ktime_get_mono_fast_ns();
+		} else {
+			for (cl = 0; cl < ARRAY_SIZE(c->betr); cl++)
+				if (c->betr[cl].ruht)
+					gs101_betrieb_modus_ende(&c->betr[cl]);
+			c->betr_stop_ns = ktime_get_mono_fast_ns();
+		}
+	}
+	c->betr_maske = gs101_cpd_betrieb;
+	c->betr_zaehlen = gs101_cpd_zaehlen;
+	c->betr_aktiv = an;
+	raw_spin_unlock_irqrestore(&c->cpupm_lock, flags);
+
+	if (an && !war)
+		static_branch_enable(&gs101_betrieb_key);
+	else if (!an && war)
+		static_branch_disable(&gs101_betrieb_key);
+
+	for_each_online_cpu(cpu)
+		if (gs101_cluster(cpu))
+			smp_call_function_single(cpu, gs101_betrieb_nichts, NULL, 1);
+}
+
+static int gs101_cpd_betrieb_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int maske;
+	int ret;
+
+	ret = kstrtouint(val, 0, &maske);
+	if (ret)
+		return ret;
+	if (maske & ~GS101_CPD_ERLAUBT)
+		return -EINVAL;
+
+	mutex_lock(&gs101_betrieb_mutex);
+	gs101_cpd_betrieb = maske;
+	gs101_betrieb_anwenden();
+	mutex_unlock(&gs101_betrieb_mutex);
+
+	return 0;
+}
+
+static const struct kernel_param_ops gs101_cpd_betrieb_ops = {
+	.set = gs101_cpd_betrieb_set,
+	.get = param_get_uint,
+};
+module_param_cb(gs101_cpd_betrieb, &gs101_cpd_betrieb_ops, &gs101_cpd_betrieb, 0644);
+MODULE_PARM_DESC(gs101_cpd_betrieb,
+		 "gs101 CPD im Betrieb wie Android: Bit 1 = Cluster 1 (CPU 4–5), Bit 2 = Cluster 2 (CPU 6–7)");
+
+static int gs101_cpd_zaehlen_set(const char *val, const struct kernel_param *kp)
+{
+	bool an;
+	int ret;
+
+	ret = kstrtobool(val, &an);
+	if (ret)
+		return ret;
+
+	mutex_lock(&gs101_betrieb_mutex);
+	gs101_cpd_zaehlen = an;
+	gs101_betrieb_anwenden();
+	mutex_unlock(&gs101_betrieb_mutex);
+
+	return 0;
+}
+
+static const struct kernel_param_ops gs101_cpd_zaehlen_ops = {
+	.set = gs101_cpd_zaehlen_set,
+	.get = param_get_bool,
+};
+module_param_cb(gs101_cpd_zaehlen, &gs101_cpd_zaehlen_ops, &gs101_cpd_zaehlen, 0644);
+MODULE_PARM_DESC(gs101_cpd_zaehlen,
+		 "gs101 CPD im Betrieb: Trockenlauf, nur zählen (debugfs gs101-cpupm/time_in_state)");
+
+/* debugfs gs101-cpupm/time_in_state: Kopf und Moduszeilen im Format Androids */
+static int gs101_cpupm_show(struct seq_file *s, void *unbenutzt)
+{
+	struct exynos_pmu_context *c = pmu_context;
+	struct gs101_cpd_modus m[ARRAY_SIZE(c->betr)];
+	unsigned int maske, cl;
+	unsigned long flags;
+	bool aktiv, zaehlen;
+	u64 gesamt;
+
+	raw_spin_lock_irqsave(&c->cpupm_lock, flags);
+	memcpy(m, c->betr, sizeof(m));
+	aktiv = c->betr_aktiv;
+	zaehlen = c->betr_zaehlen;
+	maske = c->betr_maske;
+	gesamt = (aktiv ? ktime_get_mono_fast_ns() : c->betr_stop_ns) - c->betr_start_ns;
+	raw_spin_unlock_irqrestore(&c->cpupm_lock, flags);
+
+	gesamt = div_u64(gesamt, NSEC_PER_USEC);
+	seq_puts(s, "format : [mode] [entry_count] [cancel_count] [time] [(ratio)]\n\n");
+	for (cl = 1; cl < ARRAY_SIZE(m); cl++)
+		seq_printf(s, "cpd_cl%u %llu 0 %llu (%llu%%)\n", cl, m[cl].eintritte,
+			   div_u64(m[cl].zeit_ns, NSEC_PER_USEC),
+			   div64_u64(div_u64(m[cl].zeit_ns, NSEC_PER_USEC) * 100,
+				     max(gesamt, 1ULL)));
+	seq_printf(s, "\n(total %lluus)\n\n", gesamt);
+
+	seq_printf(s, "gs101_cpd_betrieb %#x, gs101_cpd_zaehlen %d, Zielzeit %u us, Zählung %s\n",
+		   maske, zaehlen, READ_ONCE(gs101_cpd_zielzeit_us),
+		   aktiv ? "läuft" : "steht");
+	for (cl = 1; cl < ARRAY_SIZE(m); cl++) {
+		u32 status = 0;
+
+		/* Android cal_cluster_status(): Bit 0 = Cluster versorgt */
+		regmap_read(c->pmureg, GS101_CLUSTER_NONCPU_STATUS(cl), &status);
+		seq_printf(s,
+			   "cpd_cl%u: versuche %llu, kern_wach %llu, timer_knapp %llu, letzter_kern %llu, eintritte %llu, mit_hinweis %llu, kuerzer_als_ziel %llu, noncpu_status %#x\n",
+			   cl, m[cl].versuche, m[cl].wach, m[cl].knapp, m[cl].letzter,
+			   m[cl].eintritte, m[cl].hinweise, m[cl].kurz, status);
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(gs101_cpupm);
+
+static void gs101_betrieb_init(void)
+{
+	debugfs_create_file("time_in_state", 0400, debugfs_create_dir("gs101-cpupm", NULL),
+			    NULL, &gs101_cpupm_fops);
+
+	/* Schalter von der Kernel-Zeile übernehmen */
+	mutex_lock(&gs101_betrieb_mutex);
+	gs101_betrieb_bereit = true;
+	gs101_betrieb_anwenden();
+	mutex_unlock(&gs101_betrieb_mutex);
+}
+
+/*
  * __gs101_cpu_pmu_ prefix functions are common code shared by CPU PM notifiers
  * (CPUIdle) and CPU hotplug callbacks. Functions should be called with IRQs
  * disabled and cpupm_lock held.
@@ -420,6 +773,8 @@ static int gs101_cpu_pmu_online(void)
 	cpu = smp_processor_id();
 	if (pmu_context->in_s2idle)
 		gs101_tief_exit(cpu);
+	if (static_branch_unlikely(&gs101_betrieb_key))
+		gs101_betrieb_exit(cpu);
 	__gs101_cpu_pmu_online(cpu);
 	raw_spin_unlock(&pmu_context->cpupm_lock);
 
@@ -507,6 +862,13 @@ static int gs101_cpu_pmu_offline(void)
 	 */
 	if (pmu_context->in_s2idle && gs101_tief && idle_should_enter_s2idle())
 		gs101_tief_enter(cpu);
+	/*
+	 * CPD im Betrieb bzw. Trockenlauf wie Androids exynos-cpupm. Nicht von
+	 * unserem suspend_noirq bis zu unserem resume_noirq (Android:
+	 * system_suspended); dort gilt allein der Weg oben.
+	 */
+	if (static_branch_unlikely(&gs101_betrieb_key) && !pmu_context->in_s2idle)
+		gs101_betrieb_enter(cpu);
 	raw_spin_unlock(&pmu_context->cpupm_lock);
 
 	return NOTIFY_OK;
@@ -548,6 +910,19 @@ static int gs101_cpu_pm_notify_callback(struct notifier_block *self,
 
 	case CPU_PM_EXIT:
 		return gs101_cpu_pmu_online();
+
+	case CPU_PM_ENTER_FAILED:
+		/*
+		 * Lokal (Pixel 6): Ein späterer Notifier hat den Eintritt
+		 * abgelehnt, der Kern bleibt wach. Mit CPD im Betrieb bzw.
+		 * Trockenlauf darf er nicht als ruhend gebucht bleiben (ein
+		 * Geschwisterkern meldete sonst CPD neben einem laufenden
+		 * Kern) – dann Buchführung und Hinweis wie beim Aufwachen
+		 * zurücknehmen. Ohne den Schalter bleibt es beim alten Stand.
+		 */
+		if (static_branch_unlikely(&gs101_betrieb_key))
+			return gs101_cpu_pmu_online();
+		break;
 	}
 
 	return NOTIFY_OK;
@@ -658,9 +1033,11 @@ static int setup_cpuhp_and_cpuidle(struct device *dev)
 		goto clean_cpuhp_states;
 
 	ret = register_reboot_notifier(&exynos_cpupm_reboot_nb);
-	if (!ret)
+	if (!ret) {
 		/* Success */
+		gs101_betrieb_init();
 		return ret;
+	}
 
 	cpu_pm_unregister_notifier(&gs101_cpu_pm_notifier);
 

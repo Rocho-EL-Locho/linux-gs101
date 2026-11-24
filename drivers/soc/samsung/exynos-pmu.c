@@ -497,7 +497,15 @@ static int gs101_cpu_pmu_offline(void)
 		gs101_eintritt_zahl++;
 		gs101_eintritt_maske |= BIT(cpu);
 	}
-	if (pmu_context->in_s2idle && gs101_tief)
+	/*
+	 * CPD/SICD nur in der s2idle-Schleife selbst (s2idle_state == ENTER).
+	 * in_s2idle steht von unserem suspend_noirq bis zu unserem
+	 * resume_noirq; davor und danach laufen die noirq-Rückrufe anderer
+	 * Geräte. Ruhten dabei kurz alle Kerne, ging die Firmware noch einmal
+	 * in SICD, nachdem z. B. USI schon wieder eingerichtet war. Android
+	 * sperrt SICD dort über idle-ip (exynos-cpupm).
+	 */
+	if (pmu_context->in_s2idle && gs101_tief && idle_should_enter_s2idle())
 		gs101_tief_enter(cpu);
 	raw_spin_unlock(&pmu_context->cpupm_lock);
 

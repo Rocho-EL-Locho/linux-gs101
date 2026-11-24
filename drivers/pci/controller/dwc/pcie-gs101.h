@@ -72,6 +72,7 @@ struct gs101_pcie {
 
 	/* Diagnose */
 	unsigned int bringups;		/* Link-Aufbauten */
+	unsigned int phydowns;		/* resumed_phydown nach dem Systemschlaf */
 	unsigned int failed_tries;	/* gescheiterte Versuche insgesamt */
 	unsigned int tries_last;	/* Versuche beim letzten Aufbau */
 	unsigned int link_downs;

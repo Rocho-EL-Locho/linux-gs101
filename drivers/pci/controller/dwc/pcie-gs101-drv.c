@@ -648,6 +648,7 @@ static int gs101_pcie_status_show(struct seq_file *s, void *data)
 		seq_printf(s, "LTSSM          0x%02x %s\n", ltssm, gs101_pcie_ltssm_name(ltssm));
 	}
 	seq_printf(s, "Link-Aufbauten %u\n", p->bringups);
+	seq_printf(s, "PHY-Aus nach Schlaf %u\n", p->phydowns);
 	seq_printf(s, "Versuche zuletzt %u, gescheitert insgesamt %u\n",
 		   p->tries_last, p->failed_tries);
 	seq_printf(s, "letzter Versuch LTSSM 0x%02x %s, Gen%u\n", p->last_ltssm,
@@ -826,6 +827,56 @@ static const struct of_device_id gs101_pcie_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, gs101_pcie_of_match);
 
+/*
+ * Android exynos_pcie_rc_suspend_noirq: mit Link aus die PHY isolieren. Bei
+ * uns nach gs101_pcie_power_off() schon so; nach resumed_phydown steht sie wie
+ * bei Android auf Bypass und wird hier wieder isoliert. Ein Link, der noch
+ * oben ist (kein Abonnent hat ihn abgeschaltet), bleibt wie bei Android
+ * unberührt.
+ */
+static int gs101_pcie_suspend_noirq(struct device *dev)
+{
+	struct gs101_pcie *p = dev_get_drvdata(dev);
+
+	if (READ_ONCE(p->state) != GS101_PCIE_AN && !p->powered)
+		regmap_update_bits(p->pmu, p->pmu_off, PMU_PHY_BYPASS, 0);
+	return 0;
+}
+
+/*
+ * Android exynos_pcie_rc_resumed_phydown (resume_noirq bei Link aus): nach dem
+ * Systemschlaf steht die PHY im Reset-Zustand des Blocks, nicht im
+ * abgeschalteten. Takte an, Interrupt-Freigaben 0, Bypass, OSCCLK-Gating aus,
+ * CAL phy_all_pwrdn, Takte aus. Bypass und Gating bleiben wie bei Android so
+ * stehen, bis der Link aufgebaut oder das System wieder schlafen gelegt wird.
+ * TCXO_BUF_CTRL (PMU 0x3C10) prüft Android hier nur; der Wert stimmt
+ * (0xf0f, gelesen 2026-11-24).
+ */
+static int gs101_pcie_resume_noirq(struct device *dev)
+{
+	struct gs101_pcie *p = dev_get_drvdata(dev);
+
+	if (READ_ONCE(p->state) == GS101_PCIE_AN || p->powered)
+		return 0;
+	if (clk_bulk_prepare_enable(p->num_clks, p->clks)) {
+		dev_warn(dev, "resumed_phydown: Takte nicht an\n");
+		return 0;
+	}
+	elbi_w(p, ELBI_IRQ0_EN, 0);
+	elbi_w(p, ELBI_IRQ1_EN, 0);
+	elbi_w(p, ELBI_IRQ2_EN, 0);
+	regmap_update_bits(p->pmu, p->pmu_off, PMU_PHY_BYPASS, PMU_PHY_BYPASS);
+	gs101_pcie_osc_gating(p, false);
+	gs101_pcie_seq_run(p->base, &gs101_pcie_phy_pwrdn);
+	clk_bulk_disable_unprepare(p->num_clks, p->clks);
+	p->phydowns++;
+	return 0;
+}
+
+static const struct dev_pm_ops gs101_pcie_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(gs101_pcie_suspend_noirq, gs101_pcie_resume_noirq)
+};
+
 static struct platform_driver gs101_pcie_driver = {
 	.probe = gs101_pcie_probe,
 	.remove = gs101_pcie_remove,
@@ -833,6 +884,7 @@ static struct platform_driver gs101_pcie_driver = {
 	.driver = {
 		.name = "gs101-pcie",
 		.of_match_table = gs101_pcie_of_match,
+		.pm = pm_sleep_ptr(&gs101_pcie_pm_ops),
 	},
 };
 module_platform_driver(gs101_pcie_driver);

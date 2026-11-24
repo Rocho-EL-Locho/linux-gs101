@@ -287,8 +287,6 @@ static int gs101_pcie_core_up(struct gs101_pcie *p)
 	v = elbi_r(p, ELBI_APP_REQ_EXIT_L1_MODE);
 	elbi_w(p, ELBI_APP_REQ_EXIT_L1_MODE, v | APP_REQ_EXIT_L1_MODE | L1_REQ_NAK_CONTROL_MASTER);
 	elbi_w(p, ELBI_LINKDOWN_RST_CTRL_SEL, LINKDOWN_RST_MANUAL);
-	/* Android: über den Link-Aufbau gesetzt, danach gelöscht (start_link) */
-	elbi_w(p, ELBI_APP_XFER_PENDING, 1);
 	elbi_w(p, ELBI_QCH_SEL, elbi_r(p, ELBI_QCH_SEL) & ~QCH_GATING_ALL);
 	elbi_w(p, ELBI_MSTR_PEND_SEL_NAK, NACK_ENABLE);
 	elbi_w(p, ELBI_DBI_L1_EXIT_DISABLE, DBI_L1_EXIT_DISABLE);
@@ -376,13 +374,11 @@ static int gs101_pcie_start_link(struct dw_pcie *pci)
 			p->bringups++;
 			dev_info(p->dev, "Link oben: Gen%u nach %u Versuch(en), PLL %d CDR %d OC %d\n",
 				 speed, tries, p->pll, p->cdr, p->oc);
-			elbi_w(p, ELBI_APP_XFER_PENDING, 0);
 			return 0;
 		case GS101_PCIE_NEXT_GIVE_UP:
 			p->tries_last = tries;
 			dev_err(p->dev, "kein Link nach %u Versuchen (LTSSM 0x%02x %s)\n",
 				tries, ltssm, gs101_pcie_ltssm_name(ltssm));
-			elbi_w(p, ELBI_APP_XFER_PENDING, 0);
 			return -ETIMEDOUT;
 		case GS101_PCIE_NEXT_RETRY:
 			break;
@@ -570,25 +566,11 @@ static int gs101_pcie_msi_init(struct dw_pcie_rp *pp)
 	return 0;
 }
 
-/*
- * Android exynos_pcie_rc_rd_other_conf: APP_XFER_PENDING um jeden Lesezugriff auf
- * die Konfiguration des Endgeräts. Ohne das Bit trifft ein Zugriff den Link im
- * L1.2-Eintritt (L1sub WAIT4_CLKREQ): er liefert 0xffffffff, der Link bleibt
- * hängen (r249, 2026-11-24). Aufrufer halten pci_lock, also keine Verschachtelung.
- */
-static void gs101_pcie_child_cfg_read(struct dw_pcie_rp *pp, bool begin)
-{
-	struct gs101_pcie *p = to_gs101_pcie(to_dw_pcie_from_pp(pp));
-
-	elbi_w(p, ELBI_APP_XFER_PENDING, begin);
-}
-
 static const struct dw_pcie_host_ops gs101_pcie_host_ops = {
 	.init = gs101_pcie_host_init,
 	.deinit = gs101_pcie_host_deinit,
 	.post_init = gs101_pcie_host_post_init,
 	.msi_init = gs101_pcie_msi_init,
-	.child_cfg_read = gs101_pcie_child_cfg_read,
 };
 
 static const struct dw_pcie_ops gs101_pcie_dw_ops = {

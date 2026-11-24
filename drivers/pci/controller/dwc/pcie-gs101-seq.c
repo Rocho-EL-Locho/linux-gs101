@@ -75,7 +75,7 @@ const char *gs101_pcie_ltssm_name(u32 ltssm)
 bool gs101_pcie_ltssm_up(u32 ltssm)
 {
 	ltssm &= GS101_LTSSM_MASK;
-	return ltssm >= GS101_LTSSM_L0 && ltssm <= GS101_LTSSM_L1_IDLE;
+	return ltssm >= GS101_LTSSM_RCVRY_LOCK && ltssm <= GS101_LTSSM_L1_IDLE;
 }
 
 enum gs101_pcie_next gs101_pcie_next_step(u32 ltssm, u32 speed, u32 max_speed,

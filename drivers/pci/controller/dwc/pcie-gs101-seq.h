@@ -84,7 +84,12 @@ int gs101_pcie_seq_run(void __iomem *const base[GS101_PCIE_RG_COUNT],
 #define GS101_LTSSM_L1_IDLE	0x14
 
 const char *gs101_pcie_ltssm_name(u32 ltssm);
-bool gs101_pcie_ltssm_up(u32 ltssm);		/* L0 … L1_IDLE */
+/*
+ * Android exynos_pcie_rc_link_up: RCVRY_LOCK … L1_IDLE. Recovery zählt als „oben“ –
+ * sonst beantwortet der DWC-Kern Konfigzugriffe während eines L1-Ausstiegs mit
+ * 0xffffffff, und bcmdhd hält den Link für tot (r249/r250, 2026-11-24).
+ */
+bool gs101_pcie_ltssm_up(u32 ltssm);
 
 /* Wiederholungen beim Link-Aufbau (Android: try_cnt < 10) */
 #define GS101_PCIE_MAX_TRIES	10

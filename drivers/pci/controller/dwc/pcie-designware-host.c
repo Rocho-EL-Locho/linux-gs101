@@ -775,11 +775,7 @@ static int dw_pcie_rd_other_conf(struct pci_bus *bus, unsigned int devfn,
 	struct dw_pcie_ob_atu_cfg atu = { 0 };
 	int ret;
 
-	if (pp->ops && pp->ops->child_cfg_read)
-		pp->ops->child_cfg_read(pp, true);
 	ret = pci_generic_config_read(bus, devfn, where, size, val);
-	if (pp->ops && pp->ops->child_cfg_read)
-		pp->ops->child_cfg_read(pp, false);
 	if (ret != PCIBIOS_SUCCESSFUL)
 		return ret;
 

@@ -94,7 +94,6 @@ struct gs101_pcie {
 
 /* ELBI-Register, die beide Dateien brauchen (Android pcie-exynos-rc.h) */
 #define ELBI_APP_REQ_EXIT_L1		0x06c
-#define ELBI_APP_XFER_PENDING		0x074	/* 1 = Übertragung steht an: kein L1 bzw. L1 verlassen */
 #define ELBI_RDLH_LINKUP		0x2c8
 #define ELBI_APP_REQ_EXIT_L1_MODE	0x3bc
 #define  APP_REQ_EXIT_L1_MODE		BIT(0)	/* 1 = Hardware-Modus */

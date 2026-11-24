@@ -219,7 +219,9 @@ static void gs101_pcie_test_ltssm(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, gs101_pcie_ltssm_name(0x00), "DETECT_QUIET");
 	KUNIT_EXPECT_STREQ(test, gs101_pcie_ltssm_name(0x1f), "HOT_RESET");
 	KUNIT_EXPECT_STREQ(test, gs101_pcie_ltssm_name(0x3f), "?");
-	KUNIT_EXPECT_FALSE(test, gs101_pcie_ltssm_up(0x10));
+	KUNIT_EXPECT_FALSE(test, gs101_pcie_ltssm_up(0x0c));
+	KUNIT_EXPECT_TRUE(test, gs101_pcie_ltssm_up(0x0d));
+	KUNIT_EXPECT_TRUE(test, gs101_pcie_ltssm_up(0x10));
 	KUNIT_EXPECT_TRUE(test, gs101_pcie_ltssm_up(0x11));
 	KUNIT_EXPECT_TRUE(test, gs101_pcie_ltssm_up(0x14));
 	KUNIT_EXPECT_FALSE(test, gs101_pcie_ltssm_up(0x15));

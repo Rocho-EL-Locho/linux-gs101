@@ -17,6 +17,7 @@
 #include <linux/platform_data/spi-s3c64xx.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/soc/samsung/exynos-usi.h>
 #include <linux/spi/spi.h>
 #include <linux/types.h>
 
@@ -1510,6 +1511,17 @@ static int s3c64xx_spi_runtime_resume(struct device *dev)
 	ret = clk_prepare_enable(sdd->clk);
 	if (ret != 0)
 		goto err_disable_src_clk;
+
+	/*
+	 * Wie Androids Treiber (exynos_usi_init vor hwinit): hängt der
+	 * Controller an einem USI-Block, SW_CONF setzen und den USI-Reset
+	 * lösen. Sonst geschieht das nur einmal je Systemschlaf; steht der
+	 * Block danach wieder im Reset, schiebt der Controller nichts mehr
+	 * (Touch-Störung 2026-11-23). Ohne USI-Elter: -ENODEV, ohne Wirkung.
+	 */
+	ret = exynos_usi_reconfigure(dev->parent);
+	if (ret && ret != -ENODEV)
+		dev_warn(dev, "USI neu einrichten: %d\n", ret);
 
 	s3c64xx_spi_hwinit(sdd);
 

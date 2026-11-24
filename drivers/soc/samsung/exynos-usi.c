@@ -14,6 +14,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/soc/samsung/exynos-usi.h>
 
 #include <dt-bindings/soc/samsung,exynos-usi.h>
 
@@ -349,6 +350,27 @@ static struct platform_driver exynos_usi_driver = {
 	.probe = exynos_usi_probe,
 };
 module_platform_driver(exynos_usi_driver);
+
+/**
+ * exynos_usi_reconfigure - USI-Block eines Protokollgeräts neu einrichten
+ * @dev: USI-Gerät (Elter des SPI-/I2C-/UART-Knotens)
+ *
+ * Androids Protokolltreiber setzen SW_CONF und lösen den USI-Reset bei jedem
+ * Runtime-Resume (spi-s3c64xx: exynos_usi_init), nicht nur nach dem
+ * Systemschlaf. Rückgabe -ENODEV, wenn @dev kein gebundenes USI-Gerät ist.
+ */
+int exynos_usi_reconfigure(struct device *dev)
+{
+	struct exynos_usi *usi;
+
+	if (!dev || dev->driver != &exynos_usi_driver.driver)
+		return -ENODEV;
+	usi = dev_get_drvdata(dev);
+	if (!usi)
+		return -ENODEV;
+	return exynos_usi_configure(usi);
+}
+EXPORT_SYMBOL_GPL(exynos_usi_reconfigure);
 
 MODULE_DESCRIPTION("Samsung USI driver");
 MODULE_AUTHOR("Sam Protsenko <semen.protsenko@linaro.org>");

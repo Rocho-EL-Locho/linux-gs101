@@ -440,6 +440,8 @@ struct dw_pcie_host_ops {
 	void (*post_init)(struct dw_pcie_rp *pp);
 	int (*msi_init)(struct dw_pcie_rp *pp);
 	void (*pme_turn_off)(struct dw_pcie_rp *pp);
+	/* gs101: Klammer um Konfig-Lesezugriffe auf das Endgerät (Android: APP_XFER_PENDING) */
+	void (*child_cfg_read)(struct dw_pcie_rp *pp, bool begin);
 };
 
 struct dw_pcie_rp {

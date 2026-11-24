@@ -149,6 +149,9 @@ struct s3c64xx_spi_dma_data {
  *               length and position.
  * @tx_st_done: Bit offset of TX_DONE bit in SPI_STATUS regiter.
  * @clk_div: Internal clock divider
+ * @android_pm: Lokal (gs101): Runtime-PM wie Androids Treiber – für Controller
+ *	ohne Energiedomäne Autosuspend aus "spi-clkoff-time" (Vorgabe 0 ms)
+ *	und im System-Resume USI und Controller unbedingt neu einrichten.
  * @quirks: Bitmask of known quirks
  * @high_speed: True, if the controller supports HIGH_SPEED_EN bit.
  * @clk_from_cmu: True, if the controller does not include a clock mux and
@@ -174,6 +177,7 @@ struct s3c64xx_spi_port_config {
 	bool	high_speed;
 	bool	clk_from_cmu;
 	bool	clk_ioclk;
+	bool	android_pm;
 	bool	has_loopback;
 	bool	use_32bit_io;
 };
@@ -1280,8 +1284,20 @@ static void s3c64xx_spi_set_fifomask(struct s3c64xx_spi_driver_data *sdd)
 			S3C64XX_SPI_ST_TX_FIFO_LVL_SHIFT;
 }
 
+/*
+ * Androids Unterscheidung „sci->domain == NO_POWER_DOMAIN“, beschränkt auf
+ * gs101; alle anderen SoCs bleiben unverändert.
+ */
+static bool s3c64xx_spi_android_pm(struct device *dev,
+				   struct s3c64xx_spi_driver_data *sdd)
+{
+	return sdd->port_conf->android_pm &&
+	       !of_property_present(dev->of_node, "power-domains");
+}
+
 static int s3c64xx_spi_probe(struct platform_device *pdev)
 {
+	u32 autosuspend_ms = 0;
 	struct resource	*mem_res;
 	struct s3c64xx_spi_driver_data *sdd;
 	struct s3c64xx_spi_info *sci = dev_get_platdata(&pdev->dev);
@@ -1382,7 +1398,20 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
 					     "Unable to acquire 'ioclk'\n");
 	}
 
-	pm_runtime_set_autosuspend_delay(&pdev->dev, AUTOSUSPEND_TIMEOUT);
+	/*
+	 * Wie Androids Treiber (spi_clkoff_time): Ein gs101-Controller ohne
+	 * Energiedomäne wird nach jeder Nachricht sofort suspendiert, die
+	 * nächste Nachricht richtet USI und Controller im Runtime-Resume neu
+	 * ein. Mit 2000 ms lief der Runtime-Resume nie, solange ein Gerät
+	 * öfter als alle 2 s übertrug – eine Störung blieb dann bis zum
+	 * nächsten Systemschlaf bestehen (Touch, 2026-11-23).
+	 */
+	if (s3c64xx_spi_android_pm(&pdev->dev, sdd))
+		of_property_read_u32(pdev->dev.of_node, "spi-clkoff-time",
+				     &autosuspend_ms);
+	else
+		autosuspend_ms = AUTOSUSPEND_TIMEOUT;
+	pm_runtime_set_autosuspend_delay(&pdev->dev, autosuspend_ms);
 	pm_runtime_use_autosuspend(&pdev->dev);
 	pm_runtime_set_active(&pdev->dev);
 	pm_runtime_enable(&pdev->dev);
@@ -1445,6 +1474,29 @@ static void s3c64xx_spi_remove(struct platform_device *pdev)
 	pm_runtime_set_suspended(&pdev->dev);
 }
 
+/*
+ * Wie Androids Treiber (exynos_usi_init vor hwinit): hängt der Controller an
+ * einem USI-Block, SW_CONF setzen und den USI-Reset lösen. Sonst geschieht
+ * das nur einmal je Systemschlaf; steht der Block danach wieder im Reset,
+ * schiebt der Controller nichts mehr (Touch-Störung 2026-11-23). Ohne
+ * USI-Elter: -ENODEV, ohne Wirkung. Die Takte müssen laufen.
+ */
+static void s3c64xx_spi_neu_einrichten(struct device *dev,
+				       struct s3c64xx_spi_driver_data *sdd)
+{
+	int ret;
+
+	ret = exynos_usi_reconfigure(dev->parent);
+	if (ret && ret != -ENODEV)
+		dev_warn(dev, "USI neu einrichten: %d\n", ret);
+
+	s3c64xx_spi_hwinit(sdd);
+
+	writel(S3C64XX_SPI_INT_RX_OVERRUN_EN | S3C64XX_SPI_INT_RX_UNDERRUN_EN |
+	       S3C64XX_SPI_INT_TX_OVERRUN_EN | S3C64XX_SPI_INT_TX_UNDERRUN_EN,
+	       sdd->regs + S3C64XX_SPI_INT_EN);
+}
+
 static int s3c64xx_spi_suspend(struct device *dev)
 {
 	struct spi_controller *host = dev_get_drvdata(dev);
@@ -1477,6 +1529,28 @@ static int s3c64xx_spi_resume(struct device *dev)
 	ret = pm_runtime_force_resume(dev);
 	if (ret < 0)
 		return ret;
+
+	/*
+	 * Wie Androids Treiber (s3c64xx_spi_resume_operation): Ohne
+	 * Energiedomäne nach jedem Systemschlaf unbedingt Takte an, USI und
+	 * Controller neu einrichten, Takte aus – auch wenn der Controller
+	 * runtime-suspendiert bleibt. Scheitert ein Takt, holt es der nächste
+	 * Runtime-Resume nach.
+	 */
+	if (s3c64xx_spi_android_pm(dev, sdd)) {
+		ret = clk_prepare_enable(sdd->src_clk);
+		if (!ret) {
+			ret = clk_prepare_enable(sdd->clk);
+			if (!ret) {
+				s3c64xx_spi_neu_einrichten(dev, sdd);
+				clk_disable_unprepare(sdd->clk);
+			}
+			clk_disable_unprepare(sdd->src_clk);
+		}
+		if (ret)
+			dev_warn(dev, "Neueinrichtung nach dem Systemschlaf: %d\n",
+				 ret);
+	}
 
 	return spi_controller_resume(host);
 }
@@ -1513,22 +1587,7 @@ static int s3c64xx_spi_runtime_resume(struct device *dev)
 	if (ret != 0)
 		goto err_disable_src_clk;
 
-	/*
-	 * Wie Androids Treiber (exynos_usi_init vor hwinit): hängt der
-	 * Controller an einem USI-Block, SW_CONF setzen und den USI-Reset
-	 * lösen. Sonst geschieht das nur einmal je Systemschlaf; steht der
-	 * Block danach wieder im Reset, schiebt der Controller nichts mehr
-	 * (Touch-Störung 2026-11-23). Ohne USI-Elter: -ENODEV, ohne Wirkung.
-	 */
-	ret = exynos_usi_reconfigure(dev->parent);
-	if (ret && ret != -ENODEV)
-		dev_warn(dev, "USI neu einrichten: %d\n", ret);
-
-	s3c64xx_spi_hwinit(sdd);
-
-	writel(S3C64XX_SPI_INT_RX_OVERRUN_EN | S3C64XX_SPI_INT_RX_UNDERRUN_EN |
-	       S3C64XX_SPI_INT_TX_OVERRUN_EN | S3C64XX_SPI_INT_TX_UNDERRUN_EN,
-	       sdd->regs + S3C64XX_SPI_INT_EN);
+	s3c64xx_spi_neu_einrichten(dev, sdd);
 
 	return 0;
 
@@ -1652,6 +1711,7 @@ static const struct s3c64xx_spi_port_config gs101_spi_port_config = {
 	.clk_from_cmu	= true,
 	.has_loopback	= true,
 	.use_32bit_io	= true,
+	.android_pm	= true,
 	.quirks		= S3C64XX_SPI_QUIRK_CS_AUTO,
 };
 

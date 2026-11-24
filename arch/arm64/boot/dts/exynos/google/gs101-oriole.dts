@@ -81,6 +81,28 @@
 
 	fts,x-max = <1080>;
 	fts,y-max = <2400>;
+
+	/*
+	 * Lokal: Der Touch folgt dem Panel (drm_panel_follower) – Gegenstück zu
+	 * Androids st,panel_map/panel_bridge: bei Display aus Sense off, IRQ
+	 * gesperrt, Pins im Schlafzustand.
+	 */
+	panel = <&panel_s6e3fc3>;
+};
+
+/*
+ * Lokal, bewusste Abweichung von Android: Dort handelt touch_bus_negotiator
+ * den Touch-Bus über ap2aoc/aoc2ap mit dem AoC aus. Bei uns lädt der AoC
+ * keinen Touch-Treiber, also bleibt der Bus fest beim AP (wie Raven):
+ * low = AP, high = AoC.
+ */
+&gpp26 {
+	ts-spi-sel-hog {
+		gpio-hog;
+		gpios = <1 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "ts-spi-sel";
+	};
 };
 
 &decon0 {
@@ -98,7 +120,7 @@
 	pinctrl-0 = <&disp_te_pri_on>;
 	pinctrl-1 = <&disp_te_pri_off>;
 
-	panel@0 {
+	panel_s6e3fc3: panel@0 {
 		compatible = "samsung,s6e3fc3";
 		reg = <0>;
 		reset-gpios = <&gpp24 1 GPIO_ACTIVE_LOW>;

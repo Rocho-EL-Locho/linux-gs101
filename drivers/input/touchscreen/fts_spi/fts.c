@@ -42,6 +42,9 @@
 #include <linux/i2c-dev.h>
 #include <linux/spi/spi.h>
 #include <linux/completion.h>
+#include <linux/of.h>
+#include <linux/pm_wakeup.h>
+#include <drm/drm_panel.h>
 #ifdef CONFIG_SECURE_TOUCH
 #include <linux/atomic.h>
 #include <linux/sysfs.h>
@@ -117,6 +120,15 @@ static int feature_feasibility = ERROR_OP_NOT_ALLOW;
 
 extern spinlock_t fts_int;
 struct fts_ts_info *fts_info;
+
+/*
+ * Notschalter (lokal): fts_touch_spi.immer_an=1 – der Touch folgt dem Display
+ * nicht, sondern misst dauernd wie vor dem Schlafablauf nach Android. Über
+ * den Systemschlaf wird dann nur der IRQ gesperrt.
+ */
+static bool immer_an;
+module_param(immer_an, bool, 0444);
+MODULE_PARM_DESC(immer_an, "Touch bleibt bei Display aus an (kein Schlafablauf)");
 
 static int fts_init_sensing(struct fts_ts_info *info);
 static int fts_mode_handler(struct fts_ts_info *info, int force);
@@ -2825,90 +2837,6 @@ static void fts_user_report_event_handler(struct fts_ts_info *info,
 	}
 }
 
-static void fts_ts_sleep_work(struct work_struct *work)
-{
-	struct fts_ts_info *info =
-		container_of(work, struct fts_ts_info, sleep_work);
-	int error = 0, count = 0;
-	unsigned char regAdd = FIFO_CMD_READALL;
-	unsigned char data[FIFO_EVENT_SIZE * FIFO_DEPTH] = { 0 };
-	unsigned char eventId;
-	const unsigned char EVENTS_REMAINING_POS = 7;
-	const unsigned char EVENTS_REMAINING_MASK = 0x1F;
-	unsigned char events_remaining = 0;
-	unsigned char *evt_data;
-	static char pre_id[3];
-	event_dispatch_handler_t event_handler;
-	int r;
-	if (info->tp_pm_suspend) {
-		r = wait_for_completion_timeout(&info->pm_resume_completion,
-						msecs_to_jiffies(500));
-		if (!r) {
-			logError(
-				1,
-				"%s pm_resume_completion timeout, i2c is closed",
-				tag);
-			pm_relax(info->dev);
-			fts_enableInterrupt();
-			return;
-		} else {
-			logError(
-				1,
-				"%s pm_resume_completion be completed, handling irq",
-				tag);
-		}
-	}
-
-	error = fts_writeReadU8UX(regAdd, 0, 0, data, FIFO_EVENT_SIZE,
-				  DUMMY_FIFO);
-	events_remaining = data[EVENTS_REMAINING_POS] & EVENTS_REMAINING_MASK;
-	events_remaining = (events_remaining > FIFO_DEPTH - 1) ?
-				   FIFO_DEPTH - 1 :
-				   events_remaining;
-
-	/*Drain the rest of the FIFO, up to 31 events*/
-	if (error == OK && events_remaining > 0) {
-		error = fts_writeReadU8UX(regAdd, 0, 0, &data[FIFO_EVENT_SIZE],
-					  FIFO_EVENT_SIZE * events_remaining,
-					  DUMMY_FIFO);
-	}
-	if (error != OK) {
-		logError(
-			1,
-			"Error (%d) while reading from FIFO in fts_event_handler",
-			error);
-	} else {
-		for (count = 0; count < events_remaining + 1; count++) {
-			evt_data = &data[count * FIFO_EVENT_SIZE];
-			if (pre_id[0] == EVT_ID_USER_REPORT &&
-			    pre_id[1] == 0x02 && pre_id[2] == 0x18) {
-				pre_id[0] = 0;
-				pre_id[1] = 0;
-				pre_id[2] = 0;
-				continue;
-			}
-			if (evt_data[0] == EVT_ID_NOEVENT)
-				break;
-			eventId = evt_data[0] >> 4;
-			/*Ensure event ID is within bounds*/
-			if (eventId < NUM_EVT_ID) {
-				event_handler =
-					info->event_dispatch_table[eventId];
-				event_handler(info, (evt_data));
-				pre_id[0] = evt_data[0];
-				pre_id[1] = evt_data[1];
-				pre_id[2] = evt_data[2];
-			}
-		}
-	}
-	input_sync(info->input_dev);
-
-	pm_relax(info->dev);
-	fts_enableInterrupt();
-
-	return;
-}
-
 /**
  * Bottom Half Interrupt Handler function
  * This handler is called each time there is at least one new event in the FIFO and the interrupt pin of the IC goes low.
@@ -2932,30 +2860,46 @@ static irqreturn_t fts_event_handler(int irq, void *ts_info)
 	if (touch_task == NULL) {
 		touch_task = current;
 	}
-	if (info->tp_pm_suspend || info->sensor_sleep) {
-		logError(1, "%s %s debug for sleep", tag, __func__);
-	}
-
-
-	if (!info->tp_pm_suspend) {
-		pm_stay_awake(info->dev);
-	} else {
-		logError(1, "%s device in suspend, schedue to work", tag);
-		pm_wakeup_event(info->dev, 0);
-		if (!work_pending(&info->sleep_work)) {
-			pm_stay_awake(info->dev);
-			queue_work(info->irq_wq, &info->sleep_work);
-			fts_disableInterruptNoSync();
-		}
-		return IRQ_HANDLED;
-	}
 #ifdef CONFIG_SECURE_TOUCH
 	if (!fts_secure_filter_interrupt(info)) {
 		return IRQ_HANDLED;
 	}
 #endif
+	/*
+	 * Wie Android (ftm5_legacy fts_interrupt_handler): Der IRQ kann den
+	 * Bus nur wach halten, nicht wecken. Ohne Referenz (Display aus, IRQ
+	 * wird gerade gesperrt) ohne Buszugriff zurück.
+	 */
+	if (fts_set_bus_ref(info, FTS_BUS_REF_IRQ, true) < 0) {
+		fts_set_bus_ref(info, FTS_BUS_REF_IRQ, false);
+		/*
+		 * Lokal: Ohne Lesung bleibt der Pegel-IRQ anliegen. Reiht
+		 * niemand suspend_work ein, die den IRQ sperrt, liefe der
+		 * Handler im Kreis:
+		 * - Chip schläft schon, der IRQ wurde aber von außen
+		 *   freigegeben (proc CMD_INTERRUPT, debugfs irq-enable);
+		 *   resume_work gibt ihn wieder frei.
+		 * - Systemschlaf läuft, gs101-drm hat das Panel vor unserem
+		 *   .suspend abgeschaltet; .suspend bzw. .complete machen
+		 *   weiter.
+		 * Der Zähler der Bibliothek kennt nur 0/1, die Sperre bleibt
+		 * im Gleichgewicht.
+		 */
+		if (info->sensor_sleep) {
+			fts_disableInterruptNoSync();
+		} else if (info->pm_schlaf) {
+			info->pm_irq_aus = true;
+			fts_disableInterruptNoSync();
+		}
+		return IRQ_HANDLED;
+	}
+
+	/* wie Android: prevent CPU from entering deep sleep */
+	cpu_latency_qos_update_request(&info->pm_qos_req, 100);
+
+	pm_wakeup_event(info->dev, jiffies_to_msecs(HZ));
+
 	info->temp_touch_id = 0;
-	cpu_latency_qos_add_request(&info->pm_qos_req_irq, 0);
 	error = fts_writeReadU8UX(regAdd, 0, 0, data, FIFO_EVENT_SIZE,
 				  DUMMY_FIFO);
 	events_remaining = data[EVENTS_REMAINING_POS] & EVENTS_REMAINING_MASK;
@@ -3000,8 +2944,8 @@ static irqreturn_t fts_event_handler(int irq, void *ts_info)
 	}
 	input_sync(info->input_dev);
 
-	cpu_latency_qos_remove_request(&info->pm_qos_req_irq);
-	pm_relax(info->dev);
+	cpu_latency_qos_update_request(&info->pm_qos_req, PM_QOS_DEFAULT_VALUE);
+	fts_set_bus_ref(info, FTS_BUS_REF_IRQ, false);
 	return IRQ_HANDLED;
 }
 
@@ -3342,9 +3286,11 @@ static int fts_interrupt_install(struct fts_ts_info *info)
 				 info)) {
 		logError(1, "%s Request irq failed\n", tag);
 		kfree(info->event_dispatch_table);
+		info->event_dispatch_table = NULL;
 		error = -EBUSY;
 	} else {
 		disable_irq(info->client->irq);
+		info->irq_installiert = true;
 	}
 	return error;
 }
@@ -3357,9 +3303,12 @@ static void fts_interrupt_uninstall(struct fts_ts_info *info)
 {
 	fts_disableInterrupt();
 
-	kfree(info->event_dispatch_table);
-
+	/* erst den IRQ freigeben, dann die Tabelle, die der Handler benutzt */
 	free_irq(info->client->irq, info);
+	info->irq_installiert = false;
+
+	kfree(info->event_dispatch_table);
+	info->event_dispatch_table = NULL;
 }
 
 #ifndef I2C_INTERFACE
@@ -3653,52 +3602,95 @@ static int fts_mode_handler(struct fts_ts_info *info, int force)
 }
 
 /**
+ * Pins in den aktiven bzw. den Schlafzustand schalten
+ * (Android ftm5_legacy fts_pinctrl_setup).
+ */
+static void fts_pinctrl_setup(struct fts_ts_info *info, bool active)
+{
+	int retval;
+
+	if (!info->ts_pinctrl) {
+		dev_warn(info->dev, "ts_pinctrl is NULL\n");
+		return;
+	}
+
+	retval = pinctrl_select_state(info->ts_pinctrl,
+				      active ? info->pinctrl_state_active :
+					       info->pinctrl_state_suspend);
+	if (retval < 0)
+		dev_err(info->dev, "Failed to select %s pinstate %d\n",
+			active ? PINCTRL_STATE_ACTIVE : PINCTRL_STATE_SUSPEND,
+			retval);
+}
+
+/**
  * Resume work function which perform a system reset, clean all the touches from the linux input system and prepare the ground for enabling the sensing
+ *
+ * Ablauf und Reihenfolge wie Android (ftm5_legacy fts_resume_work); der
+ * Bus-Verhandler mit dem AoC (tbn) entfällt, der Bus liegt per GPIO-Hog
+ * fest beim AP.
  */
 static void fts_resume_work(struct work_struct *work)
 {
 	struct fts_ts_info *info;
-	int r;
 
 	info = container_of(work, struct fts_ts_info, resume_work);
 
-	if (!info->probe_ok)
+	if (!info->sensor_sleep)
 		return;
 
-	pm_stay_awake(info->dev);
-	if (info->tp_pm_suspend) {
-		pm_wakeup_event(info->dev, 0);
-		r = wait_for_completion_timeout(&info->pm_resume_completion,
-						msecs_to_jiffies(500));
-		if (!r) {
-			logError(
-				1,
-				"%s pm_resume_completion timeout, i2c is closed",
-				tag);
-			pm_relax(info->dev);
-			return;
-		} else {
-			logError(1, "%s pm_resume_completion be completed",
-				 tag);
-		}
-	}
+	fts_pinctrl_setup(info, true);
+
+	pm_wakeup_event(info->dev, jiffies_to_msecs(HZ));
 
 	info->resume_bit = 1;
 
-	fts_disableInterrupt();
 #ifdef CONFIG_SECURE_TOUCH
 	fts_secure_stop(info, true);
 #endif
 
 	fts_system_reset();
+
 	release_all_touches(info);
+
 	fts_mode_handler(info, 0);
-	msleep(12);
+
 	info->sensor_sleep = false;
 
 	fts_enableInterrupt();
 
-	pm_relax(info->dev);
+	complete_all(&info->bus_resumed);
+}
+
+/*
+ * Schlafablauf wie Android (ftm5_legacy fts_suspend_work): Sense off,
+ * Berührungen lösen, IRQ sperren, Chip zurücksetzen und FIFO leeren, Pins in
+ * den Schlafzustand. Der IRQ wird ohne Warten gesperrt: Der IRQ-Thread kann
+ * in fts_set_bus_ref() gerade auf das Ende dieser Arbeit warten.
+ */
+static void fts_suspend_ablauf(struct fts_ts_info *info)
+{
+	reinit_completion(&info->bus_resumed);
+
+	info->resume_bit = 0;
+
+#ifdef CONFIG_SECURE_TOUCH
+	fts_secure_stop(info, true);
+#endif
+
+	fts_mode_handler(info, 0);
+
+	release_all_touches(info);
+
+	fts_disableInterruptNoSync();
+
+	/* Flush any outstanding touch events */
+	fts_system_reset();
+	flushFIFO();
+
+	fts_pinctrl_setup(info, false);
+
+	info->sensor_sleep = true;
 }
 
 /**
@@ -3707,42 +3699,120 @@ static void fts_resume_work(struct work_struct *work)
 static void fts_suspend_work(struct work_struct *work)
 {
 	struct fts_ts_info *info;
-	int r;
 
 	info = container_of(work, struct fts_ts_info, suspend_work);
 
-	if (!info->probe_ok)
+	if (info->sensor_sleep)
 		return;
 
 	pm_stay_awake(info->dev);
-
-	if (info->tp_pm_suspend) {
-		pm_wakeup_event(info->dev, 0);
-		r = wait_for_completion_timeout(&info->pm_resume_completion,
-						msecs_to_jiffies(500));
-		if (!r) {
-			logError(
-				1,
-				"%s pm_resume_completion timeout, i2c is closed",
-				tag);
-			pm_relax(info->dev);
-			return;
-		} else {
-			logError(1, "%s pm_resume_completion be completed",
-				 tag);
-		}
-	}
-	info->resume_bit = 0;
-
-#ifdef CONFIG_SECURE_TOUCH
-	fts_secure_stop(info, true);
-#endif
-	fts_disableInterrupt();
-	fts_mode_handler(info, 0);
-	release_all_touches(info);
-	info->sensor_sleep = true;
+	fts_suspend_ablauf(info);
 	pm_relax(info->dev);
 }
+
+/* Android ftm5_legacy fts_aggregate_bus_state; Aufrufer hält bus_mutex */
+static void fts_aggregate_bus_state(struct fts_ts_info *info)
+{
+	dev_dbg(info->dev, "%s: bus_refmask = 0x%02X.\n", __func__,
+		info->bus_refmask);
+
+	/* Complete or cancel any outstanding transitions */
+	cancel_work_sync(&info->suspend_work);
+	cancel_work_sync(&info->resume_work);
+
+	/*
+	 * Lokal: Zwischen fts_pm_prepare und fts_pm_complete nichts einreihen –
+	 * der Systemschlaf läuft, der SPI-Controller schläft bzw. wacht gerade
+	 * erst auf. Die Referenzen werden weiter gezählt, fts_pm_complete
+	 * wertet sie aus.
+	 */
+	if (info->pm_schlaf)
+		return;
+
+	if ((info->bus_refmask == 0 && info->sensor_sleep) ||
+	    (info->bus_refmask != 0 && !info->sensor_sleep))
+		return;
+
+	if (info->bus_refmask == 0)
+		queue_work(info->event_wq, &info->suspend_work);
+	else
+		queue_work(info->event_wq, &info->resume_work);
+}
+
+/* Android ftm5_legacy fts_set_bus_ref */
+int fts_set_bus_ref(struct fts_ts_info *info, u16 ref, bool enable)
+{
+	int result = OK;
+
+	mutex_lock(&info->bus_mutex);
+
+	if ((enable && (info->bus_refmask & ref)) ||
+	    (!enable && !(info->bus_refmask & ref))) {
+		dev_dbg(info->dev,
+			"%s: reference is unexpectedly set: mask=0x%04X, ref=0x%04X, enable=%d.\n",
+			__func__, info->bus_refmask, ref, enable);
+		mutex_unlock(&info->bus_mutex);
+		return ERROR_OP_NOT_ALLOW;
+	}
+
+	if (enable) {
+		/* IRQs can only keep the bus active. IRQs received while the
+		 * bus is released should be ignored.
+		 */
+		if (ref == FTS_BUS_REF_IRQ && info->bus_refmask == 0)
+			result = ERROR_OP_NOT_ALLOW;
+		else
+			info->bus_refmask |= ref;
+	} else
+		info->bus_refmask &= ~ref;
+	fts_aggregate_bus_state(info);
+
+	mutex_unlock(&info->bus_mutex);
+
+	/* When triggering a wake, wait up to one second to resume. SCREEN_ON
+	 * and IRQ references do not need to wait.
+	 */
+	if (enable && ref != FTS_BUS_REF_SCREEN_ON && ref != FTS_BUS_REF_IRQ) {
+		wait_for_completion_timeout(&info->bus_resumed, HZ);
+		if (info->sensor_sleep) {
+			dev_err(info->dev,
+				"%s: Failed to wake the touch bus: mask=0x%04X, ref=0x%04X, enable=%d.\n",
+				__func__, info->bus_refmask, ref, enable);
+			result = ERROR_TIMEOUT;
+		}
+	}
+
+	return result;
+}
+
+/*
+ * Display-Kopplung: Androids panel_bridge (enable/disable) gibt es hier nicht,
+ * Mainline-Gegenstück ist der Panel-Folger. Die Rückrufe laufen unter der
+ * Folger-Sperre des Panels im Modeset-Pfad; sie setzen wie bei Android nur die
+ * Referenz, die Arbeit läuft in event_wq.
+ */
+static int fts_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct fts_ts_info *info =
+		container_of(follower, struct fts_ts_info, panel_follower);
+
+	fts_set_bus_ref(info, FTS_BUS_REF_SCREEN_ON, true);
+	return 0;
+}
+
+static int fts_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct fts_ts_info *info =
+		container_of(follower, struct fts_ts_info, panel_follower);
+
+	fts_set_bus_ref(info, FTS_BUS_REF_SCREEN_ON, false);
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs fts_panel_follower_funcs = {
+	.panel_prepared = fts_panel_prepared,
+	.panel_unpreparing = fts_panel_unpreparing,
+};
 
 /**
  * From the name of the power regulator get/put the actual regulator structs (copying their references into fts_ts_info variable)
@@ -4436,36 +4506,120 @@ static const struct proc_ops fts_lockdown_info_ops = {
 };
 
 #ifdef CONFIG_PM
+/*
+ * Lokal: .prepare läuft für alle Geräte vor dem ersten .suspend. Ab hier bis
+ * .complete reiht fts_aggregate_bus_state() nichts mehr ein. Die Reihenfolge
+ * unseres .suspend gegen das von gs101-drm ist nicht festgelegt: Schaltet
+ * gs101-drm das Panel zuerst ab, liefe sonst suspend_work neben dem
+ * Schlafpfad her, und ihr pm_stay_awake/pm_relax bräche den Schlaf über
+ * wakeup_count ab – das Display ginge wieder an, der nächste Versuch
+ * scheiterte genauso.
+ */
+static int fts_pm_prepare(struct device *dev)
+{
+	struct fts_ts_info *info = dev_get_drvdata(dev);
+
+	if (!info || !info->probe_ok)
+		return 0;
+
+	mutex_lock(&info->bus_mutex);
+	info->pm_schlaf = true;
+	cancel_work_sync(&info->suspend_work);
+	cancel_work_sync(&info->resume_work);
+	mutex_unlock(&info->bus_mutex);
+
+	return 0;
+}
+
+/*
+ * Android bricht den Systemschlaf mit -EBUSY ab, solange der Touch den Bus
+ * noch benutzt (ftm5_legacy fts_pm_suspend); dort schaltet die Oberfläche das
+ * Display immer vorher ab. Bewusste Abweichung: Hier kann der Systemschlaf
+ * bei eingeschaltetem Display kommen (das Panel wird erst im Schlafpfad von
+ * gs101-drm abgeschaltet) oder unmittelbar nach dem Abschalten, bevor
+ * suspend_work lief – mit -EBUSY bliebe das Handy wach. Darum wird der
+ * Schlafablauf dann hier selbst ausgeführt, ohne Weckquelle.
+ */
 static int fts_pm_suspend(struct device *dev)
 {
 	struct fts_ts_info *info = dev_get_drvdata(dev);
-	logError(1, "%s %s\n", tag, __func__);
 
-	if (!info) {
-		logError(1, "%s fts_pm_suspend failed, return\n", tag);
+	if (!info || !info->probe_ok)
 		return 0;
+
+	if (!info->sensor_sleep) {
+		/*
+		 * Auf einen laufenden IRQ-Thread warten – ohne bus_mutex, der
+		 * Thread braucht ihn für seine Referenz. Arbeit läuft seit
+		 * .prepare keine mehr.
+		 */
+		fts_disableInterrupt();
+		synchronize_irq(info->client->irq);
+
+		if (info->immer_an) {
+			/*
+			 * Chip misst weiter; nur der IRQ ruht, damit der
+			 * Thread nicht mitten im Resume überträgt.
+			 */
+			info->pm_irq_aus = true;
+		} else {
+			fts_suspend_ablauf(info);
+		}
 	}
 
 	info->tp_pm_suspend = true;
-	reinit_completion(&info->pm_resume_completion);
 
 	return 0;
 }
 
-static int fts_pm_resume(struct device *dev)
+/*
+ * Android tut im Resume nichts; „Display an“ kommt später über die
+ * Oberfläche. Hier kann gs101-drm das Panel schon im Resume-Pfad einschalten,
+ * die Referenz ist dann gesetzt, aber nichts eingereiht (pm_schlaf). Erst
+ * wenn alle Geräte wach sind, wird der Stand ausgewertet – so überträgt der
+ * Touch nie mitten im Resume.
+ */
+static void fts_pm_complete(struct device *dev)
 {
 	struct fts_ts_info *info = dev_get_drvdata(dev);
-	logError(1, "%s %s\n", tag, __func__);
+
+	if (!info || !info->probe_ok)
+		return;
 
 	info->tp_pm_suspend = false;
-	complete_all(&info->pm_resume_completion);
 
-	return 0;
+	if (info->pm_irq_aus) {
+		info->pm_irq_aus = false;
+		/*
+		 * Der Chip blieb wach (immer_an, oder der Schlaf brach vor
+		 * unserem .suspend ab): IRQ wieder frei. Lief der
+		 * Schlafablauf doch noch, gibt ihn resume_work frei.
+		 */
+		if (!info->sensor_sleep) {
+			if (info->immer_an) {
+				/*
+				 * Der Chip maß durch den Schlaf: liegen
+				 * gebliebene Ereignisse verwerfen, sonst
+				 * hängen Finger fest, deren Loslassen im
+				 * Schlaf verloren ging.
+				 */
+				release_all_touches(info);
+				flushFIFO();
+			}
+			fts_enableInterrupt();
+		}
+	}
+
+	mutex_lock(&info->bus_mutex);
+	info->pm_schlaf = false;
+	fts_aggregate_bus_state(info);
+	mutex_unlock(&info->bus_mutex);
 }
 
 static const struct dev_pm_ops fts_dev_pm_ops = {
+	.prepare = fts_pm_prepare,
 	.suspend = fts_pm_suspend,
-	.resume = fts_pm_resume,
+	.complete = fts_pm_complete,
 };
 #endif
 
@@ -4489,10 +4643,8 @@ static void tpdbg_shutdown(struct fts_ts_info *info, bool sleep)
 
 static void tpdbg_suspend(struct fts_ts_info *info, bool enable)
 {
-	if (enable)
-		queue_work(info->event_wq, &info->suspend_work);
-	else
-		queue_work(info->event_wq, &info->resume_work);
+	/* wie der Panel-Folger: Bildschirm-Referenz nehmen bzw. abgeben */
+	fts_set_bus_ref(info, FTS_BUS_REF_SCREEN_ON, !enable);
 }
 
 static int tpdbg_open(struct inode *inode, struct file *file)
@@ -4662,6 +4814,39 @@ static int fts_probe(struct spi_device *client)
 	int retval;
 	int skip_5_1 = 0;
 	u16 bus_type;
+	bool ohne_panel = false;
+	bool proc_ok = false;
+
+	/*
+	 * Panel-Folger: Ohne angemeldetes Panel später noch einmal proben,
+	 * bevor Hardware angefasst wird (wie i2c-hid) – aber nur, solange der
+	 * Treiberkern noch auf Treiber wartet (deferred_probe_timeout, 10 s
+	 * nach dem letzten Treiber aus einem Modul). Kommt das Panel dann
+	 * nicht (Notbremse: gs101_drm/panel_samsung_s6e3fc3 gesperrt, fremde
+	 * Module), probt der Touch ohne Folger und bleibt immer an – unter
+	 * simpledrm muss er bedienbar sein. Mit immer_an=1 oder ohne „panel“
+	 * im DT wird gar nicht gewartet.
+	 */
+	if (!immer_an && drm_is_panel_follower(&client->dev)) {
+		struct device_node *pn = of_parse_phandle(dp, "panel", 0);
+		struct drm_panel *panel = of_drm_find_panel(pn);
+
+		of_node_put(pn);
+		if (!IS_ERR(panel)) {
+			/* nur geprüft; drm_panel_add_follower() sucht selbst */
+			drm_panel_put(panel);
+		} else if (PTR_ERR(panel) == -EPROBE_DEFER &&
+			   driver_deferred_probe_check_state(&client->dev) ==
+				   -EPROBE_DEFER) {
+			return dev_err_probe(&client->dev, -EPROBE_DEFER,
+					     "Panel noch nicht angemeldet\n");
+		} else {
+			dev_warn(&client->dev,
+				 "Panel fehlt (%ld): Touch probt ohne Display-Kopplung und bleibt immer an\n",
+				 PTR_ERR(panel));
+			ohne_panel = true;
+		}
+	}
 
 	logError(1, "%s %s: driver spi ver: %s\n", tag, __func__,
 		 FTS_TS_DRV_VERSION);
@@ -4677,18 +4862,19 @@ static int fts_probe(struct spi_device *client)
 	logError(0, "%s i2c address: %x \n", tag, client->addr);
 	bus_type = BUS_I2C;
 #else
-	logError(1, "%s SPI interface... \n", tag);
-	client->mode = SPI_MODE_0;
-#ifndef SPI4_WIRE
-	client->mode |= SPI_3WIRE;
-#endif
-	client->max_speed_hz = SPI_CLOCK_FREQ;
-	client->bits_per_word = 8;
-	if (spi_setup(client) < 0) {
-		logError(1, "%s Unsupported SPI functionality\n", tag);
-		error = -EIO;
-		goto ProbeErrorExit_0;
+	/*
+	 * Wie Android (ftm5_legacy fts_probe): Takt (10 MHz) und Modus aus dem
+	 * DT, nur die Nachrichtenpumpe bekommt Echtzeit-Priorität. Vorher
+	 * überschrieb der Treiber den Takt mit 12 MHz.
+	 */
+	if (!client->controller->rt) {
+		client->rt = true;
+		retval = spi_setup(client);
+		if (retval < 0)
+			dev_err(&client->dev, "%s: setup SPI rt failed(%d)\n",
+				__func__, retval);
 	}
+	logError(1, "%s SPI interface... \n", tag);
 	bus_type = BUS_SPI;
 #endif
 
@@ -4788,18 +4974,12 @@ static int fts_probe(struct spi_device *client)
 		goto ProbeErrorExit_4;
 	}
 
-	info->irq_wq = alloc_workqueue(
-		FTS_IRQ_QUEUE_NAME, WQ_UNBOUND | WQ_HIGHPRI | WQ_CPU_INTENSIVE, 1);
-	if (!info->irq_wq) {
-		logError(1, "%s ERROR: Cannot create irq work thread\n", tag);
-		error = -ENOMEM;
-		goto ProbeErrorExit_4;
-	}
-
 	INIT_WORK(&info->resume_work, fts_resume_work);
 	INIT_WORK(&info->suspend_work, fts_suspend_work);
-	INIT_WORK(&info->sleep_work, fts_ts_sleep_work);
 	init_completion(&info->tp_reset_completion);
+
+	init_completion(&info->bus_resumed);
+	complete_all(&info->bus_resumed);
 
 	logError(0, "%s SET Input Device Property: \n", tag);
 	info->dev = &info->client->dev;
@@ -4848,6 +5028,10 @@ static int fts_probe(struct spi_device *client)
 			     DISTANCE_MAX, 0, 0);
 
 	mutex_init(&(info->input_report_mutex));
+	mutex_init(&info->bus_mutex);
+
+	/* Assume screen is on throughout probe (wie Android) */
+	info->bus_refmask = FTS_BUS_REF_SCREEN_ON;
 
 	spin_lock_init(&fts_int);
 
@@ -4866,6 +5050,13 @@ static int fts_probe(struct spi_device *client)
 
 	info->resume_bit = 1;
 	info->lockdown_is_ok = false;
+
+	/*
+	 * Wie Android: eine Latenz-Anforderung, angelegt vor dem IRQ; der
+	 * Handler stellt sie je Lesung auf 100 µs und zurück.
+	 */
+	cpu_latency_qos_add_request(&info->pm_qos_req, PM_QOS_DEFAULT_VALUE);
+
 	logError(0, "%s Init Core Lib: \n", tag);
 	initCore(info);
 	/* init hardware device */
@@ -4972,9 +5163,10 @@ static int fts_probe(struct spi_device *client)
 	error = fts_proc_init();
 	if (error < OK)
 		logError(1, "%s Error: can not create /proc file! \n", tag);
+	else
+		proc_ok = true;
 
 	device_init_wakeup(&client->dev, 1);
-	init_completion(&info->pm_resume_completion);
 
 #ifdef FTS_DEBUG_FS
 	info->debugfs = debugfs_create_dir(FTS_DEBUGFS_DIR_NAME, NULL);
@@ -5016,13 +5208,42 @@ static int fts_probe(struct spi_device *client)
 	queue_delayed_work(info->fwu_workqueue, &info->fwu_work,
 			   msecs_to_jiffies(EXP_FN_WORK_DELAY_MS));
 #endif
+	/*
+	 * Display-Kopplung zuletzt: Ist das Panel schon vorbereitet, ruft
+	 * drm_panel_add_follower() sofort panel_prepared – die Referenz steht
+	 * schon (siehe oben), es passiert nichts. Ist es noch nicht vorbereitet,
+	 * kommt kein Rückruf; der Touch bleibt wie bei Android an, bis das
+	 * Display das erste Mal ausgeht.
+	 */
+	info->immer_an = immer_an || ohne_panel ||
+			 !drm_is_panel_follower(info->dev);
 	info->probe_ok = true;
+	if (!info->immer_an) {
+		info->panel_follower.funcs = &fts_panel_follower_funcs;
+		error = drm_panel_add_follower(info->dev, &info->panel_follower);
+		if (error) {
+			dev_err(info->dev,
+				"Panel-Folger nicht angemeldet (%d), Touch bleibt immer an\n",
+				error);
+			info->immer_an = true;
+		}
+	}
+	if (info->immer_an)
+		dev_info(info->dev, "Touch folgt dem Display nicht (immer an)\n");
 
 	logError(1, "%s Probe Finished! \n", tag);
 	return OK;
 ProbeErrorExit_8:
 	fts_disableInterrupt();
 	device_destroy(info->fts_tp_class, DCHIP_ID_0);
+#ifdef FTS_DEBUG_FS
+	debugfs_remove_recursive(info->debugfs);
+	info->debugfs = NULL;
+#endif
+	device_init_wakeup(&client->dev, 0);
+	if (proc_ok)
+		fts_proc_remove();
+	sysfs_remove_group(&client->dev.kobj, &info->attrs);
 	if (info->tp_lockdown_info_proc)
 		remove_proc_entry(FTS_TP_LOCKDOWN_INFO_NAME, NULL);
 	if (info->tp_data_dump_proc)
@@ -5040,18 +5261,28 @@ ProbeErrorExit_7:
 	if (info->tp_selftest_proc)
 		remove_proc_entry(FTS_TP_SELFTEST_NAME, NULL);
 	info->tp_selftest_proc = NULL;
+	/*
+	 * fts_fw_update() fordert über fts_init_sensing() schon den IRQ an:
+	 * vor dem Freigeben von info abbauen, sonst trifft ein späterer IRQ
+	 * freigegebenen Speicher.
+	 */
+	if (info->irq_installiert)
+		fts_interrupt_uninstall(info);
+	cancel_work_sync(&info->suspend_work);
+	cancel_work_sync(&info->resume_work);
 #ifdef CONFIG_SECURE_TOUCH
 	fts_secure_remove(info);
 #endif
 #ifdef CONFIG_I2C_BY_DMA
-	if (info->dma_buf)
-		kfree(info->dma_buf);
-	if (info->dma_buf->rdBuf)
+	if (info->dma_buf) {
 		kfree(info->dma_buf->rdBuf);
-	if (info->dma_buf->wrBuf)
 		kfree(info->dma_buf->wrBuf);
+		kfree(info->dma_buf);
+		info->dma_buf = NULL;
+	}
 #endif
 ProbeErrorExit_6:
+	cpu_latency_qos_remove_request(&info->pm_qos_req);
 	input_unregister_device(info->input_dev);
 
 ProbeErrorExit_5_1:
@@ -5081,6 +5312,7 @@ ProbeErrorExit_2:
 	}
 
 ProbeErrorExit_1:
+	fts_info = NULL;
 	kfree(info);
 
 ProbeErrorExit_0:
@@ -5103,6 +5335,13 @@ static void fts_remove(struct spi_device *client)
 
 	struct fts_ts_info *info = dev_get_drvdata(&(client->dev));
 
+	/*
+	 * Folger zuerst abmelden (ruft bei vorbereitetem Panel noch einmal
+	 * panel_unpreparing); danach reiht nur noch der IRQ-Thread Arbeit ein.
+	 */
+	if (!info->immer_an)
+		drm_panel_remove_follower(&info->panel_follower);
+
 	fts_proc_remove();
 	if (info->tp_lockdown_info_proc)
 		remove_proc_entry(FTS_TP_LOCKDOWN_INFO_NAME, NULL);
@@ -5121,6 +5360,10 @@ static void fts_remove(struct spi_device *client)
 	sysfs_remove_group(&client->dev.kobj, &info->attrs);
 	/* remove interrupt and event handlers */
 	fts_interrupt_uninstall(info);
+	/* kein IRQ-Thread mehr: ausstehende Schlaf-/Aufwach-Arbeit verwerfen */
+	cancel_work_sync(&info->suspend_work);
+	cancel_work_sync(&info->resume_work);
+	cpu_latency_qos_remove_request(&info->pm_qos_req);
 	/* unregister the device */
 	input_unregister_device(info->input_dev);
 

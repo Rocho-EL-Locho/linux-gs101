@@ -40,6 +40,7 @@
 #include <linux/completion.h>
 #include <linux/power_supply.h>
 #include <linux/pm_qos.h>
+#include <drm/drm_panel.h>
 #include <linux/sched.h>
 #include <uapi/linux/sched/types.h>
 
@@ -165,6 +166,20 @@ struct fts_config_info {
 	const char *fts_limit_name;
 };
 
+/*
+ * Bus-Referenzen wie Android (ftm5_legacy/fts.h): Solange eine gesetzt ist,
+ * gehört der Bus dem Treiber und der Chip misst; ohne Referenz schläft der
+ * Touch (Sense off, IRQ gesperrt, Pins im Schlafzustand).
+ */
+enum {
+	FTS_BUS_REF_SCREEN_ON = 0x01,
+	FTS_BUS_REF_IRQ = 0x02,
+	FTS_BUS_REF_FW_UPDATE = 0x04,
+	FTS_BUS_REF_SYSFS = 0x08,
+	FTS_BUS_REF_FORCE_ACTIVE = 0x10,
+	FTS_BUS_REF_BUGREPORT = 0x20,
+};
+
 struct fts_hw_platform_data {
 	int (*power)(bool on);
 	int irq_gpio;
@@ -274,11 +289,9 @@ struct fts_ts_info {
 	struct work_struct suspend_work;
 	struct work_struct resume_work;
 	struct work_struct cmd_update_work;
-	struct work_struct sleep_work;
 	struct delayed_work thp_signal_work;
 	struct workqueue_struct *event_wq;
-	struct workqueue_struct *irq_wq;
-	struct pm_qos_request pm_qos_req_irq;
+	struct pm_qos_request pm_qos_req;
 
 #ifndef FW_UPDATE_ON_PROBE
 	struct delayed_work fwu_work;
@@ -333,8 +346,20 @@ struct fts_ts_info {
 	int reprot_rate;
 	char *data_dump_buf;
 	short strength_buf[PAGE_SIZE];
+	/* Systemschlaf: Buszugriffe gesperrt (ftsIO.c), bis .complete lief */
 	bool tp_pm_suspend;
-	struct completion pm_resume_completion;
+	/* Systemschlaf (.prepare bis .complete): keine Schlaf-/Aufwach-Arbeit einreihen */
+	bool pm_schlaf;
+	/* IRQ wegen des Systemschlafs bei wachem Chip gesperrt; .complete gibt frei */
+	bool pm_irq_aus;
+	/* IRQ angefordert (Probe-Fehlerpfade) */
+	bool irq_installiert;
+	/* Touch folgt dem Display nicht (Parameter immer_an oder kein Panel im DT) */
+	bool immer_an;
+	struct completion bus_resumed; /* resume_work fertig */
+	struct mutex bus_mutex; /* schützt bus_refmask und das Einreihen */
+	unsigned int bus_refmask; /* Bus-Referenzen, FTS_BUS_REF_* */
+	struct drm_panel_follower panel_follower;
 	int width_major;
 	int width_minor;
 	int orientation;
@@ -346,6 +371,7 @@ struct fts_ts_info {
 };
 
 extern int fts_chip_powercycle(struct fts_ts_info *info);
+int fts_set_bus_ref(struct fts_ts_info *info, u16 ref, bool enable);
 extern int input_register_notifier_client(struct notifier_block *nb);
 extern int input_unregister_notifier_client(struct notifier_block *nb);
 

@@ -780,21 +780,33 @@ int readConfig(u16 offset, u8 *outBuf, int len)
  */
 int fts_disableInterrupt(void)
 {
-	if (getClient() != NULL) {
-		logError(0, "%s Number of disable = %d \n", tag,
-			 disable_irq_count);
-		if (disable_irq_count == 0) {
-			logError(0, "%s Excecuting Disable... \n", tag);
-			disable_irq(getClient()->irq);
-			disable_irq_count++;
-			logError(1, "%s Interrupt Disabled!\n", tag);
-		}
-		return OK;
-	} else {
+	unsigned long flags;
+	bool gesperrt = false;
+
+	if (getClient() == NULL) {
 		logError(1, "%s %s: Impossible get client irq... ERROR %08X\n",
 			 tag, __func__, ERROR_OP_NOT_ALLOW);
 		return ERROR_OP_NOT_ALLOW;
 	}
+
+	/*
+	 * Lokal: Zähler wie bei Android (irq_enabled) immer unter fts_int –
+	 * Schlaf-/Aufwach-Arbeit, IRQ-Thread und PM-Rückrufe schalten den IRQ
+	 * jetzt aus verschiedenen Kontexten. Gewartet wird außerhalb der Sperre.
+	 */
+	spin_lock_irqsave(&fts_int, flags);
+	if (disable_irq_count == 0) {
+		disable_irq_nosync(getClient()->irq);
+		disable_irq_count++;
+		gesperrt = true;
+	}
+	spin_unlock_irqrestore(&fts_int, flags);
+
+	if (gesperrt) {
+		synchronize_irq(getClient()->irq);
+		logError(1, "%s Interrupt Disabled!\n", tag);
+	}
+	return OK;
 }
 
 /**
@@ -803,24 +815,22 @@ int fts_disableInterrupt(void)
  */
 int fts_disableInterruptNoSync(void)
 {
-	if (getClient() != NULL) {
-		spin_lock_irq(&fts_int);
-		logError(0, "%s Number of disable = %d \n", tag,
-			 disable_irq_count);
-		if (disable_irq_count == 0) {
-			logError(0, "%s Executing Disable... \n", tag);
-			disable_irq_nosync(getClient()->irq);
-			disable_irq_count++;
-		}
+	unsigned long flags;
 
-		spin_unlock_irq(&fts_int);
-		logError(0, "%s Interrupt No Sync Disabled!\n", tag);
-		return OK;
-	} else {
+	if (getClient() == NULL) {
 		logError(1, "%s %s: Impossible get client irq... ERROR %08X\n",
 			 tag, __func__, ERROR_OP_NOT_ALLOW);
 		return ERROR_OP_NOT_ALLOW;
 	}
+
+	spin_lock_irqsave(&fts_int, flags);
+	if (disable_irq_count == 0) {
+		disable_irq_nosync(getClient()->irq);
+		disable_irq_count++;
+	}
+	spin_unlock_irqrestore(&fts_int, flags);
+	logError(0, "%s Interrupt No Sync Disabled!\n", tag);
+	return OK;
 }
 
 /**
@@ -839,21 +849,22 @@ int fts_resetDisableIrqCount(void)
  */
 int fts_enableInterrupt(void)
 {
-	if (getClient() != NULL) {
-		logError(0, "%s Number of re-enable = %d \n", tag,
-			 disable_irq_count);
-		while (disable_irq_count > 0) {
-			logError(0, "%s Excecuting Enable... \n", tag);
-			enable_irq(getClient()->irq);
-			disable_irq_count--;
-			logError(1, "%s Interrupt Enabled!\n", tag);
-		}
-		return OK;
-	} else {
+	unsigned long flags;
+
+	if (getClient() == NULL) {
 		logError(1, "%s %s: Impossible get client irq... ERROR %08X\n",
 			 tag, __func__, ERROR_OP_NOT_ALLOW);
 		return ERROR_OP_NOT_ALLOW;
 	}
+
+	spin_lock_irqsave(&fts_int, flags);
+	while (disable_irq_count > 0) {
+		enable_irq(getClient()->irq);
+		disable_irq_count--;
+	}
+	spin_unlock_irqrestore(&fts_int, flags);
+	logError(0, "%s Interrupt Enabled!\n", tag);
+	return OK;
 }
 
 /**

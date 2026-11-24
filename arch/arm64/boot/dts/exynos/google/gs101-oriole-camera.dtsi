@@ -56,8 +56,10 @@
 		compatible = "dlg,slg51000";
 		reg = <0x75>;
 		/* Enable-Leitungen am Sub-PMIC s2mpg11 (Android-Werte). Der Treiber
-		 * fährt sie sequenziert hoch: pu -> bb -> buck (je 2 ms) -> cs (10 ms).
-		 * Ungeordnetes/gleichzeitiges Enable latcht den SLG51000. */
+		 * schaltet sie wie Googles slg51000-core: bb, buck (je 2 ms), cs
+		 * (10 ms), pu; aus in umgekehrter Folge, 1 s nach dem letzten
+		 * Zugriff, wenn kein Ausgang mehr an ist. Ungeordnetes oder
+		 * gleichzeitiges Enable latcht den SLG51000. */
 		dlg,pu-gpios   = <&s2mpg11_gpio 4 GPIO_ACTIVE_HIGH>;
 		dlg,buck-gpios = <&s2mpg11_gpio 3 GPIO_ACTIVE_HIGH>;
 		dlg,bb-gpios   = <&s2mpg11_gpio 1 GPIO_ACTIVE_HIGH>;

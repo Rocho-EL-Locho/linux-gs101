@@ -849,12 +849,16 @@ static int gs101_pcie_suspend_noirq(struct device *dev)
  * abgeschalteten. Takte an, Interrupt-Freigaben 0, Bypass, OSCCLK-Gating aus,
  * CAL phy_all_pwrdn, Takte aus. Das Gating bleibt wie bei Android aus, bis der
  * Link aufgebaut wird; den Bypass nimmt .complete wieder zurück.
- * TCXO_BUF_CTRL (PMU 0x3C10) prüft Android hier nur; der Wert stimmt
- * (0xf0f, gelesen 2026-11-24).
+ * TCXO_BUF_CTRL (PMU 0x3C10) prüft Android hier und setzt fehlende Bits
+ * (Maske 0x40C, pcie-exynos-rc.c:2692-2702); gelesen 2026-11-24: 0xf0f.
  */
+#define PMU_TCXO_BUF_CTRL		0x3c10
+#define PMU_TCXO_CHECK_MASK		0x40c
+
 static int gs101_pcie_resume_noirq(struct device *dev)
 {
 	struct gs101_pcie *p = dev_get_drvdata(dev);
+	unsigned int tcxo;
 
 	if (READ_ONCE(p->state) == GS101_PCIE_AN || p->powered)
 		return 0;
@@ -866,6 +870,13 @@ static int gs101_pcie_resume_noirq(struct device *dev)
 	elbi_w(p, ELBI_IRQ1_EN, 0);
 	elbi_w(p, ELBI_IRQ2_EN, 0);
 	regmap_update_bits(p->pmu, p->pmu_off, PMU_PHY_BYPASS, PMU_PHY_BYPASS);
+	if (!regmap_read(p->pmu, PMU_TCXO_BUF_CTRL, &tcxo) &&
+	    (tcxo & PMU_TCXO_CHECK_MASK) != PMU_TCXO_CHECK_MASK) {
+		dev_err(dev, "PMU TCXO_BUF_CTRL = %#x, setze %#x\n", tcxo,
+			PMU_TCXO_CHECK_MASK);
+		regmap_update_bits(p->pmu, PMU_TCXO_BUF_CTRL,
+				   PMU_TCXO_CHECK_MASK, PMU_TCXO_CHECK_MASK);
+	}
 	gs101_pcie_osc_gating(p, false);
 	gs101_pcie_seq_run(p->base, &gs101_pcie_phy_pwrdn);
 	clk_bulk_disable_unprepare(p->num_clks, p->clks);

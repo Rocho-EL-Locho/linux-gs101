@@ -18,6 +18,9 @@
 #include <linux/regulator/driver.h>
 #include <linux/regulator/machine.h>
 #include <linux/regulator/of_regulator.h>
+#include <linux/delay.h>
+#include <linux/mutex.h>
+#include <linux/workqueue.h>
 #include "slg51000-regulator.h"
 
 #define SLG51000_SCTL_EVT               7
@@ -36,14 +39,48 @@ enum slg51000_regulators {
 	SLG51000_MAX_REGULATORS,
 };
 
+/*
+ * Lokal (Pixel 6, wie Googles slg51000-core): Der Chip und seine externen
+ * Wandler (Freigaben bb/buck am s2mpg11) werden nur versorgt, solange auf
+ * ihn zugegriffen wird. Jeder Registerzugriff schaltet ein und stellt eine
+ * Frist von 1 s; danach wird abgeschaltet, wenn kein Ausgang mehr an ist
+ * (MATRIX_CONF_A == 0). Nach dem Einschalten steht der Chip auf seinen
+ * OTP-Werten; Android schreibt dann seine reg-init-Werte neu
+ * (slg51000_config_tuning), hier werden alle bisher geschriebenen
+ * Register (Spannungen) wiederhergestellt.
+ */
+#define SLG51000_AUS_FRIST		(1 * HZ)
+#define SLG51000_MAX_SCHATTEN		16
+
+struct slg51000_schatten {
+	unsigned int reg;
+	unsigned int val;
+};
+
 struct slg51000 {
 	struct device *dev;
-	struct regmap *regmap;
+	struct regmap *regmap;		/* schaltet bei jedem Zugriff ein */
+	struct regmap *i2c;		/* roher Zugriff, nur mit pwr_lock */
 	struct regulator_desc *rdesc[SLG51000_MAX_REGULATORS];
 	struct regulator_dev *rdev[SLG51000_MAX_REGULATORS];
 	struct gpio_desc *cs_gpiod;
+	struct gpio_desc *pu_gpiod;
+	struct gpio_desc *bb_gpiod;
+	struct gpio_desc *buck_gpiod;
 	int chip_irq;
+
+	struct mutex pwr_lock;
+	bool is_power_on;
+	struct delayed_work aus_work;
+	struct slg51000_schatten schatten[SLG51000_MAX_SCHATTEN];
+	unsigned int n_schatten;
+	unsigned int n_an, n_aus;
 };
+
+static bool immer_an;
+module_param(immer_an, bool, 0644);
+MODULE_PARM_DESC(immer_an,
+		 "Kamera-PMIC nie abschalten (Notschalter, Verhalten bis r258)");
 
 struct slg51000_evt_sta {
 	unsigned int ereg;
@@ -170,6 +207,11 @@ static const struct regmap_access_table slg51000_volatile_table = {
 	.n_yes_ranges	= ARRAY_SIZE(slg51000_volatile_ranges),
 };
 
+static int slg51000_reg_read(void *context, unsigned int reg,
+			     unsigned int *val);
+static int slg51000_reg_write(void *context, unsigned int reg,
+			      unsigned int val);
+
 static const struct regmap_config slg51000_regmap_config = {
 	.reg_bits = 16,
 	.val_bits = 8,
@@ -177,7 +219,206 @@ static const struct regmap_config slg51000_regmap_config = {
 	.wr_table = &slg51000_writeable_table,
 	.rd_table = &slg51000_readable_table,
 	.volatile_table = &slg51000_volatile_table,
+	.reg_read = slg51000_reg_read,
+	.reg_write = slg51000_reg_write,
 };
+
+static const struct regmap_config slg51000_i2c_regmap_config = {
+	.name = "i2c",
+	.reg_bits = 16,
+	.val_bits = 8,
+	.max_register = 0x8000,
+	.cache_type = REGCACHE_NONE,
+};
+
+/* Einschalten wie Googles slg51000_power_on(): bb, buck, cs (10 ms), pu. */
+static void slg51000_power_on_locked(struct slg51000 *chip)
+{
+	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&chip->pwr_lock);
+
+	if (chip->is_power_on)
+		return;
+
+	if (chip->bb_gpiod) {
+		gpiod_set_value_cansleep(chip->bb_gpiod, 1);
+		usleep_range(2000, 2020);
+	}
+	if (chip->buck_gpiod) {
+		gpiod_set_value_cansleep(chip->buck_gpiod, 1);
+		usleep_range(2000, 2020);
+	}
+	if (chip->cs_gpiod) {
+		gpiod_set_value_cansleep(chip->cs_gpiod, 1);
+		/* Datenblatt: CS high bis bereit ~10 ms */
+		usleep_range(10000, 10020);
+	}
+
+	chip->is_power_on = true;
+	chip->n_an++;
+
+	/* an Stelle von slg51000_config_tuning(): Spannungen zurück */
+	for (i = 0; i < chip->n_schatten; i++) {
+		ret = regmap_write(chip->i2c, chip->schatten[i].reg,
+				   chip->schatten[i].val);
+		if (ret)
+			dev_err(chip->dev,
+				"Register 0x%04x nicht wiederhergestellt: %d\n",
+				chip->schatten[i].reg, ret);
+	}
+
+	if (chip->pu_gpiod) {
+		gpiod_set_value_cansleep(chip->pu_gpiod, 1);
+		usleep_range(1000, 1020);
+	}
+
+	dev_dbg(chip->dev, "an\n");
+}
+
+/* Abschalten wie Googles slg51000_power_off(): pu, cs (10 ms), buck, bb. */
+static void slg51000_power_off_locked(struct slg51000 *chip)
+{
+	unsigned int val = 0;
+	int ret;
+
+	lockdep_assert_held(&chip->pwr_lock);
+
+	if (!chip->is_power_on || immer_an)
+		return;
+
+	ret = regmap_read(chip->i2c, SLG51000_SYSCTL_MATRIX_CONF_A, &val);
+	if (ret < 0 || val)
+		return;
+
+	if (chip->pu_gpiod) {
+		gpiod_set_value_cansleep(chip->pu_gpiod, 0);
+		usleep_range(1000, 1020);
+	}
+	if (chip->cs_gpiod) {
+		gpiod_set_value_cansleep(chip->cs_gpiod, 0);
+		/* zurück in den Reset-Zustand */
+		usleep_range(10000, 10020);
+	}
+	if (chip->buck_gpiod) {
+		gpiod_set_value_cansleep(chip->buck_gpiod, 0);
+		usleep_range(1000, 1020);
+	}
+	if (chip->bb_gpiod) {
+		gpiod_set_value_cansleep(chip->bb_gpiod, 0);
+		usleep_range(1000, 1020);
+	}
+
+	chip->is_power_on = false;
+	chip->n_aus++;
+	dev_dbg(chip->dev, "aus\n");
+}
+
+static void slg51000_aus_work(struct work_struct *work)
+{
+	struct slg51000 *chip = container_of(to_delayed_work(work),
+					     struct slg51000, aus_work);
+
+	mutex_lock(&chip->pwr_lock);
+	slg51000_power_off_locked(chip);
+	mutex_unlock(&chip->pwr_lock);
+}
+
+static void slg51000_schatten_merken(struct slg51000 *chip, unsigned int reg,
+				     unsigned int val)
+{
+	unsigned int i;
+
+	/* Ausgänge schaltet der Regler-Kern, nicht die Wiederherstellung */
+	if (reg == SLG51000_SYSCTL_MATRIX_CONF_A)
+		return;
+
+	for (i = 0; i < chip->n_schatten; i++) {
+		if (chip->schatten[i].reg == reg) {
+			chip->schatten[i].val = val;
+			return;
+		}
+	}
+	if (chip->n_schatten == SLG51000_MAX_SCHATTEN) {
+		dev_warn_once(chip->dev,
+			      "Schattenliste voll, 0x%04x geht beim Abschalten verloren\n",
+			      reg);
+		return;
+	}
+	chip->schatten[chip->n_schatten].reg = reg;
+	chip->schatten[chip->n_schatten].val = val;
+	chip->n_schatten++;
+}
+
+/*
+ * Anders als Googles Fassung bleibt pwr_lock über den ganzen Zugriff
+ * gehalten, damit die Abschaltung nicht zwischen Einschalten und Zugriff
+ * fallen kann.
+ */
+static int slg51000_reg_read(void *context, unsigned int reg,
+			     unsigned int *val)
+{
+	struct slg51000 *chip = context;
+	int ret;
+
+	mutex_lock(&chip->pwr_lock);
+	slg51000_power_on_locked(chip);
+	ret = regmap_read(chip->i2c, reg, val);
+	mod_delayed_work(system_wq, &chip->aus_work, SLG51000_AUS_FRIST);
+	mutex_unlock(&chip->pwr_lock);
+
+	return ret;
+}
+
+static int slg51000_reg_write(void *context, unsigned int reg,
+			      unsigned int val)
+{
+	struct slg51000 *chip = context;
+	int ret;
+
+	mutex_lock(&chip->pwr_lock);
+	slg51000_power_on_locked(chip);
+	ret = regmap_write(chip->i2c, reg, val);
+	if (!ret)
+		slg51000_schatten_merken(chip, reg, val);
+	mod_delayed_work(system_wq, &chip->aus_work, SLG51000_AUS_FRIST);
+	mutex_unlock(&chip->pwr_lock);
+
+	return ret;
+}
+
+static ssize_t an_aus_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct slg51000 *chip = dev_get_drvdata(dev);
+	ssize_t n;
+
+	mutex_lock(&chip->pwr_lock);
+	n = sysfs_emit(buf, "Zustand %s\nan %u\naus %u\nSchatten %u\n",
+		       chip->is_power_on ? "an" : "aus", chip->n_an,
+		       chip->n_aus, chip->n_schatten);
+	mutex_unlock(&chip->pwr_lock);
+
+	return n;
+}
+static DEVICE_ATTR_RO(an_aus);
+
+static struct attribute *slg51000_attrs[] = {
+	&dev_attr_an_aus.attr,
+	NULL,
+};
+
+static const struct attribute_group slg51000_attr_group = {
+	.attrs = slg51000_attrs,
+};
+
+static void slg51000_aus_abbrechen(void *data)
+{
+	struct slg51000 *chip = data;
+
+	cancel_delayed_work_sync(&chip->aus_work);
+}
 
 static const struct regulator_ops slg51000_regl_ops = {
 	.enable = regulator_enable_regmap,
@@ -503,26 +744,23 @@ static int slg51000_i2c_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	/*
-	 * REA (Google slg51000-core): sequenzierter Power-up
-	 * pu -> bb -> buck (je 2 ms) VOR cs; gleichzeitiges/ungeordnetes
-	 * Enable (z. B. GPIO-Hogs) latcht den SLG51000.
+	 * Einschalten wie Googles slg51000_i2c_probe(): bb, buck (je 2 ms),
+	 * cs (10 ms), danach pu (1 ms). Gleichzeitiges/ungeordnetes Setzen
+	 * (z. B. GPIO-Hogs) latcht den SLG51000 bis zu einem Kaltstart.
+	 * (Bis r258 stand hier pu, bb, buck, cs.)
 	 */
-	{
-		static const char * const slg_pwr_seq[] = {
-			"dlg,pu", "dlg,bb", "dlg,buck"
-		};
-		struct gpio_desc *g;
-		int i;
+	chip->bb_gpiod = devm_gpiod_get_optional(dev, "dlg,bb", GPIOD_OUT_HIGH);
+	if (IS_ERR(chip->bb_gpiod))
+		return PTR_ERR(chip->bb_gpiod);
+	if (chip->bb_gpiod)
+		usleep_range(2000, 2020);
 
-		for (i = 0; i < ARRAY_SIZE(slg_pwr_seq); i++) {
-			g = devm_gpiod_get_optional(dev, slg_pwr_seq[i],
-						    GPIOD_OUT_HIGH);
-			if (IS_ERR(g))
-				return PTR_ERR(g);
-			if (g)
-				usleep_range(2000, 2020);
-		}
-	}
+	chip->buck_gpiod = devm_gpiod_get_optional(dev, "dlg,buck",
+						   GPIOD_OUT_HIGH);
+	if (IS_ERR(chip->buck_gpiod))
+		return PTR_ERR(chip->buck_gpiod);
+	if (chip->buck_gpiod)
+		usleep_range(2000, 2020);
 
 	cs_gpiod = devm_gpiod_get_optional(dev, "dlg,cs",
 					   GPIOD_OUT_HIGH |
@@ -537,16 +775,41 @@ static int slg51000_i2c_probe(struct i2c_client *client)
 
 	usleep_range(10000, 11000);
 
+	chip->pu_gpiod = devm_gpiod_get_optional(dev, "dlg,pu", GPIOD_OUT_HIGH);
+	if (IS_ERR(chip->pu_gpiod))
+		return PTR_ERR(chip->pu_gpiod);
+	if (chip->pu_gpiod)
+		usleep_range(1000, 1020);
+
+	mutex_init(&chip->pwr_lock);
+	INIT_DELAYED_WORK(&chip->aus_work, slg51000_aus_work);
+	chip->is_power_on = true;
+
 	i2c_set_clientdata(client, chip);
 	chip->chip_irq = client->irq;
 	chip->dev = dev;
-	chip->regmap = devm_regmap_init_i2c(client, &slg51000_regmap_config);
+	chip->i2c = devm_regmap_init_i2c(client, &slg51000_i2c_regmap_config);
+	if (IS_ERR(chip->i2c))
+		return dev_err_probe(dev, PTR_ERR(chip->i2c),
+				     "Failed to allocate i2c register map\n");
+
+	chip->regmap = devm_regmap_init(dev, NULL, chip,
+					&slg51000_regmap_config);
 	if (IS_ERR(chip->regmap)) {
 		error = PTR_ERR(chip->regmap);
 		dev_err(dev, "Failed to allocate register map: %d\n",
 			error);
 		return error;
 	}
+
+	/*
+	 * Erst nach den Regmaps anmelden: devres räumt in umgekehrter Folge
+	 * auf, die Abschalt-Arbeit muss vor der Freigabe der Regmaps beendet
+	 * sein (und nach dem Abmelden der Regler, die sie neu stellen können).
+	 */
+	error = devm_add_action_or_reset(dev, slg51000_aus_abbrechen, chip);
+	if (error)
+		return error;
 
 	ret = slg51000_regulator_init(chip);
 	if (ret < 0) {
@@ -571,7 +834,11 @@ static int slg51000_i2c_probe(struct i2c_client *client)
 		dev_info(dev, "No IRQ configured\n");
 	}
 
-	return ret;
+	ret = devm_device_add_group(dev, &slg51000_attr_group);
+	if (ret)
+		dev_warn(dev, "sysfs-Gruppe nicht angelegt: %d\n", ret);
+
+	return 0;
 }
 
 static const struct i2c_device_id slg51000_i2c_id[] = {

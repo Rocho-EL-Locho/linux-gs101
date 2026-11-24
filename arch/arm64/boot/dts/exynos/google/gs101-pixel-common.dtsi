@@ -393,6 +393,18 @@
 				regulator-name = "vdd085_pcie1";
 				regulator-min-microvolt = <725000>;
 				regulator-max-microvolt = <1300000>;
+				/*
+				 * Lokal (S.2.3): wie Android (LDO17M/LDO19M
+				 * regulator-always-on, regulator-initial-mode =
+				 * SEC_OPMODE_SUSPEND): die PHY-Schienen von PCIe1
+				 * (WLAN) schaltet der PMIC mit dem Schlafsignal,
+				 * nicht der Treiber. Sonst nimmt das Regler-
+				 * Aufräumen nach deep sie wenige ms vor dem
+				 * Link-Training weg (kein Link, 2026-11-24).
+				 * PCIe0 (Modem, ungenutzt) bleibt abschaltbar.
+				 */
+				regulator-always-on;
+				google,opmode-suspend;
 			};
 
 			ldo18m {
@@ -405,6 +417,18 @@
 				regulator-name = "vdd18_pcie1";
 				regulator-min-microvolt = <1600000>;
 				regulator-max-microvolt = <1950000>;
+				/*
+				 * Lokal (S.2.3): wie Android (LDO17M/LDO19M
+				 * regulator-always-on, regulator-initial-mode =
+				 * SEC_OPMODE_SUSPEND): die PHY-Schienen von PCIe1
+				 * (WLAN) schaltet der PMIC mit dem Schlafsignal,
+				 * nicht der Treiber. Sonst nimmt das Regler-
+				 * Aufräumen nach deep sie wenige ms vor dem
+				 * Link-Training weg (kein Link, 2026-11-24).
+				 * PCIe0 (Modem, ungenutzt) bleibt abschaltbar.
+				 */
+				regulator-always-on;
+				google,opmode-suspend;
 			};
 
 			ldo20m {

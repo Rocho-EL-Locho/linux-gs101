@@ -6,13 +6,22 @@
  * erwartet, mit derselben Semantik wie exynos_pcie_rc_poweron/poweroff:
  * Aus/An lässt das PCI-Gerät bestehen (bcmdhd stellt seine Konfiguration
  * selbst wieder her); nur ein Endgerät ohne Treiber wird entfernt.
+ * Dazu ASPM L1 / L1-Substates wie Androids exynos_pcie_rc_set_l1ss() für
+ * EP_BCM_WIFI, hinter dem Schalter pcie_gs101.l1ss (Vorgabe 0 = aus, wie
+ * Androids use-l1ss = "false"): Plan
+ * docs/wlan/2026-11-24-pcie-l1ss-portierungsplan.md.
  *
  * Lokal für das Pixel 6, nicht für upstream.
  */
+#include <linux/bits.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/exynos-pci-ctrl.h>
 #include <linux/exynos-pci-noti.h>
 #include <linux/fs.h>
+#include <linux/io.h>
+#include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
@@ -167,6 +176,8 @@ int exynos_pcie_pm_resume(int ch_num)
 }
 EXPORT_SYMBOL_GPL(exynos_pcie_pm_resume);
 
+static void gs101_pcie_l1ss_ruecknahme(struct gs101_pcie *p, struct pci_dev *ep);
+
 /* Link aus, Chip bleibt versorgt; Endgerät ohne Treiber entfernen. Unter gs101_pcie_pm_lock. */
 static void gs101_pcie_suspend_locked(struct gs101_pcie *p)
 {
@@ -175,6 +186,13 @@ static void gs101_pcie_suspend_locked(struct gs101_pcie *p)
 
 	rp = gs101_pcie_rp(p);
 	ep = gs101_pcie_ep(rp);
+	/*
+	 * bcmdhd schaltet L1ss vor seinem Link-Aus selbst ab. Auf den übrigen
+	 * Wegen (debugfs „aus“, rmmod) hier, damit der gesicherte Root-Port
+	 * kein ASPM enthält: Nach dem Aufbau ist L1ss wie bei Android aus, bis
+	 * bcmdhd es wieder einschaltet.
+	 */
+	gs101_pcie_l1ss_ruecknahme(p, ep);
 	act = gs101_pcie_suspend_action(READ_ONCE(p->state) == GS101_PCIE_AN, ep,
 					ep && READ_ONCE(ep->dev.driver));
 	if (act & GS101_PCIE_SUS_ENTFERNEN)
@@ -234,18 +252,254 @@ int gs101_pcie_wlan_power(int ch_num, int on)
 }
 EXPORT_SYMBOL_GPL(gs101_pcie_wlan_power);
 
-/* kein ASPM/L1-Substate in C.1/C.2: nichts zu tun */
+/*
+ * ASPM L1 / L1-Substates (Plan 1.3–1.6). Schalter l1ss: 0 = wie bisher (kein
+ * Register wird angefasst, Rückgabe 0), 1 = wie Android. Die Sperrmaske wird
+ * in beiden Fällen nachgeführt, damit debugfs die Aufrufe von bcmdhd zeigt
+ * und ein Einschalten zur Laufzeit den richtigen Stand vorfindet.
+ */
+static bool gs101_pcie_l1ss;
+
+bool gs101_pcie_l1ss_schalter(void)
+{
+	return READ_ONCE(gs101_pcie_l1ss);
+}
+
+struct gs101_pcie_l1ss_ctx {
+	struct gs101_pcie *p;
+	struct pci_dev *ep;
+};
+
+/* RC über DBI wie Androids rd/wr_own_conf, EP über den Bus; Link ist an (pm_lock) */
+static int gs101_pcie_l1ss_rd(void *data, bool ep, u32 off, u32 *val)
+{
+	struct gs101_pcie_l1ss_ctx *c = data;
+
+	if (ep)
+		return pcibios_err_to_errno(pci_read_config_dword(c->ep, off, val));
+	*val = dw_pcie_readl_dbi(&c->p->pci, off);
+	return 0;
+}
+
+static int gs101_pcie_l1ss_wr(void *data, bool ep, u32 off, u32 val)
+{
+	struct gs101_pcie_l1ss_ctx *c = data;
+
+	if (ep)
+		return pcibios_err_to_errno(pci_write_config_dword(c->ep, off, val));
+	dw_pcie_writel_dbi(&c->p->pci, off, val);
+	return 0;
+}
+
+static const struct gs101_pcie_cfg_io gs101_pcie_l1ss_io = {
+	.rd = gs101_pcie_l1ss_rd,
+	.wr = gs101_pcie_l1ss_wr,
+};
+
+/* Android schreibt an feste Offsets; hier vorher gegen die Capability-Listen geprüft */
+static int gs101_pcie_l1ss_offsets(struct gs101_pcie *p, struct pci_dev *ep)
+{
+	u32 rc_exp = dw_pcie_find_capability(&p->pci, PCI_CAP_ID_EXP);
+	u32 rc_l1ss = dw_pcie_find_ext_capability(&p->pci, PCI_EXT_CAP_ID_L1SS);
+	u32 ep_ltr = pci_find_ext_capability(ep, PCI_EXT_CAP_ID_LTR);
+	u32 ep_l1ss = pci_find_ext_capability(ep, PCI_EXT_CAP_ID_L1SS);
+
+	if (gs101_pcie_l1ss_offsets_ok(rc_exp, rc_l1ss, ep->pcie_cap, ep_ltr, ep_l1ss))
+		return 0;
+	dev_err(p->dev, "L1ss: Capabilities nicht an Androids Offsets (RC EXP 0x%x L1SS 0x%x, EP EXP 0x%x LTR 0x%x L1SS 0x%x), abgelehnt\n",
+		rc_exp, rc_l1ss, ep->pcie_cap, ep_ltr, ep_l1ss);
+	return -ENXIO;
+}
+
+/*
+ * Wächter (Plan Schritt 3): Stehen ASPM-Bits in LNKCTL, ohne dass diese
+ * Schicht sie gesetzt hat, war der ASPM-Kern oder ein anderer am Werk –
+ * melden und L1ss gesperrt lassen, bis der Link neu aufgebaut ist.
+ */
+static bool gs101_pcie_l1ss_waechter(struct gs101_pcie *p, struct pci_dev *ep)
+{
+	u32 rc, epv = 0;
+
+	if (p->l1ss_an)
+		return p->l1ss_fremd;
+	rc = dw_pcie_readl_dbi(&p->pci, GS101_PCIE_RC_EXP_CAP + PCI_EXP_LNKCTL);
+	pci_read_config_dword(ep, GS101_PCIE_EP_EXP_CAP + PCI_EXP_LNKCTL, &epv);
+	if (!((rc | epv) & PCI_EXP_LNKCTL_ASPMC))
+		return p->l1ss_fremd;
+	if (!p->l1ss_fremd)
+		dev_err(p->dev, "L1ss: ASPM steht schon in LNKCTL (RC 0x%04x, EP 0x%04x), nicht von l1ss_ctrl gesetzt – ASPM-Kern aktiv? L1ss gesperrt\n",
+			rc & 0xffff, epv & 0xffff);
+	p->l1ss_fremd = true;
+	return true;
+}
+
+/* Einschaltfolge (Android set_l1ss, enable, Maske 0). Unter gs101_pcie_pm_lock, Link an, @ep da. */
+static int gs101_pcie_l1ss_einschalten(struct gs101_pcie *p, struct pci_dev *ep)
+{
+	struct gs101_pcie_l1ss_ctx c = { p, ep };
+	int ret;
+
+	if (!p->l1ss_link) {
+		dev_warn_ratelimited(p->dev, "L1ss: Link ohne L1ss-Vorbereitung aufgebaut – erst Link aus/an\n");
+		return -EAGAIN;
+	}
+	ret = gs101_pcie_l1ss_offsets(p, ep);
+	if (ret)
+		return ret;
+	if (gs101_pcie_l1ss_waechter(p, ep))
+		return -EPERM;
+	p->l1ss_an = true;	/* ab jetzt können Bits stehen, auch wenn die Folge abbricht */
+	p->l1ss_ein++;
+	ret = gs101_pcie_cfg_run(&gs101_pcie_l1ss_ein, &gs101_pcie_l1ss_io, &c, true);
+	if (ret)
+		dev_err(p->dev, "L1ss: Einschaltfolge abgebrochen (%d)\n", ret);
+	return ret;
+}
+
+/* Ausschaltfolge, falls eingeschaltet; die Sperrmaske bleibt. Unter gs101_pcie_pm_lock. */
+static void gs101_pcie_l1ss_ruecknahme(struct gs101_pcie *p, struct pci_dev *ep)
+{
+	struct gs101_pcie_l1ss_ctx c = { p, ep };
+	int ret;
+
+	if (!p->l1ss_an || READ_ONCE(p->state) != GS101_PCIE_AN)
+		return;
+	p->l1ss_ausg++;
+	ret = gs101_pcie_cfg_run(&gs101_pcie_l1ss_aus, &gs101_pcie_l1ss_io, &c, !!ep);
+	if (ret)
+		dev_err(p->dev, "L1ss: Ausschaltfolge abgebrochen (%d)\n", ret);
+	p->l1ss_an = false;
+}
+
+/*
+ * Android exynos_pcie_l1_exit (:3774–3826): nur bei freier Sperrmaske den
+ * Link per Software aus L1 holen, bis 300 × 10 µs auf L0 warten, zurück in
+ * den Hardware-Modus. Statt Androids eigenem Spinlock cfg_lock: der hält
+ * zugleich den Zustand „an“ fest (ELBI ohne Takt hinge). bcmdhd ruft die
+ * Funktion in unserem Bau nicht auf.
+ */
+#define GS101_PCIE_L1_EXIT_TRIES	300	/* MAX_L1_EXIT_TIMEOUT */
+
 int exynos_pcie_l1_exit(int ch_num)
 {
-	return gs101_pcie_compat_ch(ch_num);
+	struct gs101_pcie *p;
+	void __iomem *elbi;
+	unsigned long flags;
+	unsigned int count = 0;
+	u32 val = 0;
+	int ret = 0;
+
+	if (gs101_pcie_compat_ch(ch_num))
+		return -ENODEV;
+	p = READ_ONCE(gs101_pcie_inst);
+	if (!gs101_pcie_l1ss_schalter() || !p)
+		return 0;
+	elbi = p->base[GS101_PCIE_RG_ELBI];
+
+	raw_spin_lock_irqsave(&p->cfg_lock, flags);
+	if (p->state == GS101_PCIE_AN && !READ_ONCE(p->l1ss_maske)) {
+		writel(1, elbi + ELBI_APP_REQ_EXIT_L1);
+		val = readl(elbi + ELBI_APP_REQ_EXIT_L1_MODE);
+		writel(val & ~APP_REQ_EXIT_L1_MODE, elbi + ELBI_APP_REQ_EXIT_L1_MODE);
+
+		while (count < GS101_PCIE_L1_EXIT_TRIES) {
+			val = readl(elbi + ELBI_RDLH_LINKUP) & GS101_LTSSM_MASK;
+			if (val == GS101_LTSSM_L0)
+				break;
+			count++;
+			udelay(10);
+		}
+		if (count >= GS101_PCIE_L1_EXIT_TRIES)
+			ret = -EPIPE;
+
+		val = readl(elbi + ELBI_APP_REQ_EXIT_L1_MODE);
+		writel(val | APP_REQ_EXIT_L1_MODE, elbi + ELBI_APP_REQ_EXIT_L1_MODE);
+		writel(0, elbi + ELBI_APP_REQ_EXIT_L1);
+	}
+	raw_spin_unlock_irqrestore(&p->cfg_lock, flags);
+	if (ret)
+		dev_err(p->dev, "l1_exit: kein L0 (LTSSM 0x%02x nach %u Versuchen)\n", val, count);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(exynos_pcie_l1_exit);
 
+/*
+ * Android exynos_pcie_rc_l1ss_ctrl/exynos_pcie_rc_set_l1ss (:3828–4282).
+ * Rückgaben wie dort: -1 bei Link aus (nur die Maske), 0 sonst; zusätzlich
+ * Fehler, wenn die Einschaltfolge abgelehnt wird. Sperre: gs101_pcie_pm_lock
+ * statt Androids conf_lock – alle Aufrufer laufen im Prozesskontext, und der
+ * Link kann darunter nicht aus- oder angehen.
+ */
 int exynos_pcie_rc_l1ss_ctrl(int enable, int id, int ch_num)
 {
-	return gs101_pcie_compat_ch(ch_num);
+	enum gs101_pcie_l1ss_tun tun;
+	struct pci_dev *rp, *ep;
+	struct gs101_pcie *p;
+	int ret = 0;
+
+	if (gs101_pcie_compat_ch(ch_num))
+		return -ENODEV;
+	guard(mutex)(&gs101_pcie_pm_lock);
+	p = gs101_pcie_inst;
+	if (!p)
+		return 0;
+	rp = gs101_pcie_rp(p);
+	ep = gs101_pcie_ep(rp);
+	tun = gs101_pcie_l1ss_step(&p->l1ss_maske, enable, id,
+				   READ_ONCE(p->state) == GS101_PCIE_AN && ep);
+	if (gs101_pcie_l1ss_schalter()) {
+		switch (tun) {
+		case GS101_PCIE_L1SS_AN:
+			ret = gs101_pcie_l1ss_einschalten(p, ep);
+			break;
+		case GS101_PCIE_L1SS_AUS:
+			gs101_pcie_l1ss_ruecknahme(p, ep);
+			break;
+		case GS101_PCIE_L1SS_SPAETER:
+			ret = -1;
+			break;
+		case GS101_PCIE_L1SS_NICHTS:
+			break;
+		}
+	}
+	pci_dev_put(ep);
+	pci_dev_put(rp);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(exynos_pcie_rc_l1ss_ctrl);
+
+/*
+ * Notschalter zur Laufzeit: 1 → 0 nimmt eine stehende Einschaltfolge zurück
+ * und sperrt; 0 → 1 wirkt erst am nächsten Link-Aufbau (I/A, LNKCAP, L1SS-
+ * Fähigkeit des RC) und mit dem nächsten Einschalten durch bcmdhd.
+ */
+static int gs101_pcie_l1ss_param_set(const char *val, const struct kernel_param *kp)
+{
+	struct pci_dev *rp, *ep;
+	bool neu;
+	int ret;
+
+	ret = kstrtobool(val, &neu);
+	if (ret)
+		return ret;
+	guard(mutex)(&gs101_pcie_pm_lock);
+	if (!neu && gs101_pcie_inst) {
+		rp = gs101_pcie_rp(gs101_pcie_inst);
+		ep = gs101_pcie_ep(rp);
+		gs101_pcie_l1ss_ruecknahme(gs101_pcie_inst, ep);
+		pci_dev_put(ep);
+		pci_dev_put(rp);
+	}
+	WRITE_ONCE(gs101_pcie_l1ss, neu);
+	return 0;
+}
+
+static const struct kernel_param_ops gs101_pcie_l1ss_param_ops = {
+	.set = gs101_pcie_l1ss_param_set,
+	.get = param_get_bool,
+};
+module_param_cb(l1ss, &gs101_pcie_l1ss_param_ops, &gs101_pcie_l1ss, 0644);
+MODULE_PARM_DESC(l1ss, "ASPM L1/L1-Substates am WLAN-Kanal wie Android (0 = aus, Vorgabe)");
 
 int exynos_pcie_register_event(struct exynos_pcie_register_event *reg)
 {
@@ -377,6 +631,133 @@ static const struct file_operations gs101_pcie_wlan_fops = {
 	.write = gs101_pcie_wlan_write,
 };
 
+/*
+ * Diagnose und Handschalter (Android: sysfs l12_state, PCS PM_POWER_STATE,
+ * Verlaufspuffer). Erst ELBI/PCS, dann DBI (weckt den Link nicht:
+ * DBI_L1_EXIT_DISABLE), zuletzt das Endgerät – dessen Konfigzugriff holt den
+ * Link aus L1, der PCS-Zustand oben ist also der vor dem Lesen.
+ */
+#define PCS_PM_POWER_STATE		0x188
+#define ELBI_HISTORY_REG(x)		(0xc0c + (x) * 4)
+#define GS101_PCIE_HISTORY_N		32
+
+static int gs101_pcie_l1ss_show(struct seq_file *s, void *data)
+{
+	struct gs101_pcie *p = s->private;
+	struct pci_dev *rp, *ep;
+	u32 v, v2;
+	int i;
+
+	guard(mutex)(&gs101_pcie_pm_lock);
+	if (gs101_pcie_inst != p) {
+		seq_puts(s, "Zustand      abgemeldet\n");
+		return 0;
+	}
+	seq_printf(s, "Schalter     %d, Link %s L1ss aufgebaut%s\n", gs101_pcie_l1ss_schalter(),
+		   p->l1ss_link ? "für" : "ohne", p->ia_ok ? "" : ", I/A fehlt im DT");
+	seq_printf(s, "Zustand      %s%s\n", p->l1ss_an ? "an" : "aus",
+		   p->l1ss_fremd ? ", gesperrt (fremdes ASPM in LNKCTL)" : "");
+	seq_printf(s, "Sperrmaske   0x%08x%s\n", p->l1ss_maske,
+		   p->l1ss_maske & PCIE_L1SS_CTRL_WIFI ? " WIFI" : "");
+	seq_printf(s, "Folgen       ein %u, aus %u\n", p->l1ss_ein, p->l1ss_ausg);
+	if (READ_ONCE(p->state) != GS101_PCIE_AN) {
+		seq_puts(s, "Link         aus: Register nicht gelesen\n");
+		return 0;
+	}
+	v = readl(p->base[GS101_PCIE_RG_PCS] + PCS_PM_POWER_STATE);
+	seq_printf(s, "PCS-Zustand  %u %s (0x%08x)\n", v & 0x7, gs101_pcie_pm_state_name(v), v);
+	v = readl(p->base[GS101_PCIE_RG_ELBI] + ELBI_RDLH_LINKUP) & GS101_LTSSM_MASK;
+	seq_printf(s, "LTSSM        0x%02x %s\n", v, gs101_pcie_ltssm_name(v));
+	v = readl(p->base[GS101_PCIE_RG_ELBI] + ELBI_STATE_HISTORY_CHECK);
+	seq_printf(s, "Verlauf      %s (0x%08x), jüngster Eintrag zuerst\n",
+		   p->l1ss_link ? "an" : "nicht eingeschaltet", v);
+	for (i = GS101_PCIE_HISTORY_N - 1; p->l1ss_link && i >= 0; i--) {
+		v = readl(p->base[GS101_PCIE_RG_ELBI] + ELBI_HISTORY_REG(i));
+		seq_printf(s, "  [%2d] LTSSM 0x%02x %-16s L1sub 0x%x D 0x%x\n", i, (v >> 16) & 0x3f,
+			   gs101_pcie_ltssm_name(v >> 16), v & 0x7, (v >> 8) & 0x7);
+	}
+	i = dw_pcie_find_capability(&p->pci, PCI_CAP_ID_EXP);
+	seq_printf(s, "RC LNKCAP    0x%08x  LNKCTL 0x%04x  DEVCTL2 0x%04x\n",
+		   dw_pcie_readl_dbi(&p->pci, i + PCI_EXP_LNKCAP),
+		   dw_pcie_readw_dbi(&p->pci, i + PCI_EXP_LNKCTL),
+		   dw_pcie_readw_dbi(&p->pci, i + PCI_EXP_DEVCTL2));
+	i = dw_pcie_find_ext_capability(&p->pci, PCI_EXT_CAP_ID_L1SS);
+	if (i)
+		seq_printf(s, "RC L1SS      Cap 0x%08x  CTL1 0x%08x  CTL2 0x%08x  (bei 0x%x)\n",
+			   dw_pcie_readl_dbi(&p->pci, i + PCI_L1SS_CAP),
+			   dw_pcie_readl_dbi(&p->pci, i + PCI_L1SS_CTL1),
+			   dw_pcie_readl_dbi(&p->pci, i + PCI_L1SS_CTL2), i);
+	seq_printf(s, "RC 0xB44     0x%08x\n", dw_pcie_readl_dbi(&p->pci, 0xb44));
+
+	rp = gs101_pcie_rp(p);
+	ep = gs101_pcie_ep(rp);
+	if (ep) {
+		u16 lnkctl = 0, devctl2 = 0;
+
+		pcie_capability_read_word(ep, PCI_EXP_LNKCTL, &lnkctl);
+		pcie_capability_read_word(ep, PCI_EXP_DEVCTL2, &devctl2);
+		seq_printf(s, "EP EXP       bei 0x%x  LNKCTL 0x%04x  DEVCTL2 0x%04x\n", ep->pcie_cap,
+			   lnkctl, devctl2);
+		i = pci_find_ext_capability(ep, PCI_EXT_CAP_ID_L1SS);
+		if (i) {
+			pci_read_config_dword(ep, i + PCI_L1SS_CTL1, &v);
+			pci_read_config_dword(ep, i + PCI_L1SS_CTL2, &v2);
+			seq_printf(s, "EP L1SS      CTL1 0x%08x  CTL2 0x%08x  (bei 0x%x)\n", v, v2, i);
+		}
+		i = pci_find_ext_capability(ep, PCI_EXT_CAP_ID_LTR);
+		if (i) {
+			pci_read_config_dword(ep, i + PCI_LTR_MAX_SNOOP_LAT, &v);
+			seq_printf(s, "EP LTR       0x%08x  (bei 0x%x)\n", v, i);
+		}
+	} else {
+		seq_puts(s, "EP           keins\n");
+	}
+	pci_dev_put(ep);
+	pci_dev_put(rp);
+	return 0;
+}
+
+static int gs101_pcie_l1ss_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, gs101_pcie_l1ss_show, inode->i_private);
+}
+
+/* „an“/„aus“ wie Androids l12_state (Sperrer TEST); „exit“ löst exynos_pcie_l1_exit aus */
+static ssize_t gs101_pcie_l1ss_write(struct file *file, const char __user *ubuf,
+				     size_t len, loff_t *ppos)
+{
+	char buf[12];
+	int ret;
+
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+	if (!gs101_pcie_l1ss_schalter())
+		return -EACCES;		/* Schalter aus: abgelehnt */
+	if (sysfs_streq(buf, "an"))
+		ret = exynos_pcie_rc_l1ss_ctrl(1, PCIE_L1SS_CTRL_TEST, GS101_PCIE_WLAN_CH);
+	else if (sysfs_streq(buf, "aus"))
+		ret = exynos_pcie_rc_l1ss_ctrl(0, PCIE_L1SS_CTRL_TEST, GS101_PCIE_WLAN_CH);
+	else if (sysfs_streq(buf, "exit"))
+		ret = exynos_pcie_l1_exit(GS101_PCIE_WLAN_CH);
+	else
+		return -EINVAL;
+	if (ret == -1)			/* Android: Link aus, nur die Maske geführt */
+		return -ENOLINK;
+	return ret ? ret : len;
+}
+
+static const struct file_operations gs101_pcie_l1ss_fops = {
+	.owner = THIS_MODULE,
+	.open = gs101_pcie_l1ss_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+	.write = gs101_pcie_l1ss_write,
+};
+
 int gs101_pcie_compat_init(struct gs101_pcie *p)
 {
 	raw_spin_lock_init(&p->cfg_lock);
@@ -408,8 +789,20 @@ void gs101_pcie_compat_attach(struct gs101_pcie *p)
 		pci_dev_put(rp);
 	}
 	debugfs_create_file("wlan", 0600, p->debugfs, p, &gs101_pcie_wlan_fops);
+	debugfs_create_file("l1ss", 0600, p->debugfs, p, &gs101_pcie_l1ss_fops);
 	guard(mutex)(&gs101_pcie_pm_lock);
 	gs101_pcie_inst = p;
+	/* Wächter gleich nach der Aufzählung: hat der ASPM-Kern schon etwas eingeschaltet? */
+	if (p->l1ss_link) {
+		struct pci_dev *ep;
+
+		rp = gs101_pcie_rp(p);
+		ep = gs101_pcie_ep(rp);
+		if (ep && !gs101_pcie_l1ss_offsets(p, ep))
+			gs101_pcie_l1ss_waechter(p, ep);
+		pci_dev_put(ep);
+		pci_dev_put(rp);
+	}
 }
 
 void gs101_pcie_compat_detach(struct gs101_pcie *p)

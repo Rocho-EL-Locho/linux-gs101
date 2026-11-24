@@ -17,8 +17,19 @@ enum gs101_pcie_rg {
 	GS101_PCIE_RG_ELBI,	/* „elbi“ 0x14520000 */
 	GS101_PCIE_RG_PHY,	/* „phy“  0x14550000 */
 	GS101_PCIE_RG_PCS,	/* „pcs“  0x14540000 */
+	GS101_PCIE_RG_IA,	/* „ia“   0x14500000, nur mit L1ss (I/A-Sequenzer) */
 	GS101_PCIE_RG_COUNT,
 };
+
+/*
+ * Physische Basen von Kanal 1, die der I/A-Sequenzer als Werte bekommt
+ * (Android: aus den Ressourcen, Kommentar in exynos_pcie_rc_use_ia: „ch1>
+ * 0x1452_0000 / 0x1455_0000 / 0x1450_0000“). Der Treiber vergleicht sie beim
+ * Probe mit dem DT.
+ */
+#define GS101_PCIE_ELBI_PHYS	0x14520000
+#define GS101_PCIE_PHY_PHYS	0x14550000
+#define GS101_PCIE_IA_PHYS	0x14500000
 
 enum gs101_pcie_kind {
 	GS101_PCIE_OP_WRITE,	/* reg = val */
@@ -50,6 +61,7 @@ struct gs101_pcie_seq {
 extern const struct gs101_pcie_seq gs101_pcie_phy_config;	/* CAL pcie_phy_config */
 extern const struct gs101_pcie_seq gs101_pcie_phy_pwrdn;	/* CAL phy_all_pwrdn */
 extern const struct gs101_pcie_seq gs101_pcie_phy_pwrdn_clear;	/* CAL phy_all_pwrdn_clear */
+extern const struct gs101_pcie_seq gs101_pcie_ia;		/* exynos_pcie_rc_use_ia */
 
 /* Vor dem PHY-Aufbau (Review C.1): LTSSM aus, alle ELBI-IRQ-Freigaben 0 */
 extern const struct gs101_pcie_seq gs101_pcie_core_pre;
@@ -116,5 +128,65 @@ int gs101_pcie_event_set(struct exynos_pcie_register_event **slot,
 int gs101_pcie_event_clear(struct exynos_pcie_register_event **slot,
 			   struct exynos_pcie_register_event *reg);
 bool gs101_pcie_event_wanted(const struct exynos_pcie_register_event *reg, u32 event);
+
+/*
+ * ASPM L1 / L1-Substates wie Android exynos_pcie_rc_set_l1ss() für
+ * EP_BCM_WIFI (Plan docs/wlan/2026-11-24-pcie-l1ss-portierungsplan.md 1.3/1.4).
+ *
+ * Sperrmaske (Android l1ss_ctrl_id_state): ein Bit je Sperrer
+ * (PCIE_L1SS_CTRL_*), 0 = L1ss erlaubt. gs101_pcie_l1ss_step() führt die
+ * Maske für einen Aufruf von exynos_pcie_rc_l1ss_ctrl() nach und sagt, was
+ * mit den Registern zu tun ist.
+ */
+enum gs101_pcie_l1ss_tun {
+	GS101_PCIE_L1SS_NICHTS,		/* nur die Maske */
+	GS101_PCIE_L1SS_AN,		/* Einschaltfolge schreiben (auch wenn schon an) */
+	GS101_PCIE_L1SS_AUS,		/* Ausschaltfolge schreiben */
+	GS101_PCIE_L1SS_SPAETER,	/* Link nicht oben: nur die Maske, Android meldet -1 */
+};
+
+enum gs101_pcie_l1ss_tun gs101_pcie_l1ss_step(u32 *maske, bool enable, u32 id, bool link_an);
+
+/*
+ * Konfigurationsregister von Root-Port (RC, über DBI) und Endgerät (EP):
+ * reg = (reg & ~clr) | set; mit @voll ohne vorheriges Lesen reg = set. Alle
+ * Zugriffe 32 Bit breit an Androids festen Offsets.
+ */
+struct gs101_pcie_cfg_op {
+	u8 ep;			/* 0 = RC, 1 = EP */
+	u8 voll;
+	u16 off;
+	u32 clr;
+	u32 set;
+};
+
+struct gs101_pcie_cfg_seq {
+	const struct gs101_pcie_cfg_op *ops;
+	unsigned int n;
+};
+
+struct gs101_pcie_cfg_io {
+	int (*rd)(void *ctx, bool ep, u32 off, u32 *val);
+	int (*wr)(void *ctx, bool ep, u32 off, u32 val);
+};
+
+extern const struct gs101_pcie_cfg_seq gs101_pcie_l1ss_ein;	/* set_l1ss, enable */
+extern const struct gs101_pcie_cfg_seq gs101_pcie_l1ss_aus;	/* set_l1ss, disable */
+
+/* Ohne @mit_ep (Endgerät fehlt) werden die EP-Schritte übersprungen; erster Fehler bricht ab */
+int gs101_pcie_cfg_run(const struct gs101_pcie_cfg_seq *seq, const struct gs101_pcie_cfg_io *io,
+		       void *ctx, bool mit_ep);
+
+/* Androids feste Lage der Capabilities (pcie-exynos-rc.h), vor dem Schreiben geprüft */
+#define GS101_PCIE_RC_EXP_CAP		0x70	/* PCIE_CAP_OFFSET */
+#define GS101_PCIE_RC_L1SS_CAP		0x194	/* PCIE_LINK_L1SS_CONTROL 0x19C − 8 */
+#define GS101_PCIE_EP_EXP_CAP		0xac	/* WIFI_L1SS_LINKCTRL 0xBC − 0x10 */
+#define GS101_PCIE_EP_LTR_CAP		0x1b0	/* WIFI_L1SS_LTR_LATENCY 0x1B4 − 4 */
+#define GS101_PCIE_EP_L1SS_CAP		0x240	/* WIFI_L1SS_CAPID */
+
+bool gs101_pcie_l1ss_offsets_ok(u32 rc_exp, u32 rc_l1ss, u32 ep_exp, u32 ep_ltr, u32 ep_l1ss);
+
+/* PCS PM_POWER_STATE (0x188) Bits 2:0, Namen wie Android (L0 … L1.2) */
+const char *gs101_pcie_pm_state_name(u32 pm);
 
 #endif

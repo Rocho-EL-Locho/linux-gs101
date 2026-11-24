@@ -2,7 +2,9 @@
 /*
  * PCIe-Controller des Google gs101 (Pixel 6), Kanal 1 (HSI2, „GEN4_1“,
  * Instanz 003) zum WLAN-Chip BCM4389: DesignWare-Glue. Baut beim Probe den
- * Link auf (x1 Gen2, INTx, ohne ASPM) und beim Remove/Shutdown wieder ab.
+ * Link auf (x1 Gen2, INTx; ASPM L1/L1-Substates nur mit pcie_gs101.l1ss=1,
+ * dann schaltet sie bcmdhd über pcie-gs101-exynos.c) und beim
+ * Remove/Shutdown wieder ab.
  * Reihenfolgen und Werte nach Googles pcie-exynos-rc.c (establish_link,
  * poweron, poweroff, setup_rc) und pcie-exynos-gs101-rc-cal.c; die PHY-
  * Abläufe stehen als Daten in pcie-gs101-cal.c. Phase C.1, Spec
@@ -44,11 +46,9 @@
 #define  IRQ1_LINK_DOWN			BIT(10)
 #define  IRQ2_CPL_TIMEOUT		BIT(24)
 #define ELBI_APP_LTSSM_ENABLE		0x054
-#define ELBI_APP_REQ_EXIT_L1		0x06c
 #define ELBI_DEVICE_TYPE		0x080
 #define  DEVICE_TYPE_RC			0x4
 #define ELBI_XMIT_PME_TURNOFF		0x118
-#define ELBI_RDLH_LINKUP		0x2c8
 #define ELBI_LINKDOWN_RST_CTRL_SEL	0x3a0
 #define  LINKDOWN_RST_MANUAL		BIT(1)
 #define ELBI_SOFT_RESET			0x3a4
@@ -56,13 +56,15 @@
 #define  SOFT_NON_STICKY_RESET		BIT(3)
 #define ELBI_QCH_SEL			0x3a8
 #define  QCH_GATING_ALL			GENMASK(11, 0)	/* PMU 11:8, APB 7:4, AXI 3:0 */
-#define ELBI_APP_REQ_EXIT_L1_MODE	0x3bc
-#define  APP_REQ_EXIT_L1_MODE		BIT(0)
-#define  L1_REQ_NAK_CONTROL_MASTER	BIT(4)
+#define  L1_REQ_NAK_CONTROL_MASTER	BIT(4)	/* in ELBI_APP_REQ_EXIT_L1_MODE */
 #define ELBI_MSTR_PEND_SEL_NAK		0x474
 #define  NACK_ENABLE			BIT(0)
 #define ELBI_DBI_L1_EXIT_DISABLE	0x1078
 #define  DBI_L1_EXIT_DISABLE		BIT(0)
+#define  HISTORY_BUFFER_ENABLE		0x3	/* in ELBI_STATE_HISTORY_CHECK */
+#define  HISTORY_BUFFER_CONDITION_SEL	BIT(2)
+#define ELBI_STATE_POWER_S		0xc04
+#define ELBI_STATE_POWER_M		0xc08
 
 /* PHY-Status nach phy_config (Android establish_link) */
 #define PHY_PLL_LOCK			0x3f0
@@ -77,6 +79,8 @@
 #define  GEN3_EQ_OFF			0x12000
 #define DBI_AUX_CLK_FREQ_OFF		0xb40
 #define  AUX_CLK_FREQ_26MHZ		0x1a
+#define DBI_L1_SUBSTATES_OFF		0xb44	/* Android: Dauer L1.2/L1.2-Eintritt */
+#define  L1_SUB_VAL			0xea
 #define GS101_PCIE_DEVICE_ID		(0xecec + 1)	/* Android: PCI_DEVICE_ID_EXYNOS + Kanal */
 
 /* CMU_HSI2 CONTROLLER_OPTION (Bereich „cmu“ = 0x14400800) */
@@ -141,12 +145,34 @@ int gs101_pcie_chip_power(struct gs101_pcie *p, bool on)
 	return ret;
 }
 
+/*
+ * Wird dieser Link für L1ss aufgebaut? Fest für die Dauer des Links, weil
+ * I/A-Sequenzer, LNKCAP und die L1SS-Fähigkeit des RC nur beim Aufbau gesetzt
+ * werden. Voraussetzung ist die Kernel-Zeile „pcie_aspm=off“: sonst schaltet
+ * der ASPM-Kern von 7.3 bei der Aufzählung L0s/L1 selbst ein (vor dem
+ * Firmware-Download, Plan 3.3). Von hier aus lässt sich das nicht vorab
+ * prüfen (pcie_aspm_support_enabled() ist für Module nicht exportiert); der
+ * Wächter in pcie-gs101-exynos.c meldet es nach der Aufzählung.
+ */
+static bool gs101_pcie_l1ss_wahl(struct gs101_pcie *p)
+{
+	if (!gs101_pcie_l1ss_schalter())
+		return false;
+	if (!p->ia_ok) {
+		dev_err(p->dev, "L1ss: I/A-Bereich oder -Takt fehlt im DT, bleibt aus\n");
+		return false;
+	}
+	return true;
+}
+
 /* Schritte 1–4 (Spec 3.3): Regler, PHY-Isolation, Takte, OSCCLK-Gating */
 static int gs101_pcie_power_on(struct gs101_pcie *p)
 {
 	bool chip_was_on = p->chip_on;
 	int ret;
 
+	p->l1ss_link = gs101_pcie_l1ss_wahl(p);
+	p->pci.l1ss_support = p->l1ss_link;	/* sonst löscht dw_pcie_setup_rc() die L1SS-Fähigkeit */
 	ret = regulator_enable(p->vdd18);
 	if (ret)
 		return ret;
@@ -162,10 +188,18 @@ static int gs101_pcie_power_on(struct gs101_pcie *p)
 	ret = clk_bulk_prepare_enable(p->num_clks, p->clks);
 	if (ret)
 		goto err_isol;
+	if (p->l1ss_link) {	/* vor dem ersten Zugriff auf den I/A-Block (core_up) */
+		ret = clk_bulk_prepare_enable(p->num_ia_clks, p->ia_clks);
+		if (ret)
+			goto err_clks;
+		p->ia_clk_on = true;
+	}
 	gs101_pcie_osc_gating(p, false);
 	p->powered = true;
 	return 0;
 
+err_clks:
+	clk_bulk_disable_unprepare(p->num_clks, p->clks);
 err_isol:
 	regmap_update_bits(p->pmu, p->pmu_off, PMU_PHY_BYPASS, 0);
 err_vpcie:
@@ -184,6 +218,10 @@ static void gs101_pcie_power_off(struct gs101_pcie *p)
 	if (!p->powered)
 		return;
 	gs101_pcie_osc_gating(p, true);		/* Bootloader-Zustand */
+	if (p->ia_clk_on) {
+		clk_bulk_disable_unprepare(p->num_ia_clks, p->ia_clks);
+		p->ia_clk_on = false;
+	}
 	clk_bulk_disable_unprepare(p->num_clks, p->clks);
 	regmap_update_bits(p->pmu, p->pmu_off, PMU_PHY_BYPASS, 0);
 	regulator_disable(p->vdd085);
@@ -206,6 +244,13 @@ static int gs101_pcie_core_up(struct gs101_pcie *p)
 		ret = gs101_pcie_seq_run(p->base, &gs101_pcie_phy_pwrdn_clear);
 	if (!ret)
 		ret = gs101_pcie_seq_run(p->base, &gs101_pcie_phy_config);
+	/*
+	 * Android exynos_pcie_rc_use_ia („Added for CDR Lock“), direkt nach
+	 * phy_config: Hardware-Ablauf für den L1.2-Ausstieg. Nur mit L1ss –
+	 * ohne den Schalter kein Zugriff auf den I/A-Block (Android: immer).
+	 */
+	if (!ret && p->l1ss_link)
+		ret = gs101_pcie_seq_run(p->base, &gs101_pcie_ia);
 	if (ret)
 		return ret;
 
@@ -261,16 +306,22 @@ static void gs101_pcie_rc_setup(struct gs101_pcie *p)
 	dw_pcie_writew_dbi(pci, PCI_DEVICE_ID, GS101_PCIE_DEVICE_ID);
 
 	/*
-	 * Ohne ASPM-Unterstützung melden: 7.3 schaltet auf DT-Plattformen L0s/L1
-	 * sonst von selbst ein (pcie_aspm_override_default_link_state); C.1
-	 * läuft ohne ASPM, L1SS blendet der DW-Kern ohnehin aus.
+	 * Ohne L1ss ohne ASPM-Unterstützung melden: 7.3 schaltet auf DT-Plattformen
+	 * L0s/L1 sonst von selbst ein (pcie_aspm_override_default_link_state),
+	 * L1SS blendet der DW-Kern ohnehin aus. Mit L1ss bleibt das ASPM-Feld wie
+	 * bei Android so, wie die Hardware es meldet; der ASPM-Kern muss dann per
+	 * „pcie_aspm=off“ still sein (gs101_pcie_l1ss_wahl).
 	 */
 	v = dw_pcie_readl_dbi(pci, exp + PCI_EXP_LNKCAP);
-	v &= ~(PCI_EXP_LNKCAP_L1EL | PCI_EXP_LNKCAP_SLS | PCI_EXP_LNKCAP_ASPMS);
+	v &= ~(PCI_EXP_LNKCAP_L1EL | PCI_EXP_LNKCAP_SLS);
+	if (!p->l1ss_link)
+		v &= ~PCI_EXP_LNKCAP_ASPMS;
 	v |= FIELD_PREP(PCI_EXP_LNKCAP_L1EL, 7) | pci->max_link_speed;	/* L1-Exit 64 µs */
 	dw_pcie_writel_dbi(pci, exp + PCI_EXP_LNKCAP, v);
 
 	dw_pcie_writel_dbi(pci, DBI_AUX_CLK_FREQ_OFF, AUX_CLK_FREQ_26MHZ);
+	if (p->l1ss_link)
+		dw_pcie_writel_dbi(pci, DBI_L1_SUBSTATES_OFF, L1_SUB_VAL);
 	if (pm)
 		dw_pcie_writel_dbi(pci, pm + PCI_PM_CTRL, 0);
 
@@ -390,6 +441,13 @@ void gs101_pcie_link_off(struct gs101_pcie *p)
 	if (v >= GS101_LTSSM_RCVRY_LOCK && v <= GS101_LTSSM_L1_IDLE)
 		gs101_pcie_pme_turn_off(p);
 
+	/* die L1ss-Register sind mit dem Link weg; bcmdhd schaltet nach dem Aufbau neu ein */
+	p->l1ss_an = false;
+	p->l1ss_fremd = false;
+	if (p->l1ss_link)	/* Android poweroff: „Disable history buffer“ */
+		elbi_w(p, ELBI_STATE_HISTORY_CHECK,
+		       elbi_r(p, ELBI_STATE_HISTORY_CHECK) & ~HISTORY_BUFFER_ENABLE);
+
 	gpiod_set_value_cansleep(p->perst, 1);
 	elbi_w(p, ELBI_APP_LTSSM_ENABLE, 0);
 	v = elbi_r(p, ELBI_SOFT_RESET);
@@ -445,6 +503,15 @@ static void gs101_pcie_host_post_init(struct dw_pcie_rp *pp)
 {
 	struct gs101_pcie *p = to_gs101_pcie(to_dw_pcie_from_pp(pp));
 
+	/* Android poweron nach establish_link: Verlaufspuffer (LTSSM, L1sub, D-Zustand) an */
+	if (p->l1ss_link) {
+		elbi_w(p, ELBI_STATE_HISTORY_CHECK,
+		       elbi_r(p, ELBI_STATE_HISTORY_CHECK) & ~HISTORY_BUFFER_CONDITION_SEL);
+		elbi_w(p, ELBI_STATE_POWER_S, 0xffffffff);
+		elbi_w(p, ELBI_STATE_POWER_M, 0xffffffff);
+		elbi_w(p, ELBI_STATE_HISTORY_CHECK,
+		       elbi_r(p, ELBI_STATE_HISTORY_CHECK) | HISTORY_BUFFER_ENABLE);
+	}
 	gs101_pcie_osc_gating(p, true);
 	/*
 	 * Erst alte Statusbits quittieren (ELBI überlebt das Aus, z. B. ein
@@ -618,6 +685,12 @@ static int gs101_pcie_probe(struct platform_device *pdev)
 		[GS101_PCIE_RG_ELBI] = "elbi",
 		[GS101_PCIE_RG_PHY] = "phy",
 		[GS101_PCIE_RG_PCS] = "pcs",
+		[GS101_PCIE_RG_IA] = "ia",
+	};
+	static const resource_size_t rg_phys[GS101_PCIE_RG_COUNT] = {
+		[GS101_PCIE_RG_ELBI] = GS101_PCIE_ELBI_PHYS,
+		[GS101_PCIE_RG_PHY] = GS101_PCIE_PHY_PHYS,
+		[GS101_PCIE_RG_IA] = GS101_PCIE_IA_PHYS,
 	};
 	struct device *dev = &pdev->dev;
 	struct resource *res;
@@ -636,7 +709,17 @@ static int gs101_pcie_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	p->ia_ok = true;
 	for (i = 0; i < GS101_PCIE_RG_COUNT; i++) {
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, rg_names[i]);
+		/* I/A fehlt in einem älteren DT: Treiber läuft, nur L1ss nicht */
+		if (!res && i == GS101_PCIE_RG_IA) {
+			p->ia_ok = false;
+			continue;
+		}
+		/* der I/A-Ablauf bekommt die Basen von Kanal 1 als feste Werte */
+		if (res && rg_phys[i] && res->start != rg_phys[i])
+			p->ia_ok = false;
 		p->base[i] = devm_platform_ioremap_resource_byname(pdev, rg_names[i]);
 		if (IS_ERR(p->base[i]))
 			return PTR_ERR(p->base[i]);
@@ -659,6 +742,19 @@ static int gs101_pcie_probe(struct platform_device *pdev)
 	p->num_clks = devm_clk_bulk_get_all(dev, &p->clks);
 	if (p->num_clks < 0)
 		return dev_err_probe(dev, p->num_clks, "Takte fehlen\n");
+	/*
+	 * Die Takte des I/A-Blocks stehen im DT am Ende (Namen „ia…“) und
+	 * laufen nur an einem Link mit L1ss – ohne den Schalter bleibt die
+	 * Taktliste, wie sie war.
+	 */
+	while (p->num_clks > 0 && p->clks[p->num_clks - 1].id &&
+	       str_has_prefix(p->clks[p->num_clks - 1].id, "ia")) {
+		p->num_clks--;
+		p->num_ia_clks++;
+	}
+	p->ia_clks = p->clks + p->num_clks;
+	if (!p->num_ia_clks)
+		p->ia_ok = false;
 
 	p->vdd18 = devm_regulator_get(dev, "vdd18");
 	if (IS_ERR(p->vdd18))

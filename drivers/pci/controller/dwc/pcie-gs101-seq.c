@@ -153,3 +153,118 @@ bool gs101_pcie_event_wanted(const struct exynos_pcie_register_event *reg, u32 e
 {
 	return reg && reg->callback && (reg->events & event);
 }
+
+enum gs101_pcie_l1ss_tun gs101_pcie_l1ss_step(u32 *maske, bool enable, u32 id, bool link_an)
+{
+	bool war_frei = !*maske;
+
+	if (enable)
+		*maske &= ~id;
+	else
+		*maske |= id;
+	if (!link_an)
+		return GS101_PCIE_L1SS_SPAETER;
+	if (enable)
+		return *maske ? GS101_PCIE_L1SS_NICHTS : GS101_PCIE_L1SS_AN;
+	return war_frei ? GS101_PCIE_L1SS_AUS : GS101_PCIE_L1SS_NICHTS;
+}
+
+/* Register und Werte: Android pcie-exynos-rc.h (RC :140–176, EP :233–264) */
+#define RC_LNKCTL		0x080	/* PCIE_CAP_OFFSET + PCI_EXP_LNKCTL */
+#define RC_DEVCTL2		0x098	/* PCIE_CAP_OFFSET + PCI_EXP_DEVCTL2 */
+#define RC_L1SS_CTL1		0x19c	/* PCIE_LINK_L1SS_CONTROL */
+#define RC_L1SS_CTL2		0x1a0	/* PCIE_LINK_L1SS_CONTROL2 */
+#define RC_L1_SUBSTATES		0xb44	/* PCIE_L1_SUBSTATES_OFF */
+#define EP_LNKCTL		0x0bc	/* WIFI_L1SS_LINKCTRL */
+#define EP_DEVCTL2		0x0d4	/* WIFI_PCI_EXP_DEVCTL2 */
+#define EP_LTR_LATENCY		0x1b4	/* WIFI_L1SS_LTR_LATENCY */
+#define EP_L1SS_CTL1		0x248	/* WIFI_L1SS_CONTROL */
+#define EP_L1SS_CTL2		0x24c	/* WIFI_L1SS_CONTROL2 */
+
+#define TPOWERON_130US		0x69		/* PORT_LINK_TPOWERON_130US */
+#define L1_SUB_VAL		0xea		/* PCIE_L1_SUB_VAL */
+#define LTR_EN			0x400		/* PCI_EXP_DEVCTL2_LTR_EN */
+#define L12_LTR_THRESHOLD	(0x40a0U << 16)	/* PORT_LINK_L12_LTR_THRESHOLD: 160 × 1024 ns */
+#define RC_TCOMMON		(0x20 << 8)	/* PORT_LINK_TCOMMON_32US (ODER auf die Vorgabe) */
+#define EP_TCOMMON		(0xa << 8)	/* WIFI_COMMON_RESTORE_TIME */
+#define L1SS_ALLE		0xf		/* PORT_LINK_L1SS_ENABLE / WIFI_ALL_PM_ENABEL */
+#define LTR_3MS_3MS		0x10031003	/* MAX_(NO_)SNOOP_LAT_SCALE_MS | …_VALUE_3 */
+#define ASPMC			0x3		/* PCI_EXP_LNKCTL_ASPMC / WIFI_ASPM_CONTROL_MASK */
+#define ASPM_L1			0x2
+#define CCC			0x40		/* PCI_EXP_LNKCTL_CCC / WIFI_USE_SAME_REF_CLK */
+#define EP_CLKREQ_EN		0x100		/* WIFI_CLK_REQ_EN */
+
+#define CFG_W(e, o, v)		{ .ep = (e), .voll = 1, .off = (o), .clr = ~0U, .set = (v) }
+#define CFG_RMW(e, o, c, s)	{ .ep = (e), .off = (o), .clr = (c), .set = (s) }
+
+/* Android :3960–4045: 1. PCIPM RC, 2. PCIPM EP, 3. ASPM RC, 4. ASPM EP */
+static const struct gs101_pcie_cfg_op gs101_pcie_l1ss_ein_ops[] = {
+	CFG_W(0, RC_L1SS_CTL2, TPOWERON_130US),
+	CFG_W(0, RC_L1_SUBSTATES, L1_SUB_VAL),
+	CFG_RMW(0, RC_DEVCTL2, 0, LTR_EN),
+	CFG_RMW(0, RC_L1SS_CTL1, 0, L12_LTR_THRESHOLD | RC_TCOMMON | L1SS_ALLE),
+	CFG_W(1, EP_L1SS_CTL2, TPOWERON_130US),
+	CFG_W(1, EP_LTR_LATENCY, LTR_3MS_3MS),
+	CFG_RMW(1, EP_DEVCTL2, 0, LTR_EN),
+	CFG_RMW(1, EP_L1SS_CTL1, 0, L12_LTR_THRESHOLD | EP_TCOMMON | L1SS_ALLE),
+	CFG_RMW(0, RC_LNKCTL, ASPMC, CCC | ASPM_L1),
+	CFG_RMW(1, EP_LNKCTL, ASPMC, EP_CLKREQ_EN | CCC | ASPM_L1),
+};
+
+const struct gs101_pcie_cfg_seq gs101_pcie_l1ss_ein = {
+	gs101_pcie_l1ss_ein_ops, ARRAY_SIZE(gs101_pcie_l1ss_ein_ops)
+};
+
+/* Android :4169–4207: 1. ASPM EP, 2. ASPM RC, 3. PCIPM EP, 4. PCIPM RC; der Rest bleibt stehen */
+static const struct gs101_pcie_cfg_op gs101_pcie_l1ss_aus_ops[] = {
+	CFG_RMW(1, EP_LNKCTL, ASPMC, 0),
+	CFG_RMW(0, RC_LNKCTL, ASPMC, 0),
+	CFG_RMW(1, EP_L1SS_CTL1, L1SS_ALLE, 0),
+	CFG_RMW(0, RC_L1SS_CTL1, L1SS_ALLE, 0),
+};
+
+const struct gs101_pcie_cfg_seq gs101_pcie_l1ss_aus = {
+	gs101_pcie_l1ss_aus_ops, ARRAY_SIZE(gs101_pcie_l1ss_aus_ops)
+};
+
+int gs101_pcie_cfg_run(const struct gs101_pcie_cfg_seq *seq, const struct gs101_pcie_cfg_io *io,
+		       void *ctx, bool mit_ep)
+{
+	unsigned int i;
+	u32 val;
+	int ret;
+
+	for (i = 0; i < seq->n; i++) {
+		const struct gs101_pcie_cfg_op *op = &seq->ops[i];
+
+		if (op->ep && !mit_ep)
+			continue;
+		val = 0;
+		if (!op->voll) {
+			ret = io->rd(ctx, op->ep, op->off, &val);
+			if (ret)
+				return ret;
+		}
+		ret = io->wr(ctx, op->ep, op->off, (val & ~op->clr) | op->set);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+bool gs101_pcie_l1ss_offsets_ok(u32 rc_exp, u32 rc_l1ss, u32 ep_exp, u32 ep_ltr, u32 ep_l1ss)
+{
+	return rc_exp == GS101_PCIE_RC_EXP_CAP && rc_l1ss == GS101_PCIE_RC_L1SS_CAP &&
+	       ep_exp == GS101_PCIE_EP_EXP_CAP && ep_ltr == GS101_PCIE_EP_LTR_CAP &&
+	       ep_l1ss == GS101_PCIE_EP_L1SS_CAP;
+}
+
+const char *gs101_pcie_pm_state_name(u32 pm)
+{
+	static const char * const names[] = {
+		"L0", "L0s", "L1", "L2V", "L2", "L1.1", "L1.2",
+	};
+
+	pm &= 0x7;
+	return pm < ARRAY_SIZE(names) ? names[pm] : "?";
+}

@@ -8,6 +8,7 @@
 #ifndef __PCIE_GS101_H__
 #define __PCIE_GS101_H__
 
+#include <linux/bits.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
@@ -32,12 +33,14 @@ enum gs101_pcie_state {
 struct gs101_pcie {
 	struct dw_pcie pci;
 	struct device *dev;
-	void __iomem *base[GS101_PCIE_RG_COUNT];	/* ELBI, PHY, PCS */
+	void __iomem *base[GS101_PCIE_RG_COUNT];	/* ELBI, PHY, PCS; I/A nur wenn im DT */
 	void __iomem *cmu;
 	struct regmap *pmu;
 	u32 pmu_off;
 	struct clk_bulk_data *clks;
-	int num_clks;
+	int num_clks;			/* ohne die I/A-Takte */
+	struct clk_bulk_data *ia_clks;	/* DT: am Ende der Liste, Namen „ia…“; nur mit L1ss an */
+	int num_ia_clks;
 	struct regulator *vdd18;
 	struct regulator *vdd085;
 	struct regulator *vpcie;			/* WL_REG_ON (regulator-fixed) */
@@ -53,6 +56,19 @@ struct gs101_pcie {
 	enum gs101_pcie_state state;	/* der IRQ liest es mit READ_ONCE */
 	bool powered;			/* PHY-Regler, Isolation, Takte an */
 	bool chip_on;			/* WL_REG_ON (vpcie); unabhängig vom Link (C.2) */
+
+	/*
+	 * ASPM L1 / L1-Substates wie Android (Schalter pcie_gs101.l1ss, Plan
+	 * docs/wlan/2026-11-24-pcie-l1ss-portierungsplan.md); alles unter
+	 * gs101_pcie_pm_lock bzw. im Probe.
+	 */
+	bool ia_ok;			/* Bereich „ia“, I/A-Takt und Basen wie erwartet */
+	bool l1ss_link;			/* dieser Link wurde für L1ss aufgebaut (I/A, LNKCAP, 0xB44) */
+	bool ia_clk_on;
+	bool l1ss_an;			/* Einschaltfolge geschrieben, noch nicht zurückgenommen */
+	bool l1ss_fremd;		/* Wächter: ASPM stand ohne uns in LNKCTL → gesperrt bis Link aus */
+	u32 l1ss_maske;			/* Sperrer (PCIE_L1SS_CTRL_*), 0 = erlaubt; Android l1ss_ctrl_id_state */
+	unsigned int l1ss_ein, l1ss_ausg;	/* geschriebene Ein-/Ausschaltfolgen */
 
 	/* Diagnose */
 	unsigned int bringups;		/* Link-Aufbauten */
@@ -76,6 +92,13 @@ struct gs101_pcie {
 
 #define to_gs101_pcie(x) container_of(x, struct gs101_pcie, pci)
 
+/* ELBI-Register, die beide Dateien brauchen (Android pcie-exynos-rc.h) */
+#define ELBI_APP_REQ_EXIT_L1		0x06c
+#define ELBI_RDLH_LINKUP		0x2c8
+#define ELBI_APP_REQ_EXIT_L1_MODE	0x3bc
+#define  APP_REQ_EXIT_L1_MODE		BIT(0)	/* 1 = Hardware-Modus */
+#define ELBI_STATE_HISTORY_CHECK	0xc00
+
 /* pcie-gs101-drv.c */
 int gs101_pcie_bring_up(struct gs101_pcie *p);
 void gs101_pcie_link_off(struct gs101_pcie *p);		/* Link aus, Chip bleibt versorgt */
@@ -87,5 +110,6 @@ void gs101_pcie_compat_attach(struct gs101_pcie *p);	/* Probe, nach dw_pcie_host
 void gs101_pcie_compat_detach(struct gs101_pcie *p);	/* Remove, vor dw_pcie_host_deinit() */
 void gs101_pcie_compat_release(struct gs101_pcie *p);	/* Remove, nach dw_pcie_host_deinit() */
 void gs101_pcie_event_raise(struct gs101_pcie *p, u32 event);	/* aus dem IRQ */
+bool gs101_pcie_l1ss_schalter(void);			/* Modulparameter l1ss */
 
 #endif

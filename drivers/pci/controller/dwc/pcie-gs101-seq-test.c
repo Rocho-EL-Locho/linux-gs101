@@ -6,12 +6,16 @@
  * pcie-exynos-gs101-rc-cal.c, die nicht vom Generator stammen: Reset-Folge im
  * ELBI, Anfang und Ende der Folge, Zahl der PHY-Schreibzugriffe (111),
  * eine Lane, RMW-Masken (Vergiftungslauf) und das Paar pwrdn/pwrdn_clear.
+ * Dazu L1ss (Plan docs/wlan/2026-11-24-pcie-l1ss-portierungsplan.md): der
+ * I/A-Ablauf, die Sperrmaske und die Ein-/Ausschaltfolge gegen Androids
+ * pcie-exynos-rc.c.
  *
  * Lokal für das Pixel 6, nicht für upstream.
  */
 #include <kunit/test.h>
 #include <linux/bits.h>
 #include <linux/errno.h>
+#include <linux/exynos-pci-ctrl.h>
 #include <linux/exynos-pci-noti.h>
 
 #include "pcie-gs101-seq.h"
@@ -342,6 +346,243 @@ static void gs101_pcie_test_event_wanted(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, gs101_pcie_event_wanted(NULL, EXYNOS_PCIE_EVENT_LINKDOWN));
 }
 
+/*
+ * I/A-Sequenzer gegen Androids exynos_pcie_rc_use_ia (pcie-exynos-rc.c
+ * :2530–2655), hier von Hand abgeschrieben, nicht vom Generator: erst die
+ * Interruptauswahl im ELBI, dann Basen und Schleifenintervall, die 32 Worte
+ * SQ0–SQ15 in aufsteigender Folge, zuletzt das Einschalten.
+ */
+static void gs101_pcie_test_ia(struct kunit *test)
+{
+	static const u32 sq[32] = {
+		0x50000004, 0x00000100, 0x20420008, 0x00000100,	/* SQ0, SQ1 */
+		0x50000004, 0x00000400, 0x10000008, 0x00000000,	/* SQ2, SQ3 */
+		0x40020008, 0x00000100, 0x50000004, 0x000000F0,	/* SQ4, SQ5 */
+		0x20D10FC0, 0x000000F0, 0x40010A48, 0x00000020,	/* SQ6, SQ7 */
+		0x40010A48, 0x00000030, 0x40010A48, 0x00000000,	/* SQ8, SQ9 */
+		0x40010BF4, 0x00000005, 0x40010BF4, 0x00000004,	/* SQ10, SQ11 */
+		0x30010FC0, 0x000000F0, 0x40010BF4, 0x00000005,	/* SQ12, SQ13 */
+		0x40000008, 0x00000400, 0x80000000, 0x00000000,	/* SQ14, SQ15 */
+	};
+	static const struct gs101_pcie_op kopf[] = {
+		GS101_PCIE_W(GS101_PCIE_RG_ELBI, 0x388, 0x400),
+		GS101_PCIE_W(GS101_PCIE_RG_IA, 0x030, 0x14520000),
+		GS101_PCIE_W(GS101_PCIE_RG_IA, 0x034, 0x14550000),
+		GS101_PCIE_W(GS101_PCIE_RG_IA, 0x038, 0x14500000),
+		GS101_PCIE_W(GS101_PCIE_RG_IA, 0x040, 0x00023000),
+	};
+	const struct gs101_pcie_op ende = GS101_PCIE_W(GS101_PCIE_RG_IA, 0x000, 0x1);
+	const struct gs101_pcie_seq *seq = &gs101_pcie_ia;
+	struct fix *f = fix_new(test, 0);
+	unsigned int i;
+
+	KUNIT_ASSERT_EQ(test, seq->n, ARRAY_SIZE(kopf) + ARRAY_SIZE(sq) + 1);
+	for (i = 0; i < ARRAY_SIZE(kopf); i++)
+		KUNIT_EXPECT_TRUE_MSG(test, op_eq(&seq->ops[i], &kopf[i]), "Kopf %u", i);
+	for (i = 0; i < ARRAY_SIZE(sq); i++) {
+		const struct gs101_pcie_op soll =
+			GS101_PCIE_W(GS101_PCIE_RG_IA, 0x100 + 4 * i, sq[i]);
+
+		KUNIT_EXPECT_TRUE_MSG(test, op_eq(&seq->ops[ARRAY_SIZE(kopf) + i], &soll),
+				      "SQ-Wort %u", i);
+	}
+	KUNIT_EXPECT_TRUE(test, op_eq(&seq->ops[seq->n - 1], &ende));
+
+	/* ohne den I/A-Bereich (älteres DT) läuft der Ablauf nicht */
+	KUNIT_EXPECT_EQ(test, gs101_pcie_seq_run(f->base, seq), 0);
+	KUNIT_EXPECT_EQ(test, reg(f, GS101_PCIE_RG_IA, 0x000), 1U);
+	KUNIT_EXPECT_EQ(test, reg(f, GS101_PCIE_RG_PHY, 0x000), 0U);
+	KUNIT_EXPECT_EQ(test, reg(f, GS101_PCIE_RG_PCS, 0x000), 0U);
+	f->base[GS101_PCIE_RG_IA] = NULL;
+	KUNIT_EXPECT_EQ(test, gs101_pcie_seq_run(f->base, seq), -EINVAL);
+}
+
+/* Sperrmaske wie Android exynos_pcie_rc_set_l1ss (Plan 1.4) */
+static void gs101_pcie_test_l1ss_step(struct kunit *test)
+{
+	const u32 wifi = PCIE_L1SS_CTRL_WIFI, tst = PCIE_L1SS_CTRL_TEST;
+	u32 m = 0;
+
+#define STEP(en, id, link)	((int)gs101_pcie_l1ss_step(&m, en, id, link))
+
+	/* Link aus: nur die Maske, „später“ – auch beim Freigeben */
+	KUNIT_EXPECT_EQ(test, STEP(false, wifi, false), (int)GS101_PCIE_L1SS_SPAETER);
+	KUNIT_EXPECT_EQ(test, m, wifi);
+	KUNIT_EXPECT_EQ(test, STEP(true, wifi, false), (int)GS101_PCIE_L1SS_SPAETER);
+	KUNIT_EXPECT_EQ(test, m, 0U);
+
+	/* Link an, Maske frei: jedes Einschalten schreibt die Folge (auch wiederholt) */
+	KUNIT_EXPECT_EQ(test, STEP(true, wifi, true), (int)GS101_PCIE_L1SS_AN);
+	KUNIT_EXPECT_EQ(test, STEP(true, wifi, true), (int)GS101_PCIE_L1SS_AN);
+	KUNIT_EXPECT_EQ(test, m, 0U);
+
+	/* erster Sperrer schaltet aus, ein zweiter merkt sich nur */
+	KUNIT_EXPECT_EQ(test, STEP(false, wifi, true), (int)GS101_PCIE_L1SS_AUS);
+	KUNIT_EXPECT_EQ(test, m, wifi);
+	KUNIT_EXPECT_EQ(test, STEP(false, wifi, true), (int)GS101_PCIE_L1SS_NICHTS);
+	KUNIT_EXPECT_EQ(test, STEP(false, tst, true), (int)GS101_PCIE_L1SS_NICHTS);
+	KUNIT_EXPECT_EQ(test, m, wifi | tst);
+
+	/* erst wenn der letzte Sperrer geht, wird eingeschaltet */
+	KUNIT_EXPECT_EQ(test, STEP(true, wifi, true), (int)GS101_PCIE_L1SS_NICHTS);
+	KUNIT_EXPECT_EQ(test, m, tst);
+	KUNIT_EXPECT_EQ(test, STEP(true, tst, true), (int)GS101_PCIE_L1SS_AN);
+	KUNIT_EXPECT_EQ(test, m, 0U);
+
+	/* bei Link aus gesetzte Sperre: späteres Sperren eines anderen schaltet nicht aus */
+	KUNIT_EXPECT_EQ(test, STEP(false, tst, false), (int)GS101_PCIE_L1SS_SPAETER);
+	KUNIT_EXPECT_EQ(test, STEP(false, wifi, true), (int)GS101_PCIE_L1SS_NICHTS);
+	KUNIT_EXPECT_EQ(test, m, wifi | tst);
+#undef STEP
+}
+
+/* Konfigurationsräume von RC und EP im Speicher, dazu das Protokoll der Schreibzugriffe */
+#define CFG_SIZE	0x1000
+#define CFG_LOG_N	16
+
+struct cfg_fix {
+	u32 *cfg[2];			/* [0] RC, [1] EP */
+	struct { u8 ep; u16 off; u32 val; } log[CFG_LOG_N];
+	unsigned int n_log, n_rd;
+	int fehler_ab;			/* ab diesem Schreibzugriff -EIO, <0 = nie */
+};
+
+static int cfg_fix_rd(void *ctx, bool ep, u32 off, u32 *val)
+{
+	struct cfg_fix *c = ctx;
+
+	c->n_rd++;
+	*val = c->cfg[ep][off / 4];
+	return 0;
+}
+
+static int cfg_fix_wr(void *ctx, bool ep, u32 off, u32 val)
+{
+	struct cfg_fix *c = ctx;
+
+	if (c->fehler_ab >= 0 && c->n_log >= c->fehler_ab)
+		return -EIO;
+	if (c->n_log < CFG_LOG_N) {
+		c->log[c->n_log].ep = ep;
+		c->log[c->n_log].off = off;
+		c->log[c->n_log].val = val;
+	}
+	c->n_log++;
+	c->cfg[ep][off / 4] = val;
+	return 0;
+}
+
+static const struct gs101_pcie_cfg_io cfg_fix_io = { .rd = cfg_fix_rd, .wr = cfg_fix_wr };
+
+static struct cfg_fix *cfg_fix_new(struct kunit *test)
+{
+	struct cfg_fix *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	for (i = 0; i < 2; i++) {
+		c->cfg[i] = kunit_kzalloc(test, CFG_SIZE, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, c->cfg[i]);
+	}
+	c->fehler_ab = -1;
+	return c;
+}
+
+#define EXPECT_LOG(test, c, i, e, o, v) do {					\
+	KUNIT_EXPECT_EQ_MSG(test, (u32)(c)->log[i].ep, (u32)(e), "Schritt %d", i);	\
+	KUNIT_EXPECT_EQ_MSG(test, (u32)(c)->log[i].off, (u32)(o), "Schritt %d", i);	\
+	KUNIT_EXPECT_EQ_MSG(test, (c)->log[i].val, (u32)(v), "Schritt %d", i);		\
+} while (0)
+
+/*
+ * Einschaltfolge gegen Android (:3960–4045, Werte aus pcie-exynos-rc.h von
+ * Hand): Reihenfolge PCIPM RC, PCIPM EP, ASPM RC, ASPM EP; ganze Schreib-
+ * zugriffe ohne Lesen, ODER-Zugriffe behalten den Bestand (T_COMMON-Vorgabe
+ * 0xA im RC ergibt 0x2A), in LNKCTL fällt nur das ASPM-Feld (L0s) weg.
+ */
+static void gs101_pcie_test_l1ss_ein(struct kunit *test)
+{
+	struct cfg_fix *c = cfg_fix_new(test);
+
+	c->cfg[0][0x19c / 4] = 0x00000a00;	/* RC L1SS CTL1: T_COMMON-Vorgabe */
+	c->cfg[0][0x098 / 4] = 0x00000010;	/* RC DEVCTL2: fremdes Bit bleibt */
+	c->cfg[0][0x080 / 4] = 0x10110001;	/* RC LNKCTL: L0s an, LNKSTA oben */
+	c->cfg[1][0x0bc / 4] = 0x10110003;	/* EP LNKCTL: L0s+L1 an */
+	c->cfg[1][0x0d4 / 4] = 0x00000020;
+	c->cfg[1][0x248 / 4] = 0x00000000;
+	c->cfg[0][0x1a0 / 4] = 0xffffffff;	/* ganz überschrieben */
+	c->cfg[1][0x1b4 / 4] = 0xffffffff;
+
+	KUNIT_ASSERT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_ein, &cfg_fix_io, c, true), 0);
+	KUNIT_ASSERT_EQ(test, c->n_log, 10U);
+	KUNIT_EXPECT_EQ(test, c->n_rd, 6U);
+	EXPECT_LOG(test, c, 0, 0, 0x1a0, 0x00000069U);
+	EXPECT_LOG(test, c, 1, 0, 0xb44, 0x000000eaU);
+	EXPECT_LOG(test, c, 2, 0, 0x098, 0x00000410U);
+	EXPECT_LOG(test, c, 3, 0, 0x19c, 0x40a02a0fU);
+	EXPECT_LOG(test, c, 4, 1, 0x24c, 0x00000069U);
+	EXPECT_LOG(test, c, 5, 1, 0x1b4, 0x10031003U);
+	EXPECT_LOG(test, c, 6, 1, 0x0d4, 0x00000420U);
+	EXPECT_LOG(test, c, 7, 1, 0x248, 0x40a00a0fU);
+	EXPECT_LOG(test, c, 8, 0, 0x080, 0x10110042U);
+	EXPECT_LOG(test, c, 9, 1, 0x0bc, 0x10110142U);
+}
+
+/* Ausschaltfolge (:4169–4207): ASPM EP, ASPM RC, PCIPM EP, PCIPM RC; alles andere bleibt */
+static void gs101_pcie_test_l1ss_aus(struct kunit *test)
+{
+	struct cfg_fix *c = cfg_fix_new(test);
+
+	c->cfg[1][0x0bc / 4] = 0x10110142;
+	c->cfg[0][0x080 / 4] = 0x10110042;
+	c->cfg[1][0x248 / 4] = 0x40a00a0f;
+	c->cfg[0][0x19c / 4] = 0x40a02a0f;
+
+	KUNIT_ASSERT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_aus, &cfg_fix_io, c, true), 0);
+	KUNIT_ASSERT_EQ(test, c->n_log, 4U);
+	EXPECT_LOG(test, c, 0, 1, 0x0bc, 0x10110140U);	/* CLKREQ-Freigabe und CCC bleiben */
+	EXPECT_LOG(test, c, 1, 0, 0x080, 0x10110040U);
+	EXPECT_LOG(test, c, 2, 1, 0x248, 0x40a00a00U);
+	EXPECT_LOG(test, c, 3, 0, 0x19c, 0x40a02a00U);
+}
+
+/* ohne Endgerät nur die RC-Schritte; ein Fehler bricht ab und kommt zurück */
+static void gs101_pcie_test_cfg_run(struct kunit *test)
+{
+	struct cfg_fix *c = cfg_fix_new(test);
+
+	KUNIT_EXPECT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_aus, &cfg_fix_io, c, false), 0);
+	KUNIT_ASSERT_EQ(test, c->n_log, 2U);
+	KUNIT_EXPECT_EQ(test, (u32)c->log[0].ep, 0U);
+	KUNIT_EXPECT_EQ(test, (u32)c->log[1].ep, 0U);
+
+	c = cfg_fix_new(test);
+	c->fehler_ab = 3;
+	KUNIT_EXPECT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_ein, &cfg_fix_io, c, true), -EIO);
+	KUNIT_EXPECT_EQ(test, c->n_log, 3U);
+}
+
+/* nur Androids feste Lage der Capabilities wird angenommen */
+static void gs101_pcie_test_l1ss_offsets(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, gs101_pcie_l1ss_offsets_ok(0x70, 0x194, 0xac, 0x1b0, 0x240));
+	KUNIT_EXPECT_FALSE(test, gs101_pcie_l1ss_offsets_ok(0x40, 0x194, 0xac, 0x1b0, 0x240));
+	KUNIT_EXPECT_FALSE(test, gs101_pcie_l1ss_offsets_ok(0x70, 0, 0xac, 0x1b0, 0x240));
+	KUNIT_EXPECT_FALSE(test, gs101_pcie_l1ss_offsets_ok(0x70, 0x194, 0xc0, 0x1b0, 0x240));
+	KUNIT_EXPECT_FALSE(test, gs101_pcie_l1ss_offsets_ok(0x70, 0x194, 0xac, 0, 0x240));
+	KUNIT_EXPECT_FALSE(test, gs101_pcie_l1ss_offsets_ok(0x70, 0x194, 0xac, 0x1b0, 0x250));
+}
+
+/* PCS PM_POWER_STATE wie Android (:749–773) */
+static void gs101_pcie_test_pm_state(struct kunit *test)
+{
+	KUNIT_EXPECT_STREQ(test, gs101_pcie_pm_state_name(0), "L0");
+	KUNIT_EXPECT_STREQ(test, gs101_pcie_pm_state_name(2), "L1");
+	KUNIT_EXPECT_STREQ(test, gs101_pcie_pm_state_name(5), "L1.1");
+	KUNIT_EXPECT_STREQ(test, gs101_pcie_pm_state_name(0xfff6), "L1.2");
+	KUNIT_EXPECT_STREQ(test, gs101_pcie_pm_state_name(7), "?");
+}
+
 static struct kunit_case gs101_pcie_cases[] = {
 	KUNIT_CASE(gs101_pcie_test_irq_owned),
 	KUNIT_CASE(gs101_pcie_test_core_pre),
@@ -357,6 +598,13 @@ static struct kunit_case gs101_pcie_cases[] = {
 	KUNIT_CASE(gs101_pcie_test_link_zustand),
 	KUNIT_CASE(gs101_pcie_test_event_sub),
 	KUNIT_CASE(gs101_pcie_test_event_wanted),
+	KUNIT_CASE(gs101_pcie_test_ia),
+	KUNIT_CASE(gs101_pcie_test_l1ss_step),
+	KUNIT_CASE(gs101_pcie_test_l1ss_ein),
+	KUNIT_CASE(gs101_pcie_test_l1ss_aus),
+	KUNIT_CASE(gs101_pcie_test_cfg_run),
+	KUNIT_CASE(gs101_pcie_test_l1ss_offsets),
+	KUNIT_CASE(gs101_pcie_test_pm_state),
 	{}
 };
 

@@ -2231,8 +2231,9 @@
 			      <0x14540000 0x1000>,
 			      <0x14800000 0x301000>,
 			      <0x60ffe000 0x2000>,
-			      <0x14400800 0x4>;
-			reg-names = "elbi", "phy", "pcs", "dbi", "config", "cmu";
+			      <0x14400800 0x4>,
+			      <0x14500000 0x1000>;
+			reg-names = "elbi", "phy", "pcs", "dbi", "config", "cmu", "ia";
 			ranges = <0x82000000 0 0x60000000 0x60000000 0 0xff0000>;
 			bus-range = <0x00 0xff>;
 			device_type = "pci";
@@ -2260,12 +2261,22 @@
 				 <&cmu_hsi2 CLK_GOUT_HSI2_QE_PCIE_GEN4A_HSI2_ACLK>,
 				 <&cmu_hsi2 CLK_GOUT_HSI2_QE_PCIE_GEN4A_HSI2_PCLK>,
 				 <&cmu_hsi2 CLK_GOUT_HSI2_SSMT_PCIE_IA_GEN4A_1_ACLK>,
-				 <&cmu_hsi2 CLK_GOUT_HSI2_SSMT_PCIE_IA_GEN4A_1_PCLK>;
+				 <&cmu_hsi2 CLK_GOUT_HSI2_SSMT_PCIE_IA_GEN4A_1_PCLK>,
+				 /*
+				  * I/A-Sequenzer (L1.2-Ausstieg), müssen am Ende stehen: der
+				  * Treiber schaltet die Takte „ia…“ nur an einem Link mit
+				  * pcie_gs101.l1ss=1 ein. Kanal 1 ist „GEN4A_1“ (Androids
+				  * IRQ_PCIE_GEN4A_1_HSI2 = SPI 509). Dass der Block bei
+				  * 0x14500000 an GEN4A und nicht an GEN4B hängt, sagt nur
+				  * der Name – bis zur Prüfung am Gerät laufen beide.
+				  */
+				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_IA_GEN4A_1_I_CLK>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_IA_GEN4B_1_I_CLK>;
 			clock-names = "phy_refclk", "dbi", "mstr", "slv", "apb",
 				      "pcs_udbg", "pcs_pipe", "pcs_qch", "pcie_user",
 				      "uasc_dbi_aclk", "uasc_dbi_pclk", "uasc_slv_aclk",
 				      "uasc_slv_pclk", "qe_aclk", "qe_pclk", "ssmt_aclk",
-				      "ssmt_pclk";
+				      "ssmt_pclk", "ia", "ia_b";
 			samsung,pmu-syscon = <&pmu_system_controller 0x3ec4>;
 			pinctrl-names = "default";
 			pinctrl-0 = <&pcie1_clkreq &pcie1_perst>;

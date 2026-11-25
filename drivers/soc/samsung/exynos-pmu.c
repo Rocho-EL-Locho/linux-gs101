@@ -665,9 +665,10 @@ static bool gs101_sicd_betrieb;
 /*
  * Schritt 4 des Plans: Abbruch-Merker der EL3-Seite wie Androids nscode_base
  * (exynos-cpupm.c: ioremap(0xBFFFF000), Kernzustand +0x2C + 4 * cpu, Bit 5 =
- * CANCEL_FLAG). Erst nach der Probe über gs101_nscode_probe genutzt und nur,
- * wenn die Seite nicht im Linux-RAM liegt. Ohne Merker gilt jeder Austritt als
- * Abbruch und läuft über earlywkup_sicd (Obermenge von exit_sicd, wie im s2idle).
+ * CANCEL_FLAG). Wie Android im PMU-Probe abgebildet (gs101_betrieb_init, ab
+ * r272), nur wenn die Seite nicht im Linux-RAM liegt. Ohne Merker gilt jeder
+ * Austritt als Abbruch und läuft über earlywkup_sicd (Obermenge von exit_sicd,
+ * wie im s2idle).
  */
 #define GS101_NSCODE_BASE		0xBFFFF000
 #define GS101_NSCODE_CPU_STATE(cpu)	(0x2C + 4 * (cpu))
@@ -1151,19 +1152,19 @@ module_param_cb(gs101_sicd_betrieb, &gs101_sicd_betrieb_ops, &gs101_sicd_betrieb
 MODULE_PARM_DESC(gs101_sicd_betrieb,
 		 "gs101 SICD im Betrieb wirklich betreten wie Android (nur mit gs101_cpd_betrieb=6)");
 
-/* Schritt 4: Seite des Abbruch-Merkers einmal prüfen und abbilden (schreiben: 1) */
-static int gs101_nscode_probe_set(const char *val, const struct kernel_param *kp)
+/*
+ * Seite des Abbruch-Merkers abbilden wie Androids exynos_cpupm_probe
+ * (ioremap(NSCODE_BASE, SZ_4K)). Seit r272 im PMU-Probe (gs101_betrieb_init);
+ * am Gerät belegt lesbar (r271: alle Kernzustände 0x0). Unter
+ * gs101_betrieb_mutex.
+ */
+static int gs101_nscode_abbilden(bool melden)
 {
 	void __iomem *p;
 	unsigned int cpu;
-	bool an;
 	int ret;
 
-	ret = kstrtobool(val, &an);
-	if (ret || !an)
-		return ret;
-
-	mutex_lock(&gs101_betrieb_mutex);
+	lockdep_assert_held(&gs101_betrieb_mutex);
 	if (gs101_nscode) {
 		ret = 0;
 	} else if (region_intersects(GS101_NSCODE_BASE, SZ_4K, IORESOURCE_SYSTEM_RAM,
@@ -1176,13 +1177,28 @@ static int gs101_nscode_probe_set(const char *val, const struct kernel_param *kp
 		if (!p) {
 			ret = -ENOMEM;
 		} else {
-			for (cpu = 0; cpu < 8; cpu++)
+			for (cpu = 0; melden && cpu < 8; cpu++)
 				pr_info("exynos-pmu: nscode CPU%u-Zustand %#010x\n", cpu,
 					readl_relaxed(p + GS101_NSCODE_CPU_STATE(cpu)));
 			WRITE_ONCE(gs101_nscode, p);
 			ret = 0;
 		}
 	}
+	return ret;
+}
+
+/* Schreiben 1: abbilden (falls noch nicht) und die Kernzustände melden */
+static int gs101_nscode_probe_set(const char *val, const struct kernel_param *kp)
+{
+	bool an;
+	int ret;
+
+	ret = kstrtobool(val, &an);
+	if (ret || !an)
+		return ret;
+
+	mutex_lock(&gs101_betrieb_mutex);
+	ret = gs101_nscode_abbilden(true);
 	mutex_unlock(&gs101_betrieb_mutex);
 
 	return ret;
@@ -1291,6 +1307,9 @@ static void gs101_betrieb_init(void)
 
 	/* Schalter von der Kernel-Zeile übernehmen */
 	mutex_lock(&gs101_betrieb_mutex);
+	/* Abbruch-Merker wie Android im Probe abbilden (vor dem ersten SICD) */
+	if (gs101_nscode_abbilden(false))
+		pr_warn("exynos-pmu: Abbruch-Merker nicht abgebildet – SICD-Austritt immer über earlywkup_sicd\n");
 	gs101_betrieb_bereit = true;
 	gs101_betrieb_anwenden();
 	mutex_unlock(&gs101_betrieb_mutex);

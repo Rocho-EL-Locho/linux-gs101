@@ -96,6 +96,7 @@ struct gs101_decon {
 	unsigned int stops;
 	unsigned int inst_stops;
 	unsigned int resets;
+	unsigned int nachgeholt;	/* r272: Stopp nach aus-ohne-reset im Flush nachgeholt */
 	unsigned int init_errors;
 	unsigned int start_errors;
 	struct gs101_seq_buf init_seq;
@@ -139,8 +140,8 @@ static int gs101_decon_show(struct seq_file *s, void *data)
 
 	seq_printf(s, "Zustand        %s\n", gs101_decon_state_name[READ_ONCE(decon->state)]);
 	seq_printf(s, "Inits          %u (Fehler %u)\n", decon->inits, decon->init_errors);
-	seq_printf(s, "Stopps         %u (sofort %u, Resets %u)\n", decon->stops,
-		   decon->inst_stops, decon->resets);
+	seq_printf(s, "Stopps         %u (sofort %u, Resets %u, im Flush nachgeholt %u)\n",
+		   decon->stops, decon->inst_stops, decon->resets, decon->nachgeholt);
 	seq_printf(s, "Starts ohne RUN %u\n", decon->start_errors);
 	seq_printf(s, "Domäne         %s (an %u, aus %u, pd_keep %d)\n",
 		   decon->pd.held ? "gehalten" : "abgegeben", decon->pd.ons,
@@ -416,20 +417,12 @@ static int gs101_decon_power_on(struct gs101_decon *decon)
  * nur ein stehender DECON (CAL, Review 5c). Gestartet wird erst im
  * Commit, wenn die Ebene steht (Spec 5c 4.4).
  */
-static void gs101_decon_atomic_enable(struct drm_crtc *crtc,
-				      struct drm_atomic_commit *state)
+/* Einrichten nach gs101_decon_enable_act(); Domäne gehalten, Trigger maskiert */
+static void gs101_decon_einrichten(struct gs101_decon *decon,
+				   enum gs101_decon_enable_act act)
 {
-	struct gs101_decon *decon = to_decon(crtc);
-	enum gs101_decon_enable_act act = gs101_decon_enable_act(decon->state);
-	int ret;
+	int ret = 0;
 
-	/* Phase 5d.2: erst Domänen und Takte, dann der erste Registerzugriff */
-	ret = gs101_decon_power_on(decon);
-	if (ret) {
-		WRITE_ONCE(decon->state, GS101_DECON_ERROR);
-		return;
-	}
-	gs101_decon_set_trigger(decon, false);
 	if (act == GS101_DECON_ACT_STOP_RESET_INIT) {
 		decon->inst_stops++;
 		ret = gs101_decon_run(decon, &decon->inst_seq, "DECON-Stopp sofort");
@@ -454,6 +447,22 @@ static void gs101_decon_atomic_enable(struct drm_crtc *crtc,
 	/* im Zustand fehler keine IRQs: es wird ohnehin nicht gestartet */
 	if (decon->state == GS101_DECON_ADOPTED || decon->state == GS101_DECON_ON)
 		gs101_decon_run(decon, &decon->irq_seq, "DECON-IRQ");
+}
+
+static void gs101_decon_atomic_enable(struct drm_crtc *crtc,
+				      struct drm_atomic_commit *state)
+{
+	struct gs101_decon *decon = to_decon(crtc);
+	int ret;
+
+	/* Phase 5d.2: erst Domänen und Takte, dann der erste Registerzugriff */
+	ret = gs101_decon_power_on(decon);
+	if (ret) {
+		WRITE_ONCE(decon->state, GS101_DECON_ERROR);
+		return;
+	}
+	gs101_decon_set_trigger(decon, false);
+	gs101_decon_einrichten(decon, gs101_decon_enable_act(decon->state));
 }
 
 /*
@@ -555,6 +564,20 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 		crtc->state->event = NULL;
 	}
 	spin_unlock_irq(&drm->event_lock);
+
+	/*
+	 * Rettung (r272): Scheiterte der Sofort-Stopp im Einschalten, hing
+	 * meist noch ein halbes Bild am gestoppten DSIM (der CRTC wird vor dem
+	 * Encoder eingeschaltet; r269, ULPS-Probe: danach 63× „kein Start“ bis
+	 * zum nächsten Display aus). Hier im Flush läuft der DSIM wieder – den
+	 * Stopp samt Reset und Init einmal je Commit nachholen.
+	 */
+	if (decon->state == GS101_DECON_OFF_NORESET && decon->pd.held) {
+		decon->nachgeholt++;
+		gs101_decon_einrichten(decon, GS101_DECON_ACT_STOP_RESET_INIT);
+		dev_info_ratelimited(decon->dev, "Stopp im Flush nachgeholt: %s\n",
+				     gs101_decon_state_name[decon->state]);
+	}
 
 	/*
 	 * Nach einem Reset steht RDMA_BASEADDR_Y8 auf 0, ein halb

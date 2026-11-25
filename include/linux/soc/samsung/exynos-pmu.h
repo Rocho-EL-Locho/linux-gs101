@@ -58,8 +58,14 @@ void exynos_update_ip_idle_status(int index, int idle);
 void exynos_cpupm_sicd_sperren(void);
 void exynos_cpupm_sicd_freigeben(void);
 int exynos_sicd_notifier_register(struct notifier_block *nb);
+int exynos_sicd_notifier_unregister(struct notifier_block *nb);
 #else
 static inline int exynos_sicd_notifier_register(struct notifier_block *nb)
+{
+	return 0;
+}
+
+static inline int exynos_sicd_notifier_unregister(struct notifier_block *nb)
 {
 	return 0;
 }

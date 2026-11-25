@@ -596,6 +596,20 @@ int exynos_sicd_notifier_register(struct notifier_block *nb)
 }
 EXPORT_SYMBOL_GPL(exynos_sicd_notifier_register);
 
+/* Abmelden wartet über die Schreibsperre, bis kein Leerlaufpfad mehr ruft */
+int exynos_sicd_notifier_unregister(struct notifier_block *nb)
+{
+	unsigned long flags;
+	int ret;
+
+	write_lock_irqsave(&gs101_sicd_notifier_lock, flags);
+	ret = raw_notifier_chain_unregister(&gs101_sicd_notifier_kette, nb);
+	write_unlock_irqrestore(&gs101_sicd_notifier_lock, flags);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos_sicd_notifier_unregister);
+
 static int gs101_sicd_notify(int ereignis, int v)
 {
 	int ret;
@@ -894,9 +908,10 @@ static ssize_t gs101_sicd_notify_write(struct file *f, const char __user *buf,
 	if (ret)
 		return ret;
 
-	local_irq_save(flags);
+	/* wie im Leerlaufpfad: IRQs aus, cpupm_lock gehalten (kein Wettlauf mit SICD) */
+	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
 	ret = gs101_sicd_notify(an ? EXYNOS_SICD_ENTER : EXYNOS_SICD_EXIT, 0);
-	local_irq_restore(flags);
+	raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
 
 	return ret ?: len;
 }

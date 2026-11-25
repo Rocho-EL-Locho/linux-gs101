@@ -2136,6 +2136,9 @@ static int gs101_rts_sicd_notifier(struct notifier_block *nb, unsigned long erei
 			continue;
 		/* Android: geschlossene Schnittstelle (pm_state OFF) nicht anfassen */
 		if (ereignis == EXYNOS_SICD_ENTER) {
+			/* Android RTS_CTRL_CHK_EN: schon umgeschaltet – rts_con nicht überschreiben */
+			if (ourport->rts_aktiv)
+				continue;
 			if (!port->state || port->state->pm_state == UART_PM_STATE_OFF)
 				continue;
 			gs101_rts_sicd_ein(ourport);
@@ -2150,11 +2153,11 @@ static int gs101_rts_sicd_notifier(struct notifier_block *nb, unsigned long erei
 static struct notifier_block gs101_rts_sicd_nb = {
 	.notifier_call = gs101_rts_sicd_notifier,
 };
+static bool gs101_rts_angemeldet;
 
 /* DT: samsung,rts-gpio-control; google,rts-bank = <&pinctrl offset>; google,rts-pins = <tx rts> */
 static void gs101_rts_init(struct s3c24xx_uart_port *ourport, struct platform_device *pdev)
 {
-	static bool angemeldet;
 	struct device_node *np = pdev->dev.of_node;
 	struct of_phandle_args bank;
 	struct resource res;
@@ -2179,8 +2182,8 @@ static void gs101_rts_init(struct s3c24xx_uart_port *ourport, struct platform_de
 		return;
 	ourport->rts_tx_pin = pins[0];
 	ourport->rts_rts_pin = pins[1];
-	if (!angemeldet && !exynos_sicd_notifier_register(&gs101_rts_sicd_nb))
-		angemeldet = true;
+	if (!gs101_rts_angemeldet && !exynos_sicd_notifier_register(&gs101_rts_sicd_nb))
+		gs101_rts_angemeldet = true;
 	dev_info(&pdev->dev, "RTS-Steuerung im SICD wie Android (TX %u, RTS %u)\n",
 		 pins[0], pins[1]);
 }
@@ -2188,6 +2191,19 @@ static void gs101_rts_init(struct s3c24xx_uart_port *ourport, struct platform_de
 static void s3c24xx_serial_remove(struct platform_device *dev)
 {
 	struct uart_port *port = s3c24xx_dev_to_port(&dev->dev);
+	struct s3c24xx_uart_port *ourport = port ? to_ourport(port) : NULL;
+
+	/*
+	 * Lokal (SICD): erst den Notifier abmelden (wartet auf laufende
+	 * Leerlaufpfade), dann gibt devm die Pin-Bank frei.
+	 */
+	if (ourport && ourport->rts_bank) {
+		if (gs101_rts_angemeldet) {
+			exynos_sicd_notifier_unregister(&gs101_rts_sicd_nb);
+			gs101_rts_angemeldet = false;
+		}
+		ourport->rts_bank = NULL;
+	}
 
 	if (port)
 		uart_remove_one_port(&s3c24xx_uart_drv, port);

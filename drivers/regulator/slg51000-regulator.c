@@ -365,7 +365,7 @@ static int slg51000_reg_read(void *context, unsigned int reg,
 	mutex_lock(&chip->pwr_lock);
 	slg51000_power_on_locked(chip);
 	ret = regmap_read(chip->i2c, reg, val);
-	mod_delayed_work(system_wq, &chip->aus_work, SLG51000_AUS_FRIST);
+	mod_delayed_work(system_dfl_wq, &chip->aus_work, SLG51000_AUS_FRIST);
 	mutex_unlock(&chip->pwr_lock);
 
 	return ret;
@@ -382,7 +382,7 @@ static int slg51000_reg_write(void *context, unsigned int reg,
 	ret = regmap_write(chip->i2c, reg, val);
 	if (!ret)
 		slg51000_schatten_merken(chip, reg, val);
-	mod_delayed_work(system_wq, &chip->aus_work, SLG51000_AUS_FRIST);
+	mod_delayed_work(system_dfl_wq, &chip->aus_work, SLG51000_AUS_FRIST);
 	mutex_unlock(&chip->pwr_lock);
 
 	return ret;

@@ -32,8 +32,11 @@
 #include <linux/ioport.h>
 #include <linux/math.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/soc/samsung/exynos-pmu.h>
 #include <linux/serial.h>
 #include <linux/serial_core.h>
 #include <linux/serial_s3c.h>
@@ -152,6 +155,12 @@ struct s3c24xx_uart_port {
 	const struct s3c2410_uartcfg	*cfg;
 
 	struct s3c24xx_uart_dma		*dma;
+
+	/* lokal (gs101, SICD): RTS-Steuerung wie Androids samsung,rts-gpio-control */
+	void __iomem			*rts_bank;	/* Pin-Bank von TX/RTS, sonst NULL */
+	unsigned int			rts_tx_pin, rts_rts_pin;
+	u32				rts_con;	/* CON vor dem Umschalten */
+	bool				rts_aktiv;	/* Pins gerade als Ausgang (SICD) */
 };
 
 static void s3c24xx_serial_tx_chars(struct s3c24xx_uart_port *ourport);
@@ -1938,6 +1947,8 @@ s3c24xx_get_driver_data(struct platform_device *pdev)
 			platform_get_device_id(pdev)->driver_data;
 }
 
+static void gs101_rts_init(struct s3c24xx_uart_port *ourport, struct platform_device *pdev);
+
 static int s3c24xx_serial_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
@@ -2032,6 +2043,8 @@ static int s3c24xx_serial_probe(struct platform_device *pdev)
 		}
 	}
 
+	gs101_rts_init(ourport, pdev);
+
 	dev_dbg(&pdev->dev, "%s: adding port\n", __func__);
 	uart_add_one_port(&s3c24xx_uart_drv, &ourport->port);
 	platform_set_drvdata(pdev, &ourport->port);
@@ -2048,6 +2061,128 @@ static int s3c24xx_serial_probe(struct platform_device *pdev)
 	probe_index++;
 
 	return 0;
+}
+
+/*
+ * Lokal (Pixel 6, SICD Schritt 7): wie Androids exynos_serial_sicd_notifier
+ * (exynos_tty.c) für UARTs mit samsung,rts-gpio-control (BT-UART serial_16):
+ * vor dem SICD-Eintritt TX auf 1, dann TX und RTS als Ausgang auf 1 (der
+ * Bluetooth-Chip hält seine Daten zurück) und warten, bis die TX-FIFO leer
+ * ist; nach dem Austritt beide Pins zurück auf die UART-Funktion. Android
+ * schaltet dafür die Pinctrl-Zustände „tx_dat“, „rts“ und „default“;
+ * pinctrl_select_state() kann im Port schlafen (mux_lock), hier läuft alles
+ * mit IRQs aus im Leerlaufpfad – deshalb direkt auf CON/DAT der Pin-Bank
+ * (google,rts-bank). Die Bank gehört allein diesem UART.
+ */
+#define GS101_RTS_CON		0x0
+#define GS101_RTS_DAT		0x4
+#define GS101_RTS_CON_MASKE(pin)	(0xfU << (4 * (pin)))
+#define GS101_RTS_CON_AUSGANG(pin)	(0x1U << (4 * (pin)))
+
+static void gs101_rts_sicd_ein(struct s3c24xx_uart_port *ourport)
+{
+	void __iomem *bank = ourport->rts_bank;
+	unsigned int tx = ourport->rts_tx_pin, rts = ourport->rts_rts_pin;
+	unsigned int i;
+	u32 con, dat;
+
+	/* „tx_dat“: TX-Ausgangswert 1 */
+	dat = readl_relaxed(bank + GS101_RTS_DAT) | BIT(tx);
+	writel_relaxed(dat, bank + GS101_RTS_DAT);
+	udelay(10);
+	/* „rts“: RTS Ausgang 1, TX Ausgang (mit dem Wert 1 von oben) */
+	writel_relaxed(dat | BIT(rts), bank + GS101_RTS_DAT);
+	con = readl_relaxed(bank + GS101_RTS_CON);
+	ourport->rts_con = con;
+	con &= ~(GS101_RTS_CON_MASKE(tx) | GS101_RTS_CON_MASKE(rts));
+	con |= GS101_RTS_CON_AUSGANG(tx) | GS101_RTS_CON_AUSGANG(rts);
+	writel(con, bank + GS101_RTS_CON);
+	ourport->rts_aktiv = true;
+
+	/*
+	 * exynos_serial_fifo_wait(): Android wartet bis HZ/4 auf jiffies; mit
+	 * IRQs aus auf allen Kernen steht jiffies – höchstens 25 ms zählen.
+	 */
+	for (i = 0; i < 2500; i++) {
+		if (!(rd_regl(&ourport->port, S3C2410_UFSTAT) & ourport->info->tx_fifomask))
+			break;
+		udelay(10);
+	}
+}
+
+static void gs101_rts_sicd_aus(struct s3c24xx_uart_port *ourport)
+{
+	void __iomem *bank = ourport->rts_bank;
+	u32 maske = GS101_RTS_CON_MASKE(ourport->rts_tx_pin) |
+		    GS101_RTS_CON_MASKE(ourport->rts_rts_pin);
+	u32 con;
+
+	/* „default“: TX und RTS zurück auf die UART-Funktion */
+	con = readl_relaxed(bank + GS101_RTS_CON) & ~maske;
+	writel(con | (ourport->rts_con & maske), bank + GS101_RTS_CON);
+	ourport->rts_aktiv = false;
+}
+
+static int gs101_rts_sicd_notifier(struct notifier_block *nb, unsigned long ereignis,
+				   void *v)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(s3c24xx_serial_ports); i++) {
+		struct s3c24xx_uart_port *ourport = &s3c24xx_serial_ports[i];
+		struct uart_port *port = &ourport->port;
+
+		if (!ourport->rts_bank)
+			continue;
+		/* Android: geschlossene Schnittstelle (pm_state OFF) nicht anfassen */
+		if (ereignis == EXYNOS_SICD_ENTER) {
+			if (!port->state || port->state->pm_state == UART_PM_STATE_OFF)
+				continue;
+			gs101_rts_sicd_ein(ourport);
+		} else if (ereignis == EXYNOS_SICD_EXIT && ourport->rts_aktiv) {
+			gs101_rts_sicd_aus(ourport);
+		}
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block gs101_rts_sicd_nb = {
+	.notifier_call = gs101_rts_sicd_notifier,
+};
+
+/* DT: samsung,rts-gpio-control; google,rts-bank = <&pinctrl offset>; google,rts-pins = <tx rts> */
+static void gs101_rts_init(struct s3c24xx_uart_port *ourport, struct platform_device *pdev)
+{
+	static bool angemeldet;
+	struct device_node *np = pdev->dev.of_node;
+	struct of_phandle_args bank;
+	struct resource res;
+	u32 pins[2];
+
+	if (!np || !of_property_read_bool(np, "samsung,rts-gpio-control"))
+		return;
+	if (of_parse_phandle_with_fixed_args(np, "google,rts-bank", 1, 0, &bank))
+		return;
+	if (of_address_to_resource(bank.np, 0, &res) ||
+	    of_property_read_u32_array(np, "google,rts-pins", pins, 2) ||
+	    pins[0] > 7 || pins[1] > 7) {
+		of_node_put(bank.np);
+		dev_warn(&pdev->dev, "RTS-Steuerung: google,rts-bank/-pins unvollständig\n");
+		return;
+	}
+	of_node_put(bank.np);
+
+	/* die Bank liegt im Bereich des Pinctrl-Treibers: nicht anfordern, nur abbilden */
+	ourport->rts_bank = devm_ioremap(&pdev->dev, res.start + bank.args[0], 0x20);
+	if (!ourport->rts_bank)
+		return;
+	ourport->rts_tx_pin = pins[0];
+	ourport->rts_rts_pin = pins[1];
+	if (!angemeldet && !exynos_sicd_notifier_register(&gs101_rts_sicd_nb))
+		angemeldet = true;
+	dev_info(&pdev->dev, "RTS-Steuerung im SICD wie Android (TX %u, RTS %u)\n",
+		 pins[0], pins[1]);
 }
 
 static void s3c24xx_serial_remove(struct platform_device *dev)

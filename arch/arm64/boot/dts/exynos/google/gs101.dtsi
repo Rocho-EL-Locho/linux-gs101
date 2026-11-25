@@ -2644,6 +2644,15 @@
 				pinctrl-0 = <&uart16_bus>;
 				pinctrl-names = "default";
 				samsung,uart-fifosize = <256>;
+				/*
+				 * Lokal (SICD Schritt 7): RTS-Steuerung wie Android
+				 * gs101-usi.dtsi (samsung,rts-gpio-control, Zustände
+				 * „rts“/„tx_dat“ in gs101-pinctrl.dtsi): gpa3-1 TX,
+				 * gpa3-2 RTS, Bank gpa3 im Alive-Pinctrl bei 0x60.
+				 */
+				samsung,rts-gpio-control;
+				google,rts-bank = <&pinctrl_gpio_alive 0x60>;
+				google,rts-pins = <1 2>;
 				/* 393,216 MHz / 2 wie Bootloader – 3 Mbaud +0,8 % (samsung_tty: max. 3 M) (C.3) */
 				assigned-clocks = <&cmu_apm CLK_DOUT_APM_USI1_UART>;
 				assigned-clock-rates = <196608000>;

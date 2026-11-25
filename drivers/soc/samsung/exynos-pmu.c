@@ -427,7 +427,8 @@ static void gs101_tief_reset(void)
  * (gs101-cpu.dtsi: idle-ip { extern-idle-ip = "dbg_core"; }) ein externes
  * idle-ip: PMU IDLE_IP(0), beschäftigt, solange es 0 ist. Ist eines
  * beschäftigt, ist SICD gesperrt. Ein festes Feld statt Androids Liste; der
- * Index ist die Position, Abmelden gibt es wie bei Android nicht.
+ * Index ist die Position, Abmelden gibt es wie bei Android nicht; ein schon
+ * bekannter Name bekommt seinen Eintrag zurück.
  */
 #define GS101_IDLE_IP_MAX	64
 
@@ -454,6 +455,22 @@ static int gs101_idle_ip_anlegen(const char *name, bool extern_ip, unsigned int 
 		return -ENOMEM;
 
 	raw_spin_lock_irqsave(&gs101_idle_ip_lock, flags);
+	/*
+	 * Abweichung von Android: Ein Name, der schon angemeldet ist (erneuter
+	 * Probe nach -EPROBE_DEFER, Modul neu geladen), bekommt seinen alten
+	 * Eintrag zurück, wieder als beschäftigt – sonst bliebe der alte
+	 * Eintrag verwaist und das Feld liefe voll.
+	 */
+	for (index = 0; index < gs101_idle_ip_zahl; index++) {
+		if (gs101_idle_ip[index].extern_ip == extern_ip &&
+		    !strcmp(gs101_idle_ip[index].name, kopie)) {
+			gs101_idle_ip[index].ruhend = false;
+			raw_spin_unlock_irqrestore(&gs101_idle_ip_lock, flags);
+			kfree_const(kopie);
+			return index;
+		}
+	}
+	index = -ENOSPC;
 	if (gs101_idle_ip_zahl < GS101_IDLE_IP_MAX) {
 		index = gs101_idle_ip_zahl++;
 		gs101_idle_ip[index] = (struct gs101_idle_ip) {

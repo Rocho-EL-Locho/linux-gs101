@@ -75,10 +75,36 @@ module_param(gs101_deep_wakeup2_stat, uint, 0444);
 module_param(gs101_deep_gesichert, uint, 0444);
 module_param(gs101_deep_fehler, uint, 0444);
 
+/*
+ * Lokal, bewusste Abweichung von Androids save_sleep: Die Teiler der USI- und
+ * I3C-Takte in CMU_PERIC0/1 überstehen SYS_SLEEP nicht (nach dem Aufwachen 0,
+ * gemessen 2026-11-25). Android schreibt sie nicht zurück, sondern liest jeden
+ * vclk über cal-if aus der Hardware (CLK_GET_RATE_NOCACHE, clk/gs/composite.c)
+ * und setzt die Rate neu, sobald sie abweicht (spi-s3c64xx.c:847). Der
+ * Mainline-Taktbaum hält die Raten im Cache; clk_set_rate() bricht dann ab,
+ * ohne zu schreiben – der Touch-SPI lief nach deep mit 399 statt 40 MHz und
+ * hing bis zum nächsten Neustart (Touch-Störung 23.11., r261 am 25.11.), der
+ * Verstärker-SPI lief mit doppeltem Takt. Darum hier zurückschreiben wie die
+ * Mainline-Sicherung der CMU-Listen (samsung_clk_save/restore, auf gs101
+ * abgeschaltet). Register wie peric0_clk_regs/peric1_clk_regs in clk-gs101.c.
+ */
+static const u16 gs101_slp_peric0_teiler[] = {
+	0x1800, 0x1804, 0x180c, 0x1810, 0x1814, 0x1820,	/* PERIC0: I3C, USI0_UART, USI14, USI1, USI2, USI3 */
+	0x1824, 0x1828, 0x182c, 0x1830, 0x1834,		/* PERIC0: USI4 … USI8 */
+};
+static const u16 gs101_slp_peric1_teiler[] = {
+	0x1800, 0x1804, 0x1808, 0x180c, 0x1810, 0x1814, 0x1818, /* PERIC1: I3C, USI0, USI10 … USI13, USI9 */
+};
+#define GS101_SLP_CMU_PERIC0	0x10800000
+#define GS101_SLP_CMU_PERIC1	0x10c00000
+
 static struct regmap *gs101_slp_pmu;
 static void __iomem *gs101_slp_va[ARRAY_SIZE(gs101_slp_basen)];
 static u32 gs101_slp_wert[ARRAY_SIZE(gs101_slp_save)];
 static DECLARE_BITMAP(gs101_slp_zurueck, ARRAY_SIZE(gs101_slp_save));
+static u32 gs101_slp_peric0_wert[ARRAY_SIZE(gs101_slp_peric0_teiler)];
+static u32 gs101_slp_peric1_wert[ARRAY_SIZE(gs101_slp_peric1_teiler)];
+static bool gs101_slp_peric_gesichert;
 
 static void __iomem *gs101_slp_adr(u32 base, u32 off)
 {
@@ -182,6 +208,15 @@ static void gs101_slp_sichern(void)
 		__set_bit(i, gs101_slp_zurueck);
 		n++;
 	}
+
+	/* lokal: PERIC-Teiler (siehe gs101_slp_peric0_teiler) */
+	for (i = 0; i < ARRAY_SIZE(gs101_slp_peric0_teiler); i++, n++)
+		gs101_slp_peric0_wert[i] = gs101_slp_rd(GS101_SLP_CMU_PERIC0,
+							gs101_slp_peric0_teiler[i]);
+	for (i = 0; i < ARRAY_SIZE(gs101_slp_peric1_teiler); i++, n++)
+		gs101_slp_peric1_wert[i] = gs101_slp_rd(GS101_SLP_CMU_PERIC1,
+							gs101_slp_peric1_teiler[i]);
+	gs101_slp_peric_gesichert = true;
 	gs101_deep_gesichert = n;
 }
 
@@ -197,6 +232,17 @@ static void gs101_slp_zurueckschreiben(void)
 		if (__test_and_clear_bit(i, gs101_slp_zurueck))
 			gs101_slp_wr(op->base, op->off, op->mask, gs101_slp_wert[i]);
 	}
+
+	/* lokal: PERIC-Teiler, ganze Register wie samsung_clk_restore() */
+	if (!gs101_slp_peric_gesichert)
+		return;
+	for (i = 0; i < ARRAY_SIZE(gs101_slp_peric0_teiler); i++)
+		gs101_slp_wr(GS101_SLP_CMU_PERIC0, gs101_slp_peric0_teiler[i],
+			     U32_MAX, gs101_slp_peric0_wert[i]);
+	for (i = 0; i < ARRAY_SIZE(gs101_slp_peric1_teiler); i++)
+		gs101_slp_wr(GS101_SLP_CMU_PERIC1, gs101_slp_peric1_teiler[i],
+			     U32_MAX, gs101_slp_peric1_wert[i]);
+	gs101_slp_peric_gesichert = false;
 }
 
 /*
@@ -210,6 +256,7 @@ static int gs101_slp_probe_set(const char *val, const struct kernel_param *kp)
 		return -ENODEV;
 	gs101_slp_sichern();
 	bitmap_zero(gs101_slp_zurueck, ARRAY_SIZE(gs101_slp_save));
+	gs101_slp_peric_gesichert = false;
 	return 0;
 }
 

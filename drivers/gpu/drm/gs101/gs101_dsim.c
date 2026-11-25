@@ -596,26 +596,33 @@ static int gs101_dsim_ulps_probe(struct gs101_dsim *dsim, unsigned int ms)
 		memset(&dsim->ulps, 0, sizeof(dsim->ulps));
 		dsim->ulps.dphy_vor = readl(dsim->regs + DSIM_DPHY_STATUS);
 		t0 = ktime_get();
+		/* wie dsim_reg_stop_and_enter_ulps(): die CAL läuft auch nach einem Fehler weiter */
 		ret = gs101_dsim_run(dsim, dsim->ulps_in_ops, dsim->n_ulps_in, "ULPS-Eintritt",
-				     false);
+				     true);
 		dsim->ulps.us_ein = ktime_us_delta(ktime_get(), t0);
 		dsim->ulps.ret_ein = ret;
 		dsim->ulps.dphy_ulps = readl(dsim->regs + DSIM_DPHY_STATUS);
-		if (!ret)
-			dsim->phy_isolated = !gs101_dsim_phy_power(dsim, false);
+		dsim->phy_isolated = !gs101_dsim_phy_power(dsim, false);
 		msleep(ms);
 		if (dsim->phy_isolated && !gs101_dsim_phy_power(dsim, true))
 			dsim->phy_isolated = false;
 		t0 = ktime_get();
-		dsim->ulps.ret_aus = gs101_dsim_run(dsim, dsim->ulps_out_ops, dsim->n_ulps_out,
-						    "ULPS-Austritt", false);
+		/* isolierte D-PHY nicht anfassen (Review 5c) */
+		dsim->ulps.ret_aus = dsim->phy_isolated ? -EIO :
+			gs101_dsim_run(dsim, dsim->ulps_out_ops, dsim->n_ulps_out,
+				       "ULPS-Austritt", false);
 		dsim->ulps.us_aus = ktime_us_delta(ktime_get(), t0);
 		dsim->ulps.dphy_nach = readl(dsim->regs + DSIM_DPHY_STATUS);
 		dsim->ulps.link1_nach = readl(dsim->regs + DSIM_LINK_STATUS1);
+		ret = dsim->ulps.ret_ein ?: dsim->ulps.ret_aus;
 		if (dsim->ulps.ret_aus) {
-			/* wie eine gescheiterte Init: Rettung über Aus/An */
+			/*
+			 * wie eine gescheiterte Init: Zustand „fehler“ und die
+			 * Rettung (Aus/An) anstoßen; das Work-Item wartet auf die
+			 * Modeset-Sperren, die wir unten freigeben.
+			 */
 			dsim->state = GS101_DSIM_ERROR;
-			ret = dsim->ulps.ret_aus;
+			gs101_dsim_request_recover(dsim, true);
 		}
 	}
 	if (ret)
@@ -937,6 +944,12 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/*
+	 * Android exynos_dsim_probe meldet ruhend und _dsim_enable gleich
+	 * danach beschäftigt. Hier läuft der DSIM schon (Bootloader) – auch
+	 * wenn die Bootprüfung scheitert und simpledrm weiter überträgt.
+	 */
+	dsim->idle_ip = exynos_get_idle_ip_index(dev_name(dev));
 	status1 = readl(dsim->regs + DSIM_LINK_STATUS1);
 	ret = gs101_dsim_check_boot(status1, &why);
 	if (ret)
@@ -945,11 +958,6 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 			why, status1);
 
 	dsim->state = GS101_DSIM_ADOPTED;
-	/*
-	 * Android exynos_dsim_probe meldet ruhend und _dsim_enable gleich
-	 * danach beschäftigt; übernommen heißt hier: der DSIM läuft schon.
-	 */
-	dsim->idle_ip = exynos_get_idle_ip_index(dev_name(dev));
 	/* SMC-Weg prüfen: Die PHY ist an (Bootloader), Bit 0 bleibt 1 */
 	gs101_dsim_phy_power(dsim, true);
 

@@ -178,7 +178,7 @@ static int gs101_pcie_power_on(struct gs101_pcie *p)
 	p->pci.l1ss_support = p->l1ss_link;	/* sonst löscht dw_pcie_setup_rc() die L1SS-Fähigkeit */
 	ret = regulator_enable(p->vdd18);
 	if (ret)
-		return ret;
+		goto err_idle;
 	ret = regulator_enable(p->vdd085);
 	if (ret)
 		goto err_vdd18;
@@ -212,6 +212,7 @@ err_vdd085:
 	regulator_disable(p->vdd085);
 err_vdd18:
 	regulator_disable(p->vdd18);
+err_idle:
 	exynos_update_ip_idle_status(p->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 	return ret;
 }

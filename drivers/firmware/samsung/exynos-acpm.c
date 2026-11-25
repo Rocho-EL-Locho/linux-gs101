@@ -696,6 +696,13 @@ bool exynos_acpm_fvp_geleert(bool warten)
 }
 EXPORT_SYMBOL_GPL(exynos_acpm_fvp_geleert);
 
+static void acpm_fvp_chan_loesen(void *unbenutzt)
+{
+	WRITE_ONCE(acpm_fvp_chan, NULL);
+	/* ein Leser im Leerlaufpfad (IRQs aus) ist danach sicher fertig */
+	synchronize_rcu();
+}
+
 static void acpm_clk_pdev_unregister(void *data)
 {
 	platform_device_unregister(data);
@@ -769,8 +776,6 @@ static int acpm_probe(struct platform_device *pdev)
 		return ret;
 
 	acpm->handle.ops = &exynos_acpm_driver_ops;
-	if (acpm->num_chans)
-		WRITE_ONCE(acpm_fvp_chan, &acpm->chans[0]);
 
 	platform_set_drvdata(pdev, acpm);
 
@@ -786,7 +791,16 @@ static int acpm_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to add devm action.\n");
 
-	return devm_of_platform_populate(dev);
+	ret = devm_of_platform_populate(dev);
+	if (ret)
+		return ret;
+
+	/* Lokal: Kanal 0 erst nach erfolgreichem Probe freigeben, beim Lösen zurücknehmen */
+	if (acpm->num_chans) {
+		WRITE_ONCE(acpm_fvp_chan, &acpm->chans[0]);
+		ret = devm_add_action_or_reset(dev, acpm_fvp_chan_loesen, NULL);
+	}
+	return ret;
 }
 
 /**

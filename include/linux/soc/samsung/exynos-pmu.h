@@ -9,6 +9,8 @@
 #ifndef __LINUX_SOC_EXYNOS_PMU_H
 #define __LINUX_SOC_EXYNOS_PMU_H
 
+#include <linux/errno.h>
+
 struct regmap;
 struct device_node;
 
@@ -35,6 +37,31 @@ static inline struct regmap *exynos_get_pmu_regmap_by_phandle(struct device_node
 {
 	return ERR_PTR(-ENODEV);
 }
+#endif
+
+/*
+ * Lokal (Pixel 6): idle-ip wie Androids exynos-cpupm (soc/gs,
+ * drivers/soc/google/exynos-cpupm.c). Ein Gerät, das den Systemleerlauf SICD
+ * verhindern muss, meldet sich einmal an (Anfangszustand beschäftigt) und
+ * meldet danach „beschäftigt“ (0) bzw. „ruhend“ (1). Die SICD-Sperre
+ * entspricht disable_power_mode()/enable_power_mode() für den Systemmodus.
+ */
+#define EXYNOS_IDLE_IP_BESCHAEFTIGT	0
+#define EXYNOS_IDLE_IP_RUHEND		1
+#ifdef CONFIG_EXYNOS_PMU
+int exynos_get_idle_ip_index(const char *name);
+void exynos_update_ip_idle_status(int index, int idle);
+void exynos_cpupm_sicd_sperren(void);
+void exynos_cpupm_sicd_freigeben(void);
+#else
+static inline int exynos_get_idle_ip_index(const char *name)
+{
+	return -ENODEV;
+}
+
+static inline void exynos_update_ip_idle_status(int index, int idle) { }
+static inline void exynos_cpupm_sicd_sperren(void) { }
+static inline void exynos_cpupm_sicd_freigeben(void) { }
 #endif
 
 /* drivers/pinctrl/samsung/pinctrl-samsung.c (lokal, Pixel 6 S.2.3) */

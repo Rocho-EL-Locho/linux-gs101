@@ -11,6 +11,7 @@
 #include <linux/cpu_pm.h>
 #include <linux/cpuidle.h>
 #include <linux/debugfs.h>
+#include <linux/firmware/samsung/exynos-acpm-protocol.h>
 #include <linux/jump_label.h>
 #include <linux/math64.h>
 #include <linux/mutex.h>
@@ -27,6 +28,8 @@
 #include <linux/moduleparam.h>
 #include <linux/reboot.h>
 #include <linux/regmap.h>
+#include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/suspend.h>
 
 #include <linux/soc/samsung/exynos-regs-pmu.h>
@@ -49,6 +52,11 @@ struct gs101_cpd_modus {
 	u64 wach;		/* abgelehnt: ein Kern des Clusters ruht nicht */
 	u64 knapp;		/* abgelehnt: nächster Timer näher als die Zielzeit */
 	u64 letzter;		/* abgelehnt: anderer Kern meldet gerade CPD/SICD */
+	/* nur Systemmodus (SICD) */
+	u64 gesperrt;		/* abgelehnt: Modus gesperrt (Android: mode->disable) */
+	u64 cluster;		/* abgelehnt: Cluster 1/2 nicht betreten (cluster_busy) */
+	u64 ip;			/* abgelehnt: idle-ip beschäftigt (ip_busy) */
+	u64 ungeleert;		/* abgelehnt: ACPM-Kanal 0 nicht geleert */
 };
 
 struct exynos_pmu_context {
@@ -79,6 +87,8 @@ struct exynos_pmu_context {
 	unsigned long betr_idle;	/* CPUs im C2 (Android: CPUPM_STATE_IDLE je Kern) */
 	ktime_t betr_timer[8];		/* nächster Timer je CPU beim C2-Eintritt */
 	struct gs101_cpd_modus betr[3];	/* Index = Cluster; Cluster 0 bleibt unbenutzt */
+	bool betr_sys_zaehlen;		/* SICD-Trockenlauf */
+	struct gs101_cpd_modus betr_sys;	/* Systemmodus SICD */
 	u64 betr_start_ns, betr_stop_ns;	/* Beginn/Ende der laufenden Zählung */
 };
 
@@ -411,6 +421,134 @@ static void gs101_tief_reset(void)
 }
 
 /*
+ * Lokal (Pixel 6): idle-ip wie Androids exynos-cpupm (exynos-cpupm.c, Abschnitt
+ * IDLE_IP). Geräte melden sich mit exynos_get_idle_ip_index() an (Anfangszustand
+ * beschäftigt) und melden danach beschäftigt/ruhend. Dazu kommt wie bei Android
+ * (gs101-cpu.dtsi: idle-ip { extern-idle-ip = "dbg_core"; }) ein externes
+ * idle-ip: PMU IDLE_IP(0), beschäftigt, solange es 0 ist. Ist eines
+ * beschäftigt, ist SICD gesperrt. Ein festes Feld statt Androids Liste; der
+ * Index ist die Position, Abmelden gibt es wie bei Android nicht.
+ */
+#define GS101_IDLE_IP_MAX	48
+
+struct gs101_idle_ip {
+	const char *name;
+	unsigned int pmu_offset;	/* nur extern */
+	bool extern_ip;
+	bool ruhend;			/* nur normal: zuletzt gemeldeter Zustand */
+	u32 beschaeftigt;		/* Android: busy_count */
+};
+
+static struct gs101_idle_ip gs101_idle_ip[GS101_IDLE_IP_MAX];
+static unsigned int gs101_idle_ip_zahl;
+static u32 gs101_idle_ip_pruefungen;		/* Android: idle_ip_check_count */
+static DEFINE_RAW_SPINLOCK(gs101_idle_ip_lock);
+
+static int gs101_idle_ip_anlegen(const char *name, bool extern_ip, unsigned int pmu_offset)
+{
+	const char *kopie = kstrdup_const(name, GFP_KERNEL);
+	unsigned long flags;
+	int index = -ENOSPC;
+
+	if (!kopie)
+		return -ENOMEM;
+
+	raw_spin_lock_irqsave(&gs101_idle_ip_lock, flags);
+	if (gs101_idle_ip_zahl < GS101_IDLE_IP_MAX) {
+		index = gs101_idle_ip_zahl++;
+		gs101_idle_ip[index] = (struct gs101_idle_ip) {
+			.name = kopie,
+			.pmu_offset = pmu_offset,
+			.extern_ip = extern_ip,
+			.ruhend = false,
+		};
+	}
+	raw_spin_unlock_irqrestore(&gs101_idle_ip_lock, flags);
+
+	if (index < 0) {
+		pr_err("exynos-pmu: idle-ip %s: Verzeichnis voll\n", kopie);
+		kfree_const(kopie);
+	}
+
+	return index;
+}
+
+/* Android exynos_get_idle_ip_index(): neues idle-ip, Anfangszustand beschäftigt */
+int exynos_get_idle_ip_index(const char *name)
+{
+	return gs101_idle_ip_anlegen(name, false, 0);
+}
+EXPORT_SYMBOL_GPL(exynos_get_idle_ip_index);
+
+/* Android exynos_update_ip_idle_status(): idle 0 = beschäftigt, 1 = ruhend */
+void exynos_update_ip_idle_status(int index, int idle)
+{
+	unsigned long flags;
+
+	if (index < 0)
+		return;
+
+	raw_spin_lock_irqsave(&gs101_idle_ip_lock, flags);
+	if (index < gs101_idle_ip_zahl && !gs101_idle_ip[index].extern_ip)
+		gs101_idle_ip[index].ruhend = idle != EXYNOS_IDLE_IP_BESCHAEFTIGT;
+	raw_spin_unlock_irqrestore(&gs101_idle_ip_lock, flags);
+}
+EXPORT_SYMBOL_GPL(exynos_update_ip_idle_status);
+
+/* Android __ip_busy(); Lock gehalten */
+static bool gs101_idle_ip_ist_beschaeftigt(struct gs101_idle_ip *ip)
+{
+	u32 wert = 0;
+
+	if (!ip->extern_ip)
+		return !ip->ruhend;
+	if (!pmu_context || regmap_read(pmu_context->pmureg, ip->pmu_offset, &wert))
+		return true;
+
+	return !wert;
+}
+
+/* Android ip_busy() mit cpupm_profile_idle_ip(); IRQs aus */
+static bool gs101_idle_ip_beschaeftigt(void)
+{
+	bool beschaeftigt = false;
+	unsigned int i;
+
+	raw_spin_lock(&gs101_idle_ip_lock);
+	gs101_idle_ip_pruefungen++;
+	for (i = 0; i < gs101_idle_ip_zahl; i++) {
+		if (gs101_idle_ip_ist_beschaeftigt(&gs101_idle_ip[i])) {
+			gs101_idle_ip[i].beschaeftigt++;
+			beschaeftigt = true;
+		}
+	}
+	raw_spin_unlock(&gs101_idle_ip_lock);
+
+	return beschaeftigt;
+}
+
+/*
+ * Android disable_power_mode()/enable_power_mode() für POWERMODE_TYPE_SYSTEM
+ * (der AoC-Treiber sperrt SICD 2 s beim Firmware-Start). Beim Sperren werden
+ * wie in __disable_power_mode() die ruhenden Kerne geweckt, damit ein
+ * betretener Modus verlassen ist.
+ */
+static atomic_t gs101_sicd_sperre = ATOMIC_INIT(0);
+
+void exynos_cpupm_sicd_sperren(void)
+{
+	if (atomic_inc_return(&gs101_sicd_sperre) == 1)
+		wake_up_all_idle_cpus();
+}
+EXPORT_SYMBOL_GPL(exynos_cpupm_sicd_sperren);
+
+void exynos_cpupm_sicd_freigeben(void)
+{
+	WARN_ON_ONCE(atomic_dec_return(&gs101_sicd_sperre) < 0);
+}
+EXPORT_SYMBOL_GPL(exynos_cpupm_sicd_freigeben);
+
+/*
  * Lokal (Pixel 6): CPD im Betrieb wie Androids exynos-cpupm
  * (quellen/soc/gs/drivers/soc/google/exynos-cpupm.c, Modi cpd_cl1/cpd_cl2 aus
  * gs101-cpu.dtsi). Geht ein Kern in C2, prüft er wie entry_allow(), ob sein
@@ -429,8 +567,12 @@ static void gs101_tief_reset(void)
  *
  * Ist beides aus, bleibt der Leerlaufpfad bis auf einen statischen Zweig wie
  * zuvor. Im Systemschlaf wird nichts entschieden (Android: system_suspended);
- * in der s2idle-Schleife gilt allein gs101_tief (oben). SICD im Betrieb gibt
- * es hier nicht: dafür fehlen die idle-ip-Prüfungen.
+ * in der s2idle-Schleife gilt allein gs101_tief (oben).
+ *
+ * gs101_sicd_zaehlen: Trockenlauf des Systemmodus SICD (Android: Modus „sicd“,
+ * alle Kerne, Zielzeit 10 ms) – entry_allow() samt cluster_busy() und
+ * ip_busy() und die ACPM-Flush-Prüfung, aber ohne Hinweis und ohne
+ * Weckmasken. Schaltet die CPD-Zählung mit ein (cluster_busy() braucht sie).
  *
  * Abweichungen von Android: Der Abbruch-Merker der EL3-Seite wird nicht
  * gelesen, cancel_count bleibt 0 und abgebrochene Eintritte zählen mit ihrer
@@ -444,6 +586,7 @@ static DEFINE_MUTEX(gs101_betrieb_mutex);	/* Schalter, Zählung, statischer Zwei
 static bool gs101_betrieb_bereit;
 static unsigned int gs101_cpd_betrieb;
 static bool gs101_cpd_zaehlen;
+static bool gs101_sicd_zaehlen;
 static unsigned int gs101_cpd_zielzeit_us = GS101_CPD_ZIELZEIT_US;
 module_param(gs101_cpd_zielzeit_us, uint, 0644);
 MODULE_PARM_DESC(gs101_cpd_zielzeit_us,
@@ -480,21 +623,146 @@ static void gs101_betrieb_modus_ende(struct gs101_cpd_modus *m)
 		m->kurz++;
 }
 
+/* Android cpus_busy(): ein Kern aus kerne ruht nicht bzw. sein Timer ist zu nah */
+static bool gs101_kerne_wach(unsigned long kerne, struct gs101_cpd_modus *m)
+	__must_hold(&pmu_context->cpupm_lock)
+{
+	struct exynos_pmu_context *c = pmu_context;
+	s64 ziel = READ_ONCE(gs101_cpd_zielzeit_us);
+	unsigned int i;
+	ktime_t jetzt;
+
+	if (kerne & ~c->betr_idle) {
+		m->wach++;
+		return true;
+	}
+	jetzt = ktime_get();
+	for_each_set_bit(i, &kerne, 8) {
+		if (ktime_to_us(ktime_sub(c->betr_timer[i], jetzt)) < ziel) {
+			m->knapp++;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/* Android cpus_last_core_detecting() */
+static bool gs101_anderer_meldet(unsigned int cpu, unsigned long kerne,
+				 struct gs101_cpd_modus *m)
+{
+	unsigned int i;
+
+	for_each_set_bit(i, &kerne, 8) {
+		if (i != cpu && gs101_letzter_kern_meldet(i)) {
+			m->letzter++;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/* Modus betreten buchen (Android: set_state_idle, cpupm_profile_begin) */
+static void gs101_betrieb_modus_beginn(struct gs101_cpd_modus *m)
+	__must_hold(&pmu_context->cpupm_lock)
+{
+	/*
+	 * Schon betreten heißt: ein Kern kam per Hotplug dazu, ohne dass einer
+	 * aufgewacht ist. Android zählt dann neu; hier vorher die Dauer buchen.
+	 */
+	if (m->ruht)
+		gs101_betrieb_modus_ende(m);
+	m->ruht = true;
+	m->seit_ns = ktime_get_mono_fast_ns();
+	m->eintritte++;
+}
+
+static void gs101_betrieb_cluster(unsigned int cpu)
+	__must_hold(&pmu_context->cpupm_lock)
+{
+	struct exynos_pmu_context *c = pmu_context;
+	int cl = gs101_cluster(cpu);
+	struct gs101_cpd_modus *m = &c->betr[cl];
+	unsigned long kerne;
+
+	/* entry_allow(): Modus gesperrt bzw. Kern nicht in entry-allowed */
+	if (!(BIT(cl) & GS101_CPD_ERLAUBT))
+		return;
+	if (!(c->betr_maske & BIT(cl)) && !c->betr_zaehlen)
+		return;
+	m->versuche++;
+
+	/* cpus_busy(): jeder Online-Kern des Clusters ruht, Timer weit genug */
+	kerne = cpumask_bits(cpu_online_mask)[0] & gs101_cluster_maske(cl);
+	if (gs101_kerne_wach(kerne, m))
+		return;
+	if (gs101_anderer_meldet(cpu, kerne, m))
+		return;
+
+	/* enter_power_mode(): cal_cluster_disable() = Hinweis CPD im eigenen CPU_INFORM */
+	if (c->betr_maske & BIT(cl)) {
+		regmap_write(c->pmureg, GS101_CPU_INFORM(smp_processor_id()), CPU_INFORM_CPD);
+		m->hinweise++;
+	}
+	gs101_betrieb_modus_beginn(m);
+}
+
+/*
+ * Systemmodus SICD als Trockenlauf: entry_allow() für „sicd“ (siblings und
+ * entry-allowed = alle Kerne, Zielzeit wie die Cluster) und
+ * enter_power_mode() bis vor cal_pm_enter(SYS_SICD). Kein Hinweis, keine
+ * Weckmasken; der SICD-Notifier hat im Port noch keine Teilnehmer.
+ */
+static void gs101_betrieb_system(unsigned int cpu)
+	__must_hold(&pmu_context->cpupm_lock)
+{
+	struct exynos_pmu_context *c = pmu_context;
+	struct gs101_cpd_modus *m = &c->betr_sys;
+	unsigned long kerne = cpumask_bits(cpu_online_mask)[0] & 0xff;
+	int cl;
+
+	m->versuche++;
+	if (atomic_read(&gs101_sicd_sperre)) {
+		m->gesperrt++;
+		return;
+	}
+	if (gs101_kerne_wach(kerne, m))
+		return;
+	if (gs101_anderer_meldet(cpu, kerne, m))
+		return;
+	/* system_busy(): cluster_busy() – jeder Cluster-Modus außer dem des Boot-Kerns betreten */
+	for (cl = 1; cl < ARRAY_SIZE(c->betr); cl++) {
+		if ((kerne & gs101_cluster_maske(cl)) && !c->betr[cl].ruht) {
+			m->cluster++;
+			return;
+		}
+	}
+	/* ... und ip_busy() */
+	if (gs101_idle_ip_beschaeftigt()) {
+		m->ip++;
+		return;
+	}
+	/* enter_power_mode(): system_disabled, is_acpm_ipc_flushed() */
+	if (m->ruht)
+		return;
+	if (!exynos_acpm_fvp_geleert(false)) {
+		m->ungeleert++;
+		return;
+	}
+	gs101_betrieb_modus_beginn(m);
+}
+
 /*
  * CPU_PM_ENTER außerhalb des Systemschlafs, nach dem C2-Hinweis; IRQs aus,
- * cpupm_lock gehalten. Entspricht exynos_cpupm_enter() ab set_state_idle().
+ * cpupm_lock gehalten. Entspricht exynos_cpupm_enter() ab set_state_idle():
+ * erst der Cluster-, dann der Systemmodus.
  */
 static void gs101_betrieb_enter(unsigned int cpu)
 	__must_hold(&pmu_context->cpupm_lock)
 {
 	struct exynos_pmu_context *c = pmu_context;
 	struct cpuidle_device *dev = cpuidle_get_device();
-	s64 ziel = READ_ONCE(gs101_cpd_zielzeit_us);
-	int cl = gs101_cluster(cpu);
-	struct gs101_cpd_modus *m = &c->betr[cl];
-	unsigned long kerne;
-	unsigned int i;
-	ktime_t jetzt;
 
 	/* Der statische Zweig kann dem Abschalten kurz nachlaufen */
 	if (!c->betr_aktiv)
@@ -508,50 +776,9 @@ static void gs101_betrieb_enter(unsigned int cpu)
 	c->betr_timer[cpu] = dev ? READ_ONCE(dev->next_hrtimer) : 0;
 	__set_bit(cpu, &c->betr_idle);
 
-	/* entry_allow(): Modus gesperrt bzw. Kern nicht in entry-allowed */
-	if (!(BIT(cl) & GS101_CPD_ERLAUBT))
-		return;
-	if (!(c->betr_maske & BIT(cl)) && !c->betr_zaehlen)
-		return;
-	m->versuche++;
-
-	/* cpus_busy(): jeder Online-Kern des Clusters ruht ... */
-	kerne = cpumask_bits(cpu_online_mask)[0] & gs101_cluster_maske(cl);
-	if (kerne & ~c->betr_idle) {
-		m->wach++;
-		return;
-	}
-	/* ... und sein nächster Timer liegt mindestens die Zielzeit entfernt */
-	jetzt = ktime_get();
-	for_each_set_bit(i, &kerne, 8) {
-		if (ktime_to_us(ktime_sub(c->betr_timer[i], jetzt)) < ziel) {
-			m->knapp++;
-			return;
-		}
-	}
-
-	/* cpus_last_core_detecting() */
-	for_each_set_bit(i, &kerne, 8) {
-		if (i != cpu && gs101_letzter_kern_meldet(i)) {
-			m->letzter++;
-			return;
-		}
-	}
-
-	/* enter_power_mode(): cal_cluster_disable() = Hinweis CPD im eigenen CPU_INFORM */
-	if (c->betr_maske & BIT(cl)) {
-		regmap_write(c->pmureg, GS101_CPU_INFORM(smp_processor_id()), CPU_INFORM_CPD);
-		m->hinweise++;
-	}
-	/*
-	 * Schon betreten heißt: ein Kern kam per Hotplug dazu, ohne dass einer
-	 * aufgewacht ist. Android zählt dann neu; hier vorher die Dauer buchen.
-	 */
-	if (m->ruht)
-		gs101_betrieb_modus_ende(m);
-	m->ruht = true;
-	m->seit_ns = ktime_get_mono_fast_ns();
-	m->eintritte++;
+	gs101_betrieb_cluster(cpu);
+	if (c->betr_sys_zaehlen)
+		gs101_betrieb_system(cpu);
 }
 
 /*
@@ -566,6 +793,8 @@ static void gs101_betrieb_exit(unsigned int cpu)
 
 	if (m->ruht)
 		gs101_betrieb_modus_ende(m);
+	if (c->betr_sys.ruht)
+		gs101_betrieb_modus_ende(&c->betr_sys);
 	__clear_bit(cpu, &c->betr_idle);
 }
 
@@ -583,7 +812,7 @@ static void gs101_betrieb_nichts(void *unbenutzt)
 static void gs101_betrieb_anwenden(void)
 {
 	struct exynos_pmu_context *c = pmu_context;
-	bool an = gs101_cpd_betrieb || gs101_cpd_zaehlen;
+	bool an = gs101_cpd_betrieb || gs101_cpd_zaehlen || gs101_sicd_zaehlen;
 	unsigned int cpu, cl;
 	unsigned long flags;
 	bool war;
@@ -598,6 +827,7 @@ static void gs101_betrieb_anwenden(void)
 		c->betr_idle = 0;
 		if (an) {
 			memset(c->betr, 0, sizeof(c->betr));
+			memset(&c->betr_sys, 0, sizeof(c->betr_sys));
 			c->betr_start_ns = ktime_get_mono_fast_ns();
 		} else {
 			for (cl = 0; cl < ARRAY_SIZE(c->betr); cl++)
@@ -606,8 +836,11 @@ static void gs101_betrieb_anwenden(void)
 			c->betr_stop_ns = ktime_get_mono_fast_ns();
 		}
 	}
+	if (c->betr_sys.ruht && !gs101_sicd_zaehlen)
+		gs101_betrieb_modus_ende(&c->betr_sys);
 	c->betr_maske = gs101_cpd_betrieb;
-	c->betr_zaehlen = gs101_cpd_zaehlen;
+	c->betr_zaehlen = gs101_cpd_zaehlen || gs101_sicd_zaehlen;
+	c->betr_sys_zaehlen = gs101_sicd_zaehlen;
 	c->betr_aktiv = an;
 	raw_spin_unlock_irqrestore(&c->cpupm_lock, flags);
 
@@ -617,8 +850,7 @@ static void gs101_betrieb_anwenden(void)
 		static_branch_disable(&gs101_betrieb_key);
 
 	for_each_online_cpu(cpu)
-		if (gs101_cluster(cpu))
-			smp_call_function_single(cpu, gs101_betrieb_nichts, NULL, 1);
+		smp_call_function_single(cpu, gs101_betrieb_nichts, NULL, 1);
 }
 
 static int gs101_cpd_betrieb_set(const char *val, const struct kernel_param *kp)
@@ -673,18 +905,46 @@ module_param_cb(gs101_cpd_zaehlen, &gs101_cpd_zaehlen_ops, &gs101_cpd_zaehlen, 0
 MODULE_PARM_DESC(gs101_cpd_zaehlen,
 		 "gs101 CPD im Betrieb: Trockenlauf, nur zählen (debugfs gs101-cpupm/time_in_state)");
 
+static int gs101_sicd_zaehlen_set(const char *val, const struct kernel_param *kp)
+{
+	bool an;
+	int ret;
+
+	ret = kstrtobool(val, &an);
+	if (ret)
+		return ret;
+
+	mutex_lock(&gs101_betrieb_mutex);
+	gs101_sicd_zaehlen = an;
+	gs101_betrieb_anwenden();
+	mutex_unlock(&gs101_betrieb_mutex);
+
+	return 0;
+}
+
+static const struct kernel_param_ops gs101_sicd_zaehlen_ops = {
+	.set = gs101_sicd_zaehlen_set,
+	.get = param_get_bool,
+};
+module_param_cb(gs101_sicd_zaehlen, &gs101_sicd_zaehlen_ops, &gs101_sicd_zaehlen, 0644);
+MODULE_PARM_DESC(gs101_sicd_zaehlen,
+		 "gs101 SICD im Betrieb: Trockenlauf wie Android (idle-ip, ACPM-Flush), nur zählen");
+
 /* debugfs gs101-cpupm/time_in_state: Kopf und Moduszeilen im Format Androids */
 static int gs101_cpupm_show(struct seq_file *s, void *unbenutzt)
 {
 	struct exynos_pmu_context *c = pmu_context;
-	struct gs101_cpd_modus m[ARRAY_SIZE(c->betr)];
-	unsigned int maske, cl;
+	struct gs101_cpd_modus m[ARRAY_SIZE(c->betr)], sys;
+	unsigned int maske, cl, i;
 	unsigned long flags;
-	bool aktiv, zaehlen;
+	bool aktiv, zaehlen, sys_zaehlen;
 	u64 gesamt;
+	u32 pruefungen;
 
 	raw_spin_lock_irqsave(&c->cpupm_lock, flags);
 	memcpy(m, c->betr, sizeof(m));
+	sys = c->betr_sys;
+	sys_zaehlen = c->betr_sys_zaehlen;
 	aktiv = c->betr_aktiv;
 	zaehlen = c->betr_zaehlen;
 	maske = c->betr_maske;
@@ -698,6 +958,26 @@ static int gs101_cpupm_show(struct seq_file *s, void *unbenutzt)
 			   div_u64(m[cl].zeit_ns, NSEC_PER_USEC),
 			   div64_u64(div_u64(m[cl].zeit_ns, NSEC_PER_USEC) * 100,
 				     max(gesamt, 1ULL)));
+	seq_printf(s, "%-7s %llu 0 %llu (%llu%%)\n", "sicd", sys.eintritte,
+		   div_u64(sys.zeit_ns, NSEC_PER_USEC),
+		   div64_u64(div_u64(sys.zeit_ns, NSEC_PER_USEC) * 100, max(gesamt, 1ULL)));
+
+	raw_spin_lock_irqsave(&gs101_idle_ip_lock, flags);
+	pruefungen = gs101_idle_ip_pruefungen;
+	raw_spin_unlock_irqrestore(&gs101_idle_ip_lock, flags);
+	seq_puts(s, "\nIDLE-IP statistics (E:Extern IP)\n");
+	for (i = 0; i < READ_ONCE(gs101_idle_ip_zahl); i++) {
+		struct gs101_idle_ip ip;
+		bool jetzt;
+
+		raw_spin_lock_irqsave(&gs101_idle_ip_lock, flags);
+		ip = gs101_idle_ip[i];
+		jetzt = gs101_idle_ip_ist_beschaeftigt(&gs101_idle_ip[i]);
+		raw_spin_unlock_irqrestore(&gs101_idle_ip_lock, flags);
+		seq_printf(s, "* %-20s: busy %u/%u %s[jetzt %s]\n", ip.name, ip.beschaeftigt,
+			   pruefungen, ip.extern_ip ? "(E) " : "",
+			   jetzt ? "beschäftigt" : "ruhend");
+	}
 	seq_printf(s, "\n(total %lluus)\n\n", gesamt);
 
 	seq_printf(s, "gs101_cpd_betrieb %#x, gs101_cpd_zaehlen %d, Zielzeit %u us, Zählung %s\n",
@@ -713,6 +993,11 @@ static int gs101_cpupm_show(struct seq_file *s, void *unbenutzt)
 			   cl, m[cl].versuche, m[cl].wach, m[cl].knapp, m[cl].letzter,
 			   m[cl].eintritte, m[cl].hinweise, m[cl].kurz, status);
 	}
+	seq_printf(s,
+		   "sicd (Trockenlauf %s): versuche %llu, gesperrt %llu (Sperre %d), kern_wach %llu, timer_knapp %llu, letzter_kern %llu, cluster_wach %llu, idle_ip %llu, acpm_ungeleert %llu, eintritte %llu, kuerzer_als_ziel %llu\n",
+		   sys_zaehlen ? "an" : "aus", sys.versuche, sys.gesperrt,
+		   atomic_read(&gs101_sicd_sperre), sys.wach, sys.knapp, sys.letzter,
+		   sys.cluster, sys.ip, sys.ungeleert, sys.eintritte, sys.kurz);
 
 	return 0;
 }
@@ -720,6 +1005,9 @@ DEFINE_SHOW_ATTRIBUTE(gs101_cpupm);
 
 static void gs101_betrieb_init(void)
 {
+	/* Android gs101-cpu.dtsi: idle-ip { extern-idle-ip = "dbg_core"; } = PMU IDLE_IP(0) */
+	gs101_idle_ip_anlegen("dbg_core", true, GS101_IDLE_IP(0));
+
 	debugfs_create_file("time_in_state", 0400, debugfs_create_dir("gs101-cpupm", NULL),
 			    NULL, &gs101_cpupm_fops);
 

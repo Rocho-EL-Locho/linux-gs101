@@ -78,6 +78,7 @@ struct gs101_decon {
 	unsigned int disp_restore_errors;
 	unsigned int rpm_suspends;	/* Hibernation Schritt 4: Gates per Runtime-PM aus */
 	unsigned int rpm_resumes;	/* … und wieder an */
+	bool sleep_forced;		/* Systemschlaf: Gates per force_suspend aus (Durchsicht) */
 	bool irqs_off;			/* bei abgegebener Domäne: kein Registerzugriff im IRQ */
 	spinlock_t reg_lock;		/* TRIG_CON: Commit und IRQ */
 	struct drm_crtc crtc;
@@ -765,9 +766,38 @@ static int gs101_decon_runtime_resume(struct device *dev)
  * (Lieferant, schläft später) und vor dem Domänen-Aus in der noirq-Phase,
  * wie das Muster von CMU_DPU (clk-gs101.c, gs101_cmu_suspend_noirq).
  */
+static int gs101_decon_suspend_late(struct device *dev)
+{
+	struct gs101_decon *decon = dev_get_drvdata(dev);
+
+	/*
+	 * Durchsicht: Läuft der DECON noch (Stopp gescheitert, „übernommen“
+	 * ohne gebundene Anzeige mit simpledrm-Dauerübertragung), die Gates an
+	 * lassen wie bis r269 – sonst gingen sie mitten in laufendem DMA aus.
+	 * Sie fallen dann mit der Domäne in der noirq-Phase.
+	 */
+	decon->sleep_forced = gs101_decon_may_power_off(READ_ONCE(decon->state));
+	if (!decon->sleep_forced) {
+		dev_warn(dev, "Systemschlaf im Zustand %s: Gates bleiben an\n",
+			 gs101_decon_state_name[READ_ONCE(decon->state)]);
+		return 0;
+	}
+	return pm_runtime_force_suspend(dev);
+}
+
+static int gs101_decon_resume_early(struct device *dev)
+{
+	struct gs101_decon *decon = dev_get_drvdata(dev);
+
+	if (!decon->sleep_forced)
+		return 0;
+	decon->sleep_forced = false;
+	return pm_runtime_force_resume(dev);
+}
+
 static const struct dev_pm_ops gs101_decon_pm_ops = {
 	RUNTIME_PM_OPS(gs101_decon_runtime_suspend, gs101_decon_runtime_resume, NULL)
-	LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+	LATE_SYSTEM_SLEEP_PM_OPS(gs101_decon_suspend_late, gs101_decon_resume_early)
 };
 
 static int gs101_decon_bind(struct device *dev, struct device *master,

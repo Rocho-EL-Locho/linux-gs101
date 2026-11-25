@@ -511,7 +511,11 @@ static void gs101_drm_shutdown(struct platform_device *pdev)
  * genpd die Domänen DPU/DISP in der noirq-Phase anfasst (ohne das: kein
  * Bildende, DSI-Ausfall, Phosh-Absturz nach dem Aufwachen). DECON/DPP/DSIM
  * haben keine eigenen Sleep-Ops in dieser Phase (DECON und DPP erst in
- * suspend_late), die Reihenfolge zu ihnen spielt keine Rolle.
+ * suspend_late), die Reihenfolge zu ihnen spielt keine Rolle. Achtung
+ * (Durchsicht): Der Gerätelink DSIM→DECON schiebt DSIM samt Panel und
+ * Backlight in dpm_list hinter diesen Master – sie suspendieren also vor
+ * ihm. Bekommen Panel oder Backlight je eigene Sleep- oder Shutdown-
+ * Rückrufe, liefen die vor dem Display aus hier.
  *
  * Hibernation (Schritt 4): vorher sperren und die Eintrittsarbeit
  * abbrechen, nach dem Resume entsperren. Steht die Anzeige im Self-Refresh,

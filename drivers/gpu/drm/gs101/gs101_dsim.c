@@ -886,7 +886,17 @@ static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
 	 */
 	if (old && old->self_refresh_active) {
 		gs101_pd_on(&dsim->pd);
-		return;
+		scoped_guard(mutex, &dsim->cmd_lock)
+			if (dsim->state == GS101_DSIM_ON || dsim->state == GS101_DSIM_ADOPTED)
+				return;
+		/*
+		 * Durchsicht: Austritt gescheitert („fehler“) und die Rettung
+		 * gedrosselt – dann volle Init wie bei Display an, sonst startete
+		 * der DECON Bilder ins Leere, bis jemand das Display aus- und
+		 * wieder einschaltet.
+		 */
+		dev_warn(dsim->dev, "Self-Refresh-Austritt im Zustand %s: volle Init\n",
+			 gs101_dsim_state_name[dsim->state]);
 	}
 
 	/* übernommen: Hardware läuft schon (Handover, wie Android skip_init) */

@@ -60,6 +60,7 @@ struct gs101_dpp {
 	/* Phase 5c: geändert nur im Commit-Ablauf (DRM arbeitet ihn je CRTC der Reihe nach ab) */
 	struct gs101_seq_ctx seq;
 	enum gs101_dpp_state state;
+	bool sleep_forced;		/* Systemschlaf: Gates per force_suspend aus (Durchsicht) */
 	unsigned int inits;
 	unsigned int stops;
 	struct gs101_seq_buf init_seq;
@@ -313,10 +314,38 @@ static int gs101_dpp_runtime_resume(struct device *dev)
 	return ret;
 }
 
-/* Systemschlaf: wie beim DECON (Referenz aus device_prepare) */
+/*
+ * Systemschlaf: wie beim DECON (Referenz aus device_prepare). Nur wenn der
+ * DPP zurückgesetzt ist (Durchsicht: nach gescheitertem DECON-Stopp oder
+ * „übernommen“ ohne gebundene Anzeige läuft sein DMA womöglich noch – dann
+ * Gates an lassen wie bis r269, sie fallen mit der Domäne in noirq).
+ */
+static int gs101_dpp_suspend_late(struct device *dev)
+{
+	struct gs101_dpp *dpp = dev_get_drvdata(dev);
+
+	dpp->sleep_forced = READ_ONCE(dpp->state) == GS101_DPP_OFF;
+	if (!dpp->sleep_forced) {
+		dev_warn(dev, "Systemschlaf im Zustand %s: Gates bleiben an\n",
+			 gs101_dpp_state_name[READ_ONCE(dpp->state)]);
+		return 0;
+	}
+	return pm_runtime_force_suspend(dev);
+}
+
+static int gs101_dpp_resume_early(struct device *dev)
+{
+	struct gs101_dpp *dpp = dev_get_drvdata(dev);
+
+	if (!dpp->sleep_forced)
+		return 0;
+	dpp->sleep_forced = false;
+	return pm_runtime_force_resume(dev);
+}
+
 static const struct dev_pm_ops gs101_dpp_pm_ops = {
 	RUNTIME_PM_OPS(gs101_dpp_runtime_suspend, gs101_dpp_runtime_resume, NULL)
-	LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+	LATE_SYSTEM_SLEEP_PM_OPS(gs101_dpp_suspend_late, gs101_dpp_resume_early)
 };
 
 static int gs101_dpp_bind(struct device *dev, struct device *master,

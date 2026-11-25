@@ -17,6 +17,7 @@
 #include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/soc/samsung/exynos-pmu.h>
 
 #define DWC3_EXYNOS_MAX_CLOCKS	4
 
@@ -45,6 +46,7 @@ struct dwc3_exynos {
 	int			num_clks;
 	int			suspend_clk_idx;
 	bool			rpm;
+	int			idle_ip;	/* nur mit Runtime-PM (gs101): wie Android, sonst -1 */
 
 	struct regulator	*vdd33;
 	struct regulator	*vdd10;
@@ -68,6 +70,7 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 	exynos->clk_names = (const char **)driver_data->clk_names;
 	exynos->suspend_clk_idx = driver_data->suspend_clk_idx;
 	exynos->rpm = driver_data->rpm;
+	exynos->idle_ip = -1;
 	/*
 	 * Mit Runtime-PM keine zweite Freigabe von susp_clk: sonst bliebe
 	 * immer ein HSI0-Takt vorbereitet und CMU_HSI0 ruhte nie.
@@ -86,11 +89,16 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 		}
 	}
 
+	/* Android dwc3_exynos_probe: idle-ip anmelden, beschäftigt */
+	if (exynos->rpm)
+		exynos->idle_ip = exynos_get_idle_ip_index(dev_name(dev));
+
 	for (i = 0; i < exynos->num_clks; i++) {
 		ret = clk_prepare_enable(exynos->clks[i]);
 		if (ret) {
 			while (i-- > 0)
 				clk_disable_unprepare(exynos->clks[i]);
+			exynos_update_ip_idle_status(exynos->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 			return ret;
 		}
 	}
@@ -180,6 +188,7 @@ vdd33_err:
 
 	if (exynos->suspend_clk_idx >= 0)
 		clk_disable_unprepare(exynos->clks[exynos->suspend_clk_idx]);
+	exynos_update_ip_idle_status(exynos->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 
 	return ret;
 }
@@ -209,6 +218,7 @@ static void dwc3_exynos_remove(struct platform_device *pdev)
 
 	regulator_disable(exynos->vdd33);
 	regulator_disable(exynos->vdd10);
+	exynos_update_ip_idle_status(exynos->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 }
 
 static const struct dwc3_exynos_driverdata exynos2200_drvdata = {
@@ -302,6 +312,8 @@ static int dwc3_exynos_runtime_suspend(struct device *dev)
 
 	for (i = exynos->num_clks - 1; i >= 0; i--)
 		clk_disable_unprepare(exynos->clks[i]);
+	/* Android: „inform what USB state is idle to IDLE_IP“ */
+	exynos_update_ip_idle_status(exynos->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 
 	return 0;
 }
@@ -311,11 +323,14 @@ static int dwc3_exynos_runtime_resume(struct device *dev)
 	struct dwc3_exynos *exynos = dev_get_drvdata(dev);
 	int i, ret;
 
+	/* Android: „inform what USB state is not idle to IDLE_IP“ */
+	exynos_update_ip_idle_status(exynos->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 	for (i = 0; i < exynos->num_clks; i++) {
 		ret = clk_prepare_enable(exynos->clks[i]);
 		if (ret) {
 			while (i-- > 0)
 				clk_disable_unprepare(exynos->clks[i]);
+			exynos_update_ip_idle_status(exynos->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 			return ret;
 		}
 	}

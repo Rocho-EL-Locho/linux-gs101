@@ -39,6 +39,7 @@ enum gs101_seq_kind {
 	GS101_OP_RMW,		/* reg = (reg & ~mask) | (val & mask) */
 	GS101_OP_POLL,		/* warten, bis (reg & mask) == val; ≤ GS101_SEQ_POLL_US */
 	GS101_OP_POLL_FRAME,	/* dito, ≤ GS101_SEQ_FRAME_US (DECON-Stopp) */
+	GS101_OP_DELAY,		/* val µs warten (Hibernation: ULPS-Austritt); Bereich egal */
 };
 
 struct gs101_seq_op {
@@ -128,6 +129,11 @@ static inline void seq_poll_frame(struct gs101_seq *s, u8 rg, u16 off, u32 mask,
 				  u32 val)
 {
 	seq_op(s, rg, GS101_OP_POLL_FRAME, off, mask, val);
+}
+
+static inline void seq_delay(struct gs101_seq *s, u32 us)
+{
+	seq_op(s, GS101_RG_DSIM, GS101_OP_DELAY, 0, 0, us);
 }
 
 static inline int seq_end(const struct gs101_seq *s)

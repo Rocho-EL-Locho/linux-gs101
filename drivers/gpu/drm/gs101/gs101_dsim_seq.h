@@ -36,5 +36,8 @@ int gs101_dphy_b_dphyctl(u32 esc_mhz);
 int gs101_dphy_timing(u32 hs_mbps, struct gs101_dphy_timing *t);
 int gs101_dsim_init_seq(bool sysreg, struct gs101_seq_op *ops, size_t max);
 int gs101_dsim_stop_seq(bool sysreg, struct gs101_seq_op *ops, size_t max);
+/* Hibernation (Phase 5, Plan docs/phase5/2026-11-25-decon-hibernation-plan.md, Schritt 1) */
+int gs101_dsim_ulps_enter_seq(struct gs101_seq_op *ops, size_t max);
+int gs101_dsim_ulps_exit_seq(bool sysreg, struct gs101_seq_op *ops, size_t max);
 
 #endif

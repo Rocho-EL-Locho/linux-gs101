@@ -91,6 +91,17 @@ static void model_hw(struct gs101_model *m)
 		dsim[DSIM_DPHY_STATUS / 4] &= ~DPHY_STATUS_STOPSTATE_CLK;
 	else
 		dsim[DSIM_DPHY_STATUS / 4] |= DPHY_STATUS_STOPSTATE_CLK;
+	/*
+	 * Hibernation: Mit Austrittsanforderung verlassen die Lanes den ULPS,
+	 * mit ULPS-Anforderung bei laufender PHY betreten sie ihn; danach
+	 * bleiben sie darin, bis sie verlassen oder abgeschaltet werden.
+	 */
+	if (!(dphy[DPHY_MC_GNR_CON0 / 4] & GNR_CON0_PHY_READY) ||
+	    (dsim[DSIM_ESCMODE / 4] & (ESCMODE_TX_ULPS_CLK_EXIT | ESCMODE_TX_ULPS_DATA_EXIT)))
+		dsim[DSIM_DPHY_STATUS / 4] &= ~(DPHY_STATUS_ULPS_DAT | DPHY_STATUS_ULPS_CLK);
+	else if ((dsim[DSIM_ESCMODE / 4] & (ESCMODE_TX_ULPS_CLK | ESCMODE_TX_ULPS_DATA)) ==
+		 (ESCMODE_TX_ULPS_CLK | ESCMODE_TX_ULPS_DATA))
+		dsim[DSIM_DPHY_STATUS / 4] |= DPHY_STATUS_ULPS_DAT | DPHY_STATUS_ULPS_CLK;
 }
 
 static void model_run(struct kunit *test, struct gs101_model *m,
@@ -121,6 +132,8 @@ static void model_run(struct kunit *test, struct gs101_model *m,
 			KUNIT_EXPECT_EQ_MSG(test, *r & op->mask, op->val,
 					    "Schritt %d wartet vergeblich (Bereich %u +0x%03x)",
 					    i, op->region, op->off);
+			break;
+		case GS101_OP_DELAY:
 			break;
 		default:
 			KUNIT_FAIL(test, "Schritt %d: unbekannte Art %u", i, op->kind);
@@ -406,6 +419,145 @@ static void gs101_test_reinit(struct kunit *test)
 	expect_dump(test, m);
 }
 
+/* Hibernation-Abläufe bauen */
+static int ulps_build(struct kunit *test, bool enter, bool sysreg, struct gs101_seq_op **ops)
+{
+	int n;
+
+	*ops = kunit_kcalloc(test, GS101_SEQ_MAX_OPS, sizeof(**ops), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, *ops);
+	n = enter ? gs101_dsim_ulps_enter_seq(*ops, GS101_SEQ_MAX_OPS) :
+		    gs101_dsim_ulps_exit_seq(sysreg, *ops, GS101_SEQ_MAX_OPS);
+	KUNIT_ASSERT_GT(test, n, 0);
+	return n;
+}
+
+/*
+ * ULPS-Eintritt nach Init (mit SYSREG) wie dsim_reg_stop_and_enter_ulps():
+ * HS aus → Stop-Zustand → ULPS anfordern → ULPS erreicht → Anforderung weg →
+ * OSC → Lanes aus → PLL aus → Reset; kein SYSREG, Escape-Takt der Lanes bleibt.
+ */
+static void gs101_test_ulps_enter(struct kunit *test)
+{
+	struct gs101_model *m = model_new(test);
+	struct gs101_seq_op *init, *ulps;
+	int ni = seq_build(test, true, true, &init);
+	int nu = ulps_build(test, true, false, &ulps);
+	u32 *dphy = m->rg[GS101_RG_DPHY];
+	u32 st = DPHY_STATUS_ULPS_DAT | DPHY_STATUS_ULPS_CLK;
+	u32 req = ESCMODE_TX_ULPS_CLK | ESCMODE_TX_ULPS_DATA;
+	int i_stop, i_req, i_wait, i_clr, i_osc, i_lane, i_pll, i;
+	unsigned int l;
+
+	for (i = 0; i < nu; i++) {
+		KUNIT_EXPECT_NE_MSG(test, ulps[i].region, GS101_RG_SYSREG,
+				    "Schritt %d: kein D-PHY-Reset im ULPS-Eintritt", i);
+		KUNIT_EXPECT_FALSE_MSG(test, ulps[i].kind == GS101_OP_RMW &&
+				       ulps[i].off == DSIM_CLK_CTRL &&
+				       (ulps[i].mask & CLK_CTRL_LANE_ESCCLK_EN),
+				       "Schritt %d: Escape-Takt der Lanes bleibt an", i);
+	}
+	model_run(test, m, init, ni);
+	model_run(test, m, ulps, nu);
+	KUNIT_EXPECT_EQ(test, dphy[DPHY_PLL_CON(0) / 4] & PLL_CON0_PLL_EN, 0U);
+	KUNIT_EXPECT_EQ(test, dphy[DPHY_MC_GNR_CON0 / 4], 0U);
+	for (l = 0; l < DPHY_LANES; l++)
+		KUNIT_EXPECT_EQ(test, dphy[DPHY_MD_GNR_CON0(l) / 4], 0U);
+	KUNIT_EXPECT_EQ(test, m->rg[GS101_RG_SYSREG][SYSREG_DISP_MIPI_PHY_CON / 4] &
+			MIPI_PHY_CON_M_RESETN_M0, (u32)MIPI_PHY_CON_M_RESETN_M0);
+	KUNIT_EXPECT_EQ(test, ulps[nu - 1].kind, GS101_OP_POLL);
+	KUNIT_EXPECT_EQ(test, ulps[nu - 1].off, DSIM_SWRST);
+
+	i_stop = find_op(ulps, nu, GS101_RG_DSIM, GS101_OP_POLL, DSIM_DPHY_STATUS,
+			 DPHY_STATUS_STOPSTATE_CLK, DPHY_STATUS_STOPSTATE_CLK);
+	i_req = find_op(ulps, nu, GS101_RG_DSIM, GS101_OP_RMW, DSIM_ESCMODE, req, req);
+	i_wait = find_op(ulps, nu, GS101_RG_DSIM, GS101_OP_POLL, DSIM_DPHY_STATUS, st, st);
+	i_clr = find_op(ulps, nu, GS101_RG_DSIM, GS101_OP_RMW, DSIM_ESCMODE, req, 0);
+	i_osc = find_op(ulps, nu, GS101_RG_DSIM, GS101_OP_RMW, DSIM_CLK_CTRL,
+			CLK_CTRL_CLOCK_SEL, 0);
+	i_lane = find_op(ulps, nu, GS101_RG_DPHY, GS101_OP_WRITE, DPHY_MC_GNR_CON0, ~0U, 0);
+	i_pll = find_op(ulps, nu, GS101_RG_DPHY, GS101_OP_RMW, DPHY_PLL_CON(0),
+			PLL_CON0_PLL_EN, 0);
+	KUNIT_EXPECT_GE(test, i_stop, 0);
+	KUNIT_EXPECT_GT(test, i_req, i_stop);
+	KUNIT_EXPECT_GT(test, i_wait, i_req);
+	KUNIT_EXPECT_GT(test, i_clr, i_wait);
+	KUNIT_EXPECT_GT(test, i_osc, i_clr);
+	KUNIT_EXPECT_GT(test, i_lane, i_osc);
+	KUNIT_EXPECT_GT(test, i_pll, i_lane);
+}
+
+/*
+ * ULPS-Austritt aus dem ULPS-Eintritt (mit und ohne SYSREG): danach jedes
+ * Register wie im Bootloader-Dump (= wie nach der Init), ULPS-Bits weg,
+ * HS-Takt erst nach dem Verlassen und den 100 µs.
+ */
+static void gs101_test_ulps_exit(struct kunit *test)
+{
+	u32 st = DPHY_STATUS_ULPS_DAT | DPHY_STATUS_ULPS_CLK;
+	u32 req = ESCMODE_TX_ULPS_CLK | ESCMODE_TX_ULPS_DATA;
+	u32 ex = ESCMODE_TX_ULPS_CLK_EXIT | ESCMODE_TX_ULPS_DATA_EXIT;
+	unsigned int sysreg;
+
+	for (sysreg = 0; sysreg < 2; sysreg++) {
+		struct gs101_model *m = model_new(test);
+		struct gs101_seq_op *init, *enter, *exit;
+		int ni = seq_build(test, true, sysreg, &init);
+		int nen = ulps_build(test, true, sysreg, &enter);
+		int nex = ulps_build(test, false, sysreg, &exit);
+		int i_wait, i_ex, i_left, i_delay, i_clr, i_exclr, i_hs;
+
+		model_run(test, m, init, ni);
+		model_run(test, m, enter, nen);
+		model_run(test, m, exit, nex);
+		expect_dump(test, m);
+		KUNIT_EXPECT_EQ(test, m->rg[GS101_RG_DSIM][DSIM_DPHY_STATUS / 4] & st, 0U);
+		KUNIT_EXPECT_EQ(test, m->rg[GS101_RG_DSIM][DSIM_ESCMODE / 4] & (req | ex), 0U);
+
+		i_wait = find_op(exit, nex, GS101_RG_DSIM, GS101_OP_POLL, DSIM_DPHY_STATUS, st, st);
+		i_ex = find_op(exit, nex, GS101_RG_DSIM, GS101_OP_RMW, DSIM_ESCMODE, ex, ex);
+		i_left = find_op(exit, nex, GS101_RG_DSIM, GS101_OP_POLL, DSIM_DPHY_STATUS, st, 0);
+		i_delay = find_op(exit, nex, GS101_RG_DSIM, GS101_OP_DELAY, 0, 0, 0);
+		i_clr = find_op(exit, nex, GS101_RG_DSIM, GS101_OP_RMW, DSIM_ESCMODE, req, 0);
+		i_exclr = find_op(exit, nex, GS101_RG_DSIM, GS101_OP_RMW, DSIM_ESCMODE, ex, 0);
+		i_hs = find_op(exit, nex, GS101_RG_DSIM, GS101_OP_RMW, DSIM_CLK_CTRL,
+			       CLK_CTRL_TX_REQUEST_HSCLK, CLK_CTRL_TX_REQUEST_HSCLK);
+		KUNIT_EXPECT_GE(test, i_wait, 0);
+		KUNIT_EXPECT_GT(test, i_ex, i_wait);
+		KUNIT_EXPECT_GT(test, i_left, i_ex);
+		KUNIT_EXPECT_GT(test, i_delay, i_left);
+		KUNIT_EXPECT_EQ(test, exit[i_delay].val, 100U);
+		KUNIT_EXPECT_GT(test, i_clr, i_delay);
+		KUNIT_EXPECT_GT(test, i_exclr, i_clr);
+		KUNIT_EXPECT_GT(test, i_hs, i_exclr);
+	}
+}
+
+/* Die bisherige Init ist durch die Aufteilung unverändert: Init = Austritt ohne ULPS-Schritte */
+static void gs101_test_ulps_exit_is_init(struct kunit *test)
+{
+	struct gs101_seq_op *init, *exit;
+	int ni = seq_build(test, true, true, &init);
+	int nex = ulps_build(test, false, true, &exit);
+	int i, j = 0;
+
+	for (i = 0; i < nex; i++) {
+		if (exit[i].off == DSIM_ESCMODE && exit[i].region == GS101_RG_DSIM &&
+		    exit[i].kind == GS101_OP_RMW &&
+		    (exit[i].mask & (ESCMODE_TX_ULPS_CLK | ESCMODE_TX_ULPS_CLK_EXIT)))
+			continue;
+		if (exit[i].kind == GS101_OP_DELAY ||
+		    (exit[i].region == GS101_RG_DSIM && exit[i].kind == GS101_OP_POLL &&
+		     exit[i].off == DSIM_DPHY_STATUS && (exit[i].mask & DPHY_STATUS_ULPS_CLK)))
+			continue;
+		KUNIT_ASSERT_LT(test, j, ni);
+		KUNIT_EXPECT_EQ_MSG(test, memcmp(&exit[i], &init[j], sizeof(*init)), 0,
+				    "Austritt Schritt %d gegen Init Schritt %d", i, j);
+		j++;
+	}
+	KUNIT_EXPECT_EQ(test, j, ni);
+}
+
 /* zu kleiner Puffer: Fehler statt Überlauf */
 static void gs101_test_overflow(struct kunit *test)
 {
@@ -414,6 +566,8 @@ static void gs101_test_overflow(struct kunit *test)
 	memset(ops, 0xa5, sizeof(ops));
 	KUNIT_EXPECT_EQ(test, gs101_dsim_init_seq(false, ops, 10), -E2BIG);
 	KUNIT_EXPECT_EQ(test, gs101_dsim_stop_seq(true, ops, 10), -E2BIG);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_ulps_enter_seq(ops, 10), -E2BIG);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_ulps_exit_seq(true, ops, 10), -E2BIG);
 	KUNIT_EXPECT_EQ(test, ops[10].region, (u8)0xa5);
 	KUNIT_EXPECT_EQ(test, ops[10].off, (u16)0xa5a5);
 }
@@ -426,6 +580,9 @@ static struct kunit_case gs101_dsim_seq_cases[] = {
 	KUNIT_CASE(gs101_test_init_order),
 	KUNIT_CASE(gs101_test_stop),
 	KUNIT_CASE(gs101_test_reinit),
+	KUNIT_CASE(gs101_test_ulps_enter),
+	KUNIT_CASE(gs101_test_ulps_exit),
+	KUNIT_CASE(gs101_test_ulps_exit_is_init),
 	KUNIT_CASE(gs101_test_overflow),
 	{ }
 };

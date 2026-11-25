@@ -211,14 +211,10 @@ static void seq_config(struct gs101_seq *s)
 	seq_w(s, GS101_RG_DSIM, DSIM_CMD_TE_CTRL1, GS101_DSIM_TE_CTRL1);
 }
 
-/*
- * dsim_reg_init() + dsim_reg_start(). Die PMU-Isolation schaltet der
- * Treiber vorher selbst aus (phy_power_on, gs101_dsim.c).
- */
-int gs101_dsim_init_seq(bool sysreg, struct gs101_seq_op *ops, size_t max)
+/* dsim_reg_init(): bis einschließlich dsim_reg_set_config() */
+static int seq_init(struct gs101_seq *s, bool sysreg)
 {
 	u32 esc_div = gs101_dsim_esc_div(GS101_DSI_HS_MBPS, GS101_DSI_ESC_MHZ);
-	struct gs101_seq s = { .ops = ops, .max = max };
 	struct gs101_dphy_timing t;
 	int b;
 
@@ -229,31 +225,134 @@ int gs101_dsim_init_seq(bool sysreg, struct gs101_seq_op *ops, size_t max)
 		return b;
 
 	if (sysreg)	/* D-PHY-Reset kommt aus dem SYSREG */
-		seq_rmw(&s, GS101_RG_SYSREG, SYSREG_DISP_MIPI_PHY_CON,
+		seq_rmw(s, GS101_RG_SYSREG, SYSREG_DISP_MIPI_PHY_CON,
 			MIPI_PHY_CON_SEL_RESET_DPHY0, 0);
-	seq_rmw(&s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_CLOCK_SEL, 0);	/* OSC */
+	seq_rmw(s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_CLOCK_SEL, 0);	/* OSC */
+	seq_w(s, GS101_RG_DSIM, DSIM_SWRST, SWRST_RESET);
+	seq_poll(s, GS101_RG_DSIM, DSIM_SWRST, SWRST_RESET, 0);
+	seq_rmw(s, GS101_RG_DSIM, DSIM_CONFIG, DSIM_CFG_LANES_EN, DSIM_CFG_LANES_EN);
+	/* dsim_reg_set_esc_clk_on_lane(): (0x1F >> 1) | Taktlane = alle fünf */
+	seq_rmw(s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_LANE_ESCCLK_EN,
+		CLK_CTRL_LANE_ESCCLK_EN);
+	seq_rmw(s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_WORDCLK_EN, CLK_CTRL_WORDCLK_EN);
+	if (sysreg)
+		seq_rmw(s, GS101_RG_SYSREG, SYSREG_DISP_MIPI_PHY_CON,
+			MIPI_PHY_CON_M_RESETN_M0, 0);
+	seq_clocks(s, esc_div, &t, b);
+	seq_lanes(s, true);
+	if (sysreg)
+		seq_rmw(s, GS101_RG_SYSREG, SYSREG_DISP_MIPI_PHY_CON,
+			MIPI_PHY_CON_M_RESETN_M0, MIPI_PHY_CON_M_RESETN_M0);
+	seq_rmw(s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_CLOCK_SEL, CLK_CTRL_CLOCK_SEL);
+	seq_config(s);
+	return 0;
+}
+
+/* dsim_reg_start(): HS-Takt anfordern (nicht-kontinuierlich: ohne Warten) */
+static void seq_start(struct gs101_seq *s)
+{
+	seq_rmw(s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_TX_REQUEST_HSCLK,
+		CLK_CTRL_TX_REQUEST_HSCLK);
+	seq_w(s, GS101_RG_DSIM, DSIM_INTMSK, GS101_DSIM_INTMSK);
+	seq_w(s, GS101_RG_DSIM, DSIM_INTSRC, ~0U);
+}
+
+/*
+ * dsim_reg_init() + dsim_reg_start(). Die PMU-Isolation schaltet der
+ * Treiber vorher selbst aus (phy_power_on, gs101_dsim.c).
+ */
+int gs101_dsim_init_seq(bool sysreg, struct gs101_seq_op *ops, size_t max)
+{
+	struct gs101_seq s = { .ops = ops, .max = max };
+	int ret = seq_init(&s, sysreg);
+
+	if (ret)
+		return ret;
+	seq_start(&s);
+	return seq_end(&s);
+}
+
+/* Hibernation: dsim_reg_enter_ulps(1) bzw. (0) – ULPS für Takt- und Datenlanes anfordern */
+static void seq_ulps_request(struct gs101_seq *s, bool an)
+{
+	u32 m = ESCMODE_TX_ULPS_CLK | ESCMODE_TX_ULPS_DATA;
+
+	seq_rmw(s, GS101_RG_DSIM, DSIM_ESCMODE, m, an ? m : 0);
+}
+
+/* dsim_reg_exit_ulps(1) bzw. (0) */
+static void seq_ulps_exit_request(struct gs101_seq *s, bool an)
+{
+	u32 m = ESCMODE_TX_ULPS_CLK_EXIT | ESCMODE_TX_ULPS_DATA_EXIT;
+
+	seq_rmw(s, GS101_RG_DSIM, DSIM_ESCMODE, m, an ? m : 0);
+}
+
+/* dsim_reg_wait_enter_ulps_state(): alle vier Datenlanes und die Taktlane im ULPS */
+static void seq_ulps_wait_enter(struct gs101_seq *s)
+{
+	u32 m = DPHY_STATUS_ULPS_DAT | DPHY_STATUS_ULPS_CLK;
+
+	seq_poll(s, GS101_RG_DSIM, DSIM_DPHY_STATUS, m, m);
+}
+
+/*
+ * Hibernation, Eintritt: dsim_reg_stop_and_enter_ulps() für eine Samsung-DDI
+ * (dsim_reg_set_smddi_ulps(…, 1)). Gegenüber gs101_dsim_stop_seq(): ULPS
+ * vor „Lanes aus“, kein D-PHY-Reset über das SYSREG, Escape-Takt der Lanes
+ * bleibt an. Interrupts maskiert der Treiber ohnehin (er pollt). Die
+ * PMU-Isolation schaltet der Treiber danach selbst ein.
+ */
+int gs101_dsim_ulps_enter_seq(struct gs101_seq_op *ops, size_t max)
+{
+	struct gs101_seq s = { .ops = ops, .max = max };
+
+	seq_w(&s, GS101_RG_DSIM, DSIM_INTSRC, ~0U);
+	/* 1. Taktlane aus dem HS-Modus, auf Stop-Zustand warten */
+	seq_rmw(&s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_TX_REQUEST_HSCLK, 0);
+	seq_poll(&s, GS101_RG_DSIM, DSIM_DPHY_STATUS, DPHY_STATUS_STOPSTATE_CLK,
+		 DPHY_STATUS_STOPSTATE_CLK);
+	/* 2. ULPS anfordern, warten, Anforderung löschen */
+	seq_ulps_request(&s, true);
+	seq_ulps_wait_enter(&s);
+	seq_ulps_request(&s, false);
+	/* 3. Command-Mode: kein Warten auf Leerlauf; OSC, D-PHY aus, PLL aus, Reset */
+	seq_rmw(&s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_CLOCK_SEL, 0);
+	seq_lanes(&s, false);
+	/* dsim_reg_set_clocks(…, 0): Escape-Teiler 0xFF (ESCCLK aus), PLL aus */
+	seq_rmw(&s, GS101_RG_DSIM, DSIM_CLK_CTRL,
+		CLK_CTRL_ESCCLK_EN | CLK_CTRL_ESC_PRESCALER,
+		FIELD_PREP(CLK_CTRL_ESC_PRESCALER, 0xff));
+	seq_rmw(&s, GS101_RG_DPHY, DPHY_PLL_CON(0), PLL_CON0_PLL_EN, 0);
+	seq_poll(&s, GS101_RG_DPHY, DPHY_PLL_STAT0, PLL_STAT0_LOCK, 0);
 	seq_w(&s, GS101_RG_DSIM, DSIM_SWRST, SWRST_RESET);
 	seq_poll(&s, GS101_RG_DSIM, DSIM_SWRST, SWRST_RESET, 0);
-	seq_rmw(&s, GS101_RG_DSIM, DSIM_CONFIG, DSIM_CFG_LANES_EN, DSIM_CFG_LANES_EN);
-	/* dsim_reg_set_esc_clk_on_lane(): (0x1F >> 1) | Taktlane = alle fünf */
-	seq_rmw(&s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_LANE_ESCCLK_EN,
-		CLK_CTRL_LANE_ESCCLK_EN);
-	seq_rmw(&s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_WORDCLK_EN, CLK_CTRL_WORDCLK_EN);
-	if (sysreg)
-		seq_rmw(&s, GS101_RG_SYSREG, SYSREG_DISP_MIPI_PHY_CON,
-			MIPI_PHY_CON_M_RESETN_M0, 0);
-	seq_clocks(&s, esc_div, &t, b);
-	seq_lanes(&s, true);
-	if (sysreg)
-		seq_rmw(&s, GS101_RG_SYSREG, SYSREG_DISP_MIPI_PHY_CON,
-			MIPI_PHY_CON_M_RESETN_M0, MIPI_PHY_CON_M_RESETN_M0);
-	seq_rmw(&s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_CLOCK_SEL, CLK_CTRL_CLOCK_SEL);
-	seq_config(&s);
-	/* dsim_reg_start(): HS-Takt anfordern (nicht-kontinuierlich: ohne Warten) */
-	seq_rmw(&s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_TX_REQUEST_HSCLK,
-		CLK_CTRL_TX_REQUEST_HSCLK);
-	seq_w(&s, GS101_RG_DSIM, DSIM_INTMSK, GS101_DSIM_INTMSK);
-	seq_w(&s, GS101_RG_DSIM, DSIM_INTSRC, ~0U);
+	return seq_end(&s);
+}
+
+/*
+ * Hibernation, Austritt wie _dsim_exit_ulps_locked(): volles dsim_reg_init(),
+ * dann dsim_reg_exit_ulps_and_start() für eine Samsung-DDI: ULPS anfordern
+ * und abwarten, verlassen und abwarten, 100 µs (Kommentar der CAL: 1 ms
+ * Twakeup, Code 100 µs), beide Anforderungen löschen, dsim_reg_start().
+ * Die PMU-Isolation schaltet der Treiber vorher selbst aus.
+ */
+int gs101_dsim_ulps_exit_seq(bool sysreg, struct gs101_seq_op *ops, size_t max)
+{
+	struct gs101_seq s = { .ops = ops, .max = max };
+	int ret = seq_init(&s, sysreg);
+
+	if (ret)
+		return ret;
+	seq_ulps_request(&s, true);
+	seq_ulps_wait_enter(&s);
+	seq_ulps_exit_request(&s, true);
+	seq_poll(&s, GS101_RG_DSIM, DSIM_DPHY_STATUS,
+		 DPHY_STATUS_ULPS_DAT | DPHY_STATUS_ULPS_CLK, 0);
+	seq_delay(&s, 100);
+	seq_ulps_request(&s, false);
+	seq_ulps_exit_request(&s, false);
+	seq_start(&s);
 	return seq_end(&s);
 }
 

@@ -5,6 +5,7 @@
  *
  * Lokal für das Pixel 6, nicht für upstream.
  */
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/io.h>
@@ -35,7 +36,9 @@ int gs101_seq_run(struct gs101_seq_ctx *ctx, const struct gs101_seq_op *ops,
 		op = &ops[i];
 		err = 0;
 		base = op->region < GS101_RG_COUNT ? ctx->base[op->region] : NULL;
-		if (op->region == GS101_RG_SYSREG) {
+		if (op->kind == GS101_OP_DELAY) {
+			fsleep(op->val);
+		} else if (op->region == GS101_RG_SYSREG) {
 			if (op->kind != GS101_OP_RMW)
 				err = -EINVAL;
 			else if (ctx->sysreg)

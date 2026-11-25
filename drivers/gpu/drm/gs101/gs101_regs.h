@@ -93,7 +93,9 @@
 #define DSIM_SWRST			0x0004
 #define  SWRST_RESET			BIT(0)
 #define DSIM_DPHY_STATUS		0x001C
+#define  DPHY_STATUS_ULPS_CLK		BIT(9)	/* Hibernation: Taktlane im ULPS */
 #define  DPHY_STATUS_STOPSTATE_CLK	BIT(8)
+#define  DPHY_STATUS_ULPS_DAT		GENMASK(7, 4)	/* je Datenlane: im ULPS */
 #define DSIM_CLK_CTRL			0x0020
 #define  CLK_CTRL_CLOCK_SEL		BIT(26)	/* 1 = Wort-Takt, 0 = OSC */
 #define  CLK_CTRL_NONCONT_CLOCK_LANE	BIT(25)
@@ -106,6 +108,11 @@
 #define  DESKEW_CTRL_HW_EN		BIT(15)
 #define DSIM_TIMEOUT			0x0028
 #define  ESCMODE_STOP_STATE_CNT		GENMASK(31, 21)
+/* Hibernation (cal_9845/regs-dsim.h): ULPS anfordern bzw. verlassen */
+#define  ESCMODE_TX_ULPS_DATA		BIT(3)
+#define  ESCMODE_TX_ULPS_DATA_EXIT	BIT(2)
+#define  ESCMODE_TX_ULPS_CLK		BIT(1)
+#define  ESCMODE_TX_ULPS_CLK_EXIT	BIT(0)
 #define DSIM_NUM_OF_TRANSFER		0x0030
 #define DSIM_UNDERRUN_CTRL		0x0034
 #define DSIM_THRESHOLD			0x0038

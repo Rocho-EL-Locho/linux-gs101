@@ -13,6 +13,7 @@
  */
 #include <linux/component.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
@@ -108,6 +109,19 @@ struct gs101_dsim {
 	struct gs101_seq_op stop_ops[GS101_SEQ_MAX_OPS];
 	int n_init;
 	int n_stop;
+	/* Hibernation Schritt 2 (Messhilfe): ULPS-Folgen und Ergebnis der letzten Probe */
+	struct gs101_seq_op ulps_in_ops[GS101_SEQ_MAX_OPS];
+	struct gs101_seq_op ulps_out_ops[GS101_SEQ_MAX_OPS];
+	int n_ulps_in;
+	int n_ulps_out;
+	struct dentry *ulps_file;
+	unsigned int ulps_ok, ulps_fehler;
+	struct {
+		u32 dphy_vor, dphy_ulps, dphy_nach, link1_nach, link1_befehl;
+		int ret_ein, ret_aus, ret_lesen, ret_nop;
+		u8 power_mode;
+		s64 us_ein, us_aus;
+	} ulps;
 	struct mipi_dsi_host host;
 	struct drm_panel *panel;
 	struct drm_encoder encoder;
@@ -190,7 +204,14 @@ static int gs101_dsim_show(struct seq_file *s, void *data)
 	seq_printf(s, "Inits        %u (Fehler %u)\n", dsim->inits, dsim->init_errors);
 	seq_printf(s, "Stopps       %u\n", dsim->stops);
 	seq_printf(s, "Rettungen    %u (in Folge %u)\n", dsim->recoveries, dsim->recover_streak);
-	seq_printf(s, "Abläufe      Init %d, Stopp %d Schritte\n", dsim->n_init, dsim->n_stop);
+	seq_printf(s, "Abläufe      Init %d, Stopp %d, ULPS-Eintritt %d, ULPS-Austritt %d Schritte\n",
+		   dsim->n_init, dsim->n_stop, dsim->n_ulps_in, dsim->n_ulps_out);
+	if (dsim->ulps_ok || dsim->ulps_fehler)
+		seq_printf(s, "ULPS-Probe   ok %u, Fehler %u; zuletzt DPHY_STATUS vor 0x%08x, im ULPS 0x%08x, nach 0x%08x, LINK_STATUS1 nach Austritt 0x%08x, nach Befehl 0x%08x, Eintritt %d (%lld µs), Austritt %d (%lld µs), NOP %d, Lesen %d (Power-Mode 0x%02x)\n",
+			   dsim->ulps_ok, dsim->ulps_fehler, dsim->ulps.dphy_vor, dsim->ulps.dphy_ulps,
+			   dsim->ulps.dphy_nach, dsim->ulps.link1_nach, dsim->ulps.link1_befehl,
+			   dsim->ulps.ret_ein, dsim->ulps.us_ein, dsim->ulps.ret_aus, dsim->ulps.us_aus,
+			   dsim->ulps.ret_nop, dsim->ulps.ret_lesen, dsim->ulps.power_mode);
 	seq_printf(s, "PMU/SYSREG/TE %s/%s/%s\n", dsim->pmu ? "ja" : "nein",
 		   dsim->sysreg ? "ja" : "nein", dsim->pins ? "ja" : "nein");
 	seq_printf(s, "Domäne       %s (an %u, aus %u)\n",
@@ -530,6 +551,125 @@ static ssize_t gs101_dsim_transfer(struct mipi_dsi_host *host,
 	return ret;
 }
 
+/*
+ * Hibernation, Schritt 2 des Plans (Messhilfe, wird später entfernt):
+ * debugfs „ulps-probe“, Schreiben von <ms> (1–60000). Bei eingeschaltetem
+ * Display unter allen Modeset-Sperren (phoc wartet): DECON anhalten
+ * (gs101_decon_quiesce), ULPS-Eintritt wie Android, PHY isolieren, <ms>
+ * warten, Isolation aus, ULPS-Austritt wie Android, dann ohne neues Bild ein
+ * DCS-NOP und get_power_mode. Die Domänen bleiben an, der DECON wird nicht
+ * gestoppt; das nächste Bild startet ihn wie jeder Commit. Ergebnis in
+ * debugfs „dsim“ (Zeile ULPS-Probe). Klärt vor allem, ob der DSIM nach dem
+ * Austritt Befehle annimmt (CMD_LOCK, LINK_STATUS1).
+ */
+static int gs101_dsim_ulps_probe(struct gs101_dsim *dsim, unsigned int ms)
+{
+	struct drm_device *drm = dsim->encoder.dev;
+	static const u8 nop = MIPI_DCS_NOP, power = MIPI_DCS_GET_POWER_MODE;
+	struct mipi_dsi_msg msg_nop = {
+		.type = MIPI_DSI_DCS_SHORT_WRITE, .tx_len = 1, .tx_buf = &nop,
+	};
+	struct mipi_dsi_msg msg_power = {
+		.type = MIPI_DSI_DCS_READ, .tx_len = 1, .tx_buf = &power,
+		.rx_len = 1,
+	};
+	struct drm_modeset_acquire_ctx ctx;
+	ktime_t t0;
+	u8 mode = 0;
+	int ret;
+
+	if (!drm)
+		return -ENODEV;
+	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
+	if (!drm_crtc_from_index(drm, 0)->state->active) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	gs101_decon_quiesce(drm_crtc_from_index(drm, 0));
+
+	scoped_guard(mutex, &dsim->cmd_lock) {
+		if ((dsim->state != GS101_DSIM_ON && dsim->state != GS101_DSIM_ADOPTED) ||
+		    !dsim->pd.held || dsim->phy_isolated) {
+			ret = -ENODEV;
+			break;
+		}
+		memset(&dsim->ulps, 0, sizeof(dsim->ulps));
+		dsim->ulps.dphy_vor = readl(dsim->regs + DSIM_DPHY_STATUS);
+		t0 = ktime_get();
+		ret = gs101_dsim_run(dsim, dsim->ulps_in_ops, dsim->n_ulps_in, "ULPS-Eintritt",
+				     false);
+		dsim->ulps.us_ein = ktime_us_delta(ktime_get(), t0);
+		dsim->ulps.ret_ein = ret;
+		dsim->ulps.dphy_ulps = readl(dsim->regs + DSIM_DPHY_STATUS);
+		if (!ret)
+			dsim->phy_isolated = !gs101_dsim_phy_power(dsim, false);
+		msleep(ms);
+		if (dsim->phy_isolated && !gs101_dsim_phy_power(dsim, true))
+			dsim->phy_isolated = false;
+		t0 = ktime_get();
+		dsim->ulps.ret_aus = gs101_dsim_run(dsim, dsim->ulps_out_ops, dsim->n_ulps_out,
+						    "ULPS-Austritt", false);
+		dsim->ulps.us_aus = ktime_us_delta(ktime_get(), t0);
+		dsim->ulps.dphy_nach = readl(dsim->regs + DSIM_DPHY_STATUS);
+		dsim->ulps.link1_nach = readl(dsim->regs + DSIM_LINK_STATUS1);
+		if (dsim->ulps.ret_aus) {
+			/* wie eine gescheiterte Init: Rettung über Aus/An */
+			dsim->state = GS101_DSIM_ERROR;
+			ret = dsim->ulps.ret_aus;
+		}
+	}
+	if (ret)
+		goto unlock;
+
+	/* ohne neues Bild: Schreib- und Lesebefehl über den normalen Weg */
+	msg_power.rx_buf = &mode;
+	dsim->ulps.ret_nop = gs101_dsim_transfer(&dsim->host, &msg_nop) < 0 ? -EIO : 0;
+	ret = gs101_dsim_transfer(&dsim->host, &msg_power);
+	dsim->ulps.ret_lesen = ret < 0 ? ret : 0;
+	dsim->ulps.power_mode = mode;
+	scoped_guard(mutex, &dsim->cmd_lock)
+		dsim->ulps.link1_befehl = readl(dsim->regs + DSIM_LINK_STATUS1);
+	ret = dsim->ulps.ret_nop ?: dsim->ulps.ret_lesen;
+unlock:
+	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
+
+	scoped_guard(mutex, &dsim->cmd_lock) {
+		if (ret)
+			dsim->ulps_fehler++;
+		else
+			dsim->ulps_ok++;
+	}
+	dev_info(dsim->dev,
+		 "ULPS-Probe %u ms: %d; DPHY_STATUS 0x%08x → 0x%08x → 0x%08x, LINK_STATUS1 0x%08x / 0x%08x, Power-Mode 0x%02x, Eintritt %lld µs, Austritt %lld µs\n",
+		 ms, ret, dsim->ulps.dphy_vor, dsim->ulps.dphy_ulps, dsim->ulps.dphy_nach,
+		 dsim->ulps.link1_nach, dsim->ulps.link1_befehl, dsim->ulps.power_mode,
+		 dsim->ulps.us_ein, dsim->ulps.us_aus);
+	return ret;
+}
+
+static ssize_t gs101_dsim_ulps_write(struct file *file, const char __user *ubuf,
+				     size_t len, loff_t *ppos)
+{
+	struct gs101_dsim *dsim = file->private_data;
+	unsigned int ms;
+	int ret;
+
+	ret = kstrtouint_from_user(ubuf, len, 0, &ms);
+	if (ret)
+		return ret;
+	if (!ms || ms > 60000)
+		return -EINVAL;
+	ret = gs101_dsim_ulps_probe(dsim, ms);
+	return ret ?: len;
+}
+
+static const struct file_operations gs101_dsim_ulps_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = gs101_dsim_ulps_write,
+	.llseek = noop_llseek,
+};
+
 static void gs101_dsim_log_stop(struct gs101_dsim *dsim, int ret)
 {
 	u32 pll = readl(dsim->dphy + DPHY_PLL_CON(0));
@@ -709,6 +849,7 @@ static void gs101_dsim_cleanup(void *data)
 {
 	struct gs101_dsim *dsim = data;
 
+	debugfs_remove(dsim->ulps_file);
 	debugfs_remove(dsim->recover_file);
 	cancel_work_sync(&dsim->recover_work);
 }
@@ -781,6 +922,15 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "Stopp-Ablauf\n");
 	dsim->n_stop = ret;
+	ret = gs101_dsim_ulps_enter_seq(dsim->ulps_in_ops, ARRAY_SIZE(dsim->ulps_in_ops));
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "ULPS-Eintritt-Ablauf\n");
+	dsim->n_ulps_in = ret;
+	ret = gs101_dsim_ulps_exit_seq(dsim->sysreg != NULL, dsim->ulps_out_ops,
+				       ARRAY_SIZE(dsim->ulps_out_ops));
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "ULPS-Austritt-Ablauf\n");
+	dsim->n_ulps_out = ret;
 
 	/* Domänen an (Bootloader): Runtime-PM „aktiv“ mit Referenz (Phase 5d.2) */
 	ret = gs101_pd_init(&dsim->pd, dev, false);
@@ -824,6 +974,8 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 	/* erst jetzt: Eine Rettung braucht den angemeldeten Host (Review 5b) */
 	dsim->recover_file = debugfs_create_file("recover", 0200, gs101_debugfs_root,
 						 dsim, &gs101_dsim_recover_fops);
+	dsim->ulps_file = debugfs_create_file("ulps-probe", 0200, gs101_debugfs_root,
+					      dsim, &gs101_dsim_ulps_fops);
 	return 0;
 }
 

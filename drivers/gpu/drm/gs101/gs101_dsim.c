@@ -22,6 +22,7 @@
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <linux/workqueue.h>
@@ -54,6 +55,8 @@
 /* Rettung nach DSI-Hänger (Spec 5b 4.5) */
 #define GS101_DSIM_RECOVER_GAP		(10 * HZ)
 #define GS101_DSIM_RECOVER_STREAK	3
+/* Hibernation Schritt 3: Autosuspend wie Androids dsim_probe (ULPS nach 20 ms ohne Befehl) */
+#define GS101_DSIM_AUTOSUSPEND_MS	20
 
 static bool lp_cmds;
 module_param(lp_cmds, bool, 0644);
@@ -68,6 +71,7 @@ enum gs101_dsim_state {
 	GS101_DSIM_ON,		/* selbst initialisiert */
 	GS101_DSIM_OFF,		/* gestoppt: PLL aus, PHY isoliert */
 	GS101_DSIM_ERROR,	/* Init gescheitert */
+	GS101_DSIM_ULPS,	/* Runtime-Suspend: ULPS, PLL aus, PHY isoliert (Hibernation) */
 };
 
 static const char * const gs101_dsim_state_name[] = {
@@ -75,6 +79,7 @@ static const char * const gs101_dsim_state_name[] = {
 	[GS101_DSIM_ON] = "an",
 	[GS101_DSIM_OFF] = "aus",
 	[GS101_DSIM_ERROR] = "fehler",
+	[GS101_DSIM_ULPS] = "ulps",
 };
 
 struct gs101_dsim {
@@ -116,6 +121,8 @@ struct gs101_dsim {
 	int n_ulps_out;
 	struct dentry *ulps_file;
 	unsigned int ulps_ok, ulps_fehler;
+	/* Hibernation Schritt 3: Runtime-PM (ULPS) wie Androids dsim_runtime_suspend/_resume */
+	unsigned int rpm_ulps_in, rpm_ulps_out, rpm_err;
 	struct {
 		u32 dphy_vor, dphy_ulps, dphy_nach, link1_nach, link1_befehl;
 		int ret_ein, ret_aus, ret_lesen, ret_nop;
@@ -212,6 +219,9 @@ static int gs101_dsim_show(struct seq_file *s, void *data)
 			   dsim->ulps.dphy_nach, dsim->ulps.link1_nach, dsim->ulps.link1_befehl,
 			   dsim->ulps.ret_ein, dsim->ulps.us_ein, dsim->ulps.ret_aus, dsim->ulps.us_aus,
 			   dsim->ulps.ret_nop, dsim->ulps.ret_lesen, dsim->ulps.power_mode);
+	seq_printf(s, "Runtime-PM   ULPS-Eintritte %u, -Austritte %u, Fehler %u, Nutzung %d\n",
+		   dsim->rpm_ulps_in, dsim->rpm_ulps_out, dsim->rpm_err,
+		   atomic_read(&dsim->dev->power.usage_count));
 	seq_printf(s, "PMU/SYSREG/TE %s/%s/%s\n", dsim->pmu ? "ja" : "nein",
 		   dsim->sysreg ? "ja" : "nein", dsim->pins ? "ja" : "nein");
 	seq_printf(s, "Domäne       %s (an %u, aus %u)\n",
@@ -529,27 +539,136 @@ static ssize_t gs101_dsim_transfer(struct mipi_dsi_host *host,
 	if (ret)
 		return ret;
 
-	guard(mutex)(&dsim->cmd_lock);
-	/* gestoppt bzw. Init gescheitert: sofort Fehler, kein Registerzugriff */
-	if (dsim->state == GS101_DSIM_OFF)
-		return -ENODEV;
-	if (dsim->state == GS101_DSIM_ERROR)
-		return -EIO;
+	/*
+	 * Display aus bzw. Init gescheitert: sofort Fehler, ohne die Domäne zu
+	 * wecken. Bewusste Abweichung: Androids dsim_host_transfer weckt erst
+	 * und lehnt dann ab (WARN, -EPERM).
+	 */
+	scoped_guard(mutex, &dsim->cmd_lock) {
+		if (dsim->state == GS101_DSIM_OFF)
+			return -ENODEV;
+		if (dsim->state == GS101_DSIM_ERROR)
+			return -EIO;
+	}
 
-	if (lp)
-		writel(readl(dsim->regs + DSIM_ESCMODE) | ESCMODE_CMD_LPDT,
-		       dsim->regs + DSIM_ESCMODE);
+	/*
+	 * Hibernation Schritt 3, wie Androids dsim_host_transfer: Referenz vor
+	 * cmd_lock holen (weckt den DSIM aus ULPS, der Rückruf nimmt cmd_lock
+	 * selbst), danach mit Autosuspend abgeben.
+	 */
+	ret = pm_runtime_resume_and_get(dsim->dev);
+	if (ret) {
+		dev_err_ratelimited(dsim->dev, "Runtime-Resume vor dem Befehl: %zd\n", ret);
+		return ret;
+	}
 
-	if (msg->rx_len)
-		ret = gs101_dsim_read(dsim, msg, &pkt);
-	else
-		ret = gs101_dsim_send(dsim, &pkt, false) ?: msg->tx_len;
+	scoped_guard(mutex, &dsim->cmd_lock) {
+		/* erneut prüfen: Ein gescheiterter ULPS-Austritt setzt „fehler“ */
+		if (dsim->state == GS101_DSIM_OFF) {
+			ret = -ENODEV;
+		} else if (dsim->state != GS101_DSIM_ON && dsim->state != GS101_DSIM_ADOPTED) {
+			ret = -EIO;
+		} else {
+			if (lp)
+				writel(readl(dsim->regs + DSIM_ESCMODE) | ESCMODE_CMD_LPDT,
+				       dsim->regs + DSIM_ESCMODE);
 
-	if (lp)
-		writel(readl(dsim->regs + DSIM_ESCMODE) & ~ESCMODE_CMD_LPDT,
-		       dsim->regs + DSIM_ESCMODE);
+			if (msg->rx_len)
+				ret = gs101_dsim_read(dsim, msg, &pkt);
+			else
+				ret = gs101_dsim_send(dsim, &pkt, false) ?: msg->tx_len;
+
+			if (lp)
+				writel(readl(dsim->regs + DSIM_ESCMODE) & ~ESCMODE_CMD_LPDT,
+				       dsim->regs + DSIM_ESCMODE);
+		}
+	}
+
+	pm_runtime_put_autosuspend(dsim->dev);
 	return ret;
 }
+
+/*
+ * Hibernation Schritt 3: Runtime-PM wie Androids dsim_runtime_suspend/
+ * _resume (exynos_drm_dsim.c). Display an hält eine Referenz (gs101_pd_on);
+ * erst wenn sie abgegeben ist und kein DSI-Befehl mehr läuft, geht der DSIM
+ * nach 20 ms (Autosuspend) in ULPS: Folge wie dsim_reg_stop_and_enter_ulps,
+ * PLL aus, PHY isoliert, idle-ip ruhend. Resume aus ULPS: PHY an, volle
+ * Init samt ULPS-Austritt und Start (dsim_reg_init +
+ * dsim_reg_exit_ulps_and_start), idle-ip beschäftigt. Aus „aus“ und
+ * „fehler“ tun beide nichts: Display aus gibt die Referenz erst nach dem
+ * eigenen Stopp ab. genpd ruft den Suspend vor dem Abschalten und den
+ * Resume nach dem Einschalten der Domäne, die Register sind in beiden
+ * Rückrufen erreichbar. Beide nehmen cmd_lock: Wer cmd_lock hält, darf
+ * keinen synchronen Runtime-Resume/-Suspend auslösen.
+ *
+ * Solange es keinen Auslöser gibt (Hibernation Schritt 4), gibt der DSIM
+ * bei Display an seine Referenz nie ab; die Rückrufe laufen dann nur bei
+ * Display aus und tun nichts.
+ */
+static int gs101_dsim_runtime_suspend(struct device *dev)
+{
+	struct gs101_dsim *dsim = dev_get_drvdata(dev);
+	int ret;
+
+	guard(mutex)(&dsim->cmd_lock);
+	if (dsim->state != GS101_DSIM_ON && dsim->state != GS101_DSIM_ADOPTED)
+		return 0;
+	if (dsim->phy_isolated) {
+		/* isolierte D-PHY nicht anfassen (Review 5c) */
+		dev_warn(dsim->dev, "ULPS-Eintritt: D-PHY isoliert, Ablauf übersprungen\n");
+		dsim->rpm_err++;
+	} else {
+		/* wie dsim_reg_stop_and_enter_ulps(): die CAL läuft auch nach einem Fehler weiter */
+		ret = gs101_dsim_run(dsim, dsim->ulps_in_ops, dsim->n_ulps_in,
+				     "ULPS-Eintritt", true);
+		if (ret)
+			dsim->rpm_err++;
+		dsim->phy_isolated = !gs101_dsim_phy_power(dsim, false);
+	}
+	dsim->state = GS101_DSIM_ULPS;
+	dsim->rpm_ulps_in++;
+	exynos_update_ip_idle_status(dsim->idle_ip, EXYNOS_IDLE_IP_RUHEND);
+	return 0;
+}
+
+static int gs101_dsim_runtime_resume(struct device *dev)
+{
+	struct gs101_dsim *dsim = dev_get_drvdata(dev);
+	int ret;
+
+	guard(mutex)(&dsim->cmd_lock);
+	if (dsim->state != GS101_DSIM_ULPS)
+		return 0;
+	exynos_update_ip_idle_status(dsim->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
+	ret = gs101_dsim_phy_power(dsim, true);
+	if (ret == -ENODEV)
+		ret = 0;		/* ohne PMU: nie isoliert */
+	if (!ret) {
+		dsim->phy_isolated = false;
+		ret = gs101_dsim_run(dsim, dsim->ulps_out_ops, dsim->n_ulps_out,
+				     "ULPS-Austritt", false);
+	}
+	dsim->rpm_ulps_out++;
+	if (ret) {
+		/*
+		 * wie eine gescheiterte Init: Zustand „fehler“, Rettung (Aus/An)
+		 * anstoßen. 0 zurück wie Android – ein Fehler hier sperrte die
+		 * Runtime-PM des DSIM bis zum Neustart.
+		 */
+		dsim->rpm_err++;
+		dsim->state = GS101_DSIM_ERROR;
+		gs101_dsim_dump(dsim, "ULPS-Austritt fehlgeschlagen");
+		gs101_dsim_request_recover(dsim, false);
+		return 0;
+	}
+	dsim->state = GS101_DSIM_ON;
+	return 0;
+}
+
+static const struct dev_pm_ops gs101_dsim_pm_ops = {
+	RUNTIME_PM_OPS(gs101_dsim_runtime_suspend, gs101_dsim_runtime_resume, NULL)
+};
 
 /*
  * Hibernation, Schritt 2 des Plans (Messhilfe, wird später entfernt):
@@ -714,14 +833,20 @@ static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
 	struct gs101_dsim *dsim = encoder_to_dsim(encoder);
 	int ret;
 
-	guard(mutex)(&dsim->cmd_lock);
 	/* übernommen: Hardware läuft schon (Handover, wie Android skip_init) */
-	if (dsim->state == GS101_DSIM_ADOPTED || dsim->state == GS101_DSIM_ON)
-		return;
+	scoped_guard(mutex, &dsim->cmd_lock)
+		if (dsim->state == GS101_DSIM_ADOPTED || dsim->state == GS101_DSIM_ON)
+			return;
 	/* Android _dsim_enable: beschäftigt (sperrt SICD), auch wenn die Init scheitert */
 	exynos_update_ip_idle_status(dsim->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
-	/* Phase 5d.2: Domänen an, bevor ein DSIM-/D-PHY-Register angefasst wird */
+	/*
+	 * Phase 5d.2: Domänen an, bevor ein DSIM-/D-PHY-Register angefasst
+	 * wird. Ohne cmd_lock wie Androids _dsim_enable (pm_runtime_get_sync
+	 * vor state_lock): Der Runtime-Resume nimmt cmd_lock selbst.
+	 */
 	ret = gs101_pd_on(&dsim->pd);
+
+	guard(mutex)(&dsim->cmd_lock);
 	if (ret) {
 		dsim->init_errors++;
 		dsim->state = GS101_DSIM_ERROR;
@@ -788,7 +913,11 @@ static void gs101_dsim_encoder_disable(struct drm_encoder *encoder,
 	dsim->state = GS101_DSIM_OFF;
 	/* Android _dsim_disable: ruhend */
 	exynos_update_ip_idle_status(dsim->idle_ip, EXYNOS_IDLE_IP_RUHEND);
-	/* Phase 5d.2: gestoppt, PHY isoliert – Referenz abgeben (DECON gibt zuletzt ab) */
+	/*
+	 * Phase 5d.2: gestoppt, PHY isoliert – Referenz abgeben (DECON gibt
+	 * zuletzt ab). pm_runtime_put ist asynchron: Der Suspend-Rückruf läuft
+	 * erst nach cmd_lock (bzw. nach 20 ms Autosuspend) und sieht „aus“.
+	 */
 	gs101_pd_off(&dsim->pd);
 }
 
@@ -955,6 +1084,9 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 	ret = gs101_pd_init(&dsim->pd, dev, false);
 	if (ret)
 		return ret;
+	/* Hibernation Schritt 3 wie Androids dsim_probe; devm nimmt es mit pm_runtime_disable zurück */
+	pm_runtime_set_autosuspend_delay(dev, GS101_DSIM_AUTOSUSPEND_MS);
+	pm_runtime_use_autosuspend(dev);
 
 	/*
 	 * Android exynos_dsim_probe meldet ruhend und _dsim_enable gleich
@@ -1010,6 +1142,7 @@ struct platform_driver gs101_dsim_driver = {
 	.driver = {
 		.name = "gs101-dsim",
 		.of_match_table = gs101_dsim_of_match,
+		.pm = pm_ptr(&gs101_dsim_pm_ops),
 		.suppress_bind_attrs = true,
 	},
 };

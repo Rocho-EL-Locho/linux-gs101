@@ -20,6 +20,7 @@
 #include <linux/io.h>
 #include <linux/of.h>
 #include <linux/spinlock.h>
+#include <linux/soc/samsung/exynos-pmu.h>
 
 /*
  * HSI2C controller from Samsung supports 2 modes of operation
@@ -184,6 +185,7 @@ struct exynos5_i2c {
 	struct clk		*clk;		/* operating clock */
 	struct clk		*pclk;		/* bus clock */
 	struct device		*dev;
+	int			idle_ip;	/* lokal: idle-ip wie Android, beschäftigt bei offenem Takt */
 	int			state;
 
 	spinlock_t		lock;		/* IRQ synchronization */
@@ -844,9 +846,11 @@ static int exynos5_i2c_xfer(struct i2c_adapter *adap,
 	struct exynos5_i2c *i2c = adap->algo_data;
 	int i, ret;
 
+	/* Android: beschäftigt vor clk_enable(), ruhend nach clk_disable() */
+	exynos_update_ip_idle_status(i2c->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 	ret = clk_enable(i2c->pclk);
 	if (ret)
-		return ret;
+		goto err_idle;
 
 	ret = clk_enable(i2c->clk);
 	if (ret)
@@ -861,6 +865,8 @@ static int exynos5_i2c_xfer(struct i2c_adapter *adap,
 	clk_disable(i2c->clk);
 err_pclk:
 	clk_disable(i2c->pclk);
+err_idle:
+	exynos_update_ip_idle_status(i2c->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 
 	return ret ?: num;
 }
@@ -922,9 +928,12 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
 				     "cannot get pclk");
 	}
 
+	/* Android exynos5_i2c_probe: idle-ip anmelden (beschäftigt) */
+	i2c->idle_ip = exynos_get_idle_ip_index(dev_name(&pdev->dev));
+
 	ret = clk_prepare_enable(i2c->pclk);
 	if (ret)
-		return ret;
+		goto err_idle;
 
 	ret = clk_prepare_enable(i2c->clk);
 	if (ret)
@@ -973,6 +982,7 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
 
 	clk_disable(i2c->clk);
 	clk_disable(i2c->pclk);
+	exynos_update_ip_idle_status(i2c->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 
 	return 0;
 
@@ -981,6 +991,8 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
 
  err_pclk:
 	clk_disable_unprepare(i2c->pclk);
+ err_idle:
+	exynos_update_ip_idle_status(i2c->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 	return ret;
 }
 
@@ -1010,9 +1022,10 @@ static int exynos5_i2c_resume_noirq(struct device *dev)
 	struct exynos5_i2c *i2c = dev_get_drvdata(dev);
 	int ret = 0;
 
+	exynos_update_ip_idle_status(i2c->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 	ret = clk_prepare_enable(i2c->pclk);
 	if (ret)
-		return ret;
+		goto err_idle;
 
 	ret = clk_prepare_enable(i2c->clk);
 	if (ret)
@@ -1025,6 +1038,7 @@ static int exynos5_i2c_resume_noirq(struct device *dev)
 	exynos5_i2c_init(i2c);
 	clk_disable(i2c->clk);
 	clk_disable(i2c->pclk);
+	exynos_update_ip_idle_status(i2c->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 	i2c_mark_adapter_resumed(&i2c->adap);
 
 	return 0;
@@ -1033,6 +1047,8 @@ err_clk:
 	clk_disable_unprepare(i2c->clk);
 err_pclk:
 	clk_disable_unprepare(i2c->pclk);
+err_idle:
+	exynos_update_ip_idle_status(i2c->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 	return ret;
 }
 

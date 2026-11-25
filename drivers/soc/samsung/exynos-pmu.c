@@ -429,7 +429,7 @@ static void gs101_tief_reset(void)
  * beschäftigt, ist SICD gesperrt. Ein festes Feld statt Androids Liste; der
  * Index ist die Position, Abmelden gibt es wie bei Android nicht.
  */
-#define GS101_IDLE_IP_MAX	48
+#define GS101_IDLE_IP_MAX	64
 
 struct gs101_idle_ip {
 	const char *name;

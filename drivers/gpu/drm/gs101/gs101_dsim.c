@@ -92,6 +92,7 @@ struct gs101_dsim {
 	struct gs101_seq_ctx seq;	/* Bereiche DSIM, D-PHY, Bias, SYSREG */
 	struct mutex cmd_lock;		/* SFR-FIFOs, ESCMODE, Zustand, Abläufe */
 	enum gs101_dsim_state state;
+	int idle_ip;			/* wie Androids exynos_drm_dsim: beschäftigt von Init bis Stopp */
 	bool phy_isolated;		/* PMU-Isolation an: D-PHY nicht lesen */
 	unsigned int inits;
 	unsigned int stops;
@@ -558,6 +559,8 @@ static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
 	/* übernommen: Hardware läuft schon (Handover, wie Android skip_init) */
 	if (dsim->state == GS101_DSIM_ADOPTED || dsim->state == GS101_DSIM_ON)
 		return;
+	/* Android _dsim_enable: beschäftigt (sperrt SICD), auch wenn die Init scheitert */
+	exynos_update_ip_idle_status(dsim->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 	/* Phase 5d.2: Domänen an, bevor ein DSIM-/D-PHY-Register angefasst wird */
 	ret = gs101_pd_on(&dsim->pd);
 	if (ret) {
@@ -609,6 +612,7 @@ static void gs101_dsim_encoder_disable(struct drm_encoder *encoder,
 	if (!dsim->pd.held) {
 		gs101_dsim_te_pins(dsim, false);
 		dsim->state = GS101_DSIM_OFF;
+		exynos_update_ip_idle_status(dsim->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 		return;
 	}
 	dsim->stops++;
@@ -623,6 +627,8 @@ static void gs101_dsim_encoder_disable(struct drm_encoder *encoder,
 	gs101_dsim_te_pins(dsim, false);
 	/* auch nach einem Fehler: die nächste Init beginnt mit Software-Reset */
 	dsim->state = GS101_DSIM_OFF;
+	/* Android _dsim_disable: ruhend */
+	exynos_update_ip_idle_status(dsim->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 	/* Phase 5d.2: gestoppt, PHY isoliert – Referenz abgeben (DECON gibt zuletzt ab) */
 	gs101_pd_off(&dsim->pd);
 }
@@ -719,6 +725,7 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 	if (!dsim)
 		return -ENOMEM;
 	dsim->dev = dev;
+	dsim->idle_ip = -1;
 	platform_set_drvdata(pdev, dsim);
 	INIT_WORK(&dsim->recover_work, gs101_dsim_recover_work);
 	dsim->next_recover = jiffies;
@@ -788,6 +795,11 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 			why, status1);
 
 	dsim->state = GS101_DSIM_ADOPTED;
+	/*
+	 * Android exynos_dsim_probe meldet ruhend und _dsim_enable gleich
+	 * danach beschäftigt; übernommen heißt hier: der DSIM läuft schon.
+	 */
+	dsim->idle_ip = exynos_get_idle_ip_index(dev_name(dev));
 	/* SMC-Weg prüfen: Die PHY ist an (Bootloader), Bit 0 bleibt 1 */
 	gs101_dsim_phy_power(dsim, true);
 

@@ -20,6 +20,7 @@
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/soc/samsung/exynos-pmu.h>
 
 #include <ufs/ufshcd.h>
 #include "ufshcd-pltfrm.h"
@@ -247,6 +248,9 @@ static int gs101_ufs_drv_init(struct exynos_ufs *ufs)
 	 * scheitert jeder Hibern8-Exit nach dem System-Suspend.
 	 */
 	hba->spm_lvl = UFS_PM_LVL_5;
+
+	/* Android exynos_ufs_probe: idle-ip anmelden (beschäftigt, die Takte laufen) */
+	ufs->idle_ip = exynos_get_idle_ip_index(dev_name(hba->dev));
 
 	return exynos_ufs_shareability(ufs);
 }
@@ -1124,6 +1128,11 @@ static int exynos_ufs_setup_clocks(struct ufs_hba *hba, bool on,
 	if (!ufs)
 		return 0;
 
+	/* Android __sicd_ctrl() in PRE_CHANGE: an = beschäftigt, aus = ruhend */
+	if (status == PRE_CHANGE)
+		exynos_update_ip_idle_status(ufs->idle_ip, on ? EXYNOS_IDLE_IP_BESCHAEFTIGT :
+								EXYNOS_IDLE_IP_RUHEND);
+
 	if (on && status == PRE_CHANGE) {
 		if (ufs->opts & EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL)
 			exynos_ufs_disable_auto_ctrl_hcc(ufs);
@@ -1548,6 +1557,7 @@ static int exynos_ufs_init(struct ufs_hba *hba)
 	ufs = devm_kzalloc(dev, sizeof(*ufs), GFP_KERNEL);
 	if (!ufs)
 		return -ENOMEM;
+	ufs->idle_ip = -1;
 
 	/* exynos-specific hci */
 	ufs->reg_hci = devm_platform_ioremap_resource_byname(pdev, "vs_hci");

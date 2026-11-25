@@ -236,6 +236,7 @@ struct exynos_ufs {
 	u32 iocc_offset;
 	u32 iocc_mask;
 	u32 iocc_val;
+	int idle_ip;	/* lokal (gs101): idle-ip wie Android, sonst -1 */
 
 	u32 opts;
 #define EXYNOS_UFS_OPT_HAS_APB_CLK_CTRL		BIT(0)

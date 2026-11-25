@@ -843,8 +843,16 @@ static void gs101_betrieb_anwenden(void)
 	if (an != war) {
 		c->betr_idle = 0;
 		if (an) {
+			unsigned int i;
+
 			memset(c->betr, 0, sizeof(c->betr));
 			memset(&c->betr_sys, 0, sizeof(c->betr_sys));
+			/* idle-ip-Zähler mit neu beginnen (Android: profile start) */
+			raw_spin_lock(&gs101_idle_ip_lock);
+			gs101_idle_ip_pruefungen = 0;
+			for (i = 0; i < gs101_idle_ip_zahl; i++)
+				gs101_idle_ip[i].beschaeftigt = 0;
+			raw_spin_unlock(&gs101_idle_ip_lock);
 			c->betr_start_ns = ktime_get_mono_fast_ns();
 		} else {
 			for (cl = 0; cl < ARRAY_SIZE(c->betr); cl++)

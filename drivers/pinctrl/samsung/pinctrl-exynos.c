@@ -496,6 +496,18 @@ static int gs101_wkup_irq_set_wake(struct irq_data *irqd, unsigned int on)
 	return 0;
 }
 
+/*
+ * Lokal (Pixel 6): Weckmaske i für SICD im Betrieb – Android schreibt bei jedem
+ * SICD-Eintritt exynos_eint_wake_mask_array nach EINT_WAKEUP_MASK* (exynos-cpupm.c,
+ * set_wakeup_mask()).
+ */
+u32 gs101_eint_weckmaske(unsigned int i)
+{
+	return i < MAX_WAKEUP_REG ? READ_ONCE(eint_wake_mask_values[i]) :
+				    EXYNOS_EINT_WAKEUP_MASK_DISABLED;
+}
+EXPORT_SYMBOL_GPL(gs101_eint_weckmaske);
+
 static void
 gs101_pinctrl_set_eint_wakeup_mask(struct samsung_pinctrl_drv_data *drvdata,
 				   struct exynos_irq_chip *irq_chip)

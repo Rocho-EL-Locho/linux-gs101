@@ -20,6 +20,8 @@
 #include <linux/timekeeping.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/io.h>
+#include <linux/ioport.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of_platform.h>
@@ -57,6 +59,7 @@ struct gs101_cpd_modus {
 	u64 cluster;		/* abgelehnt: Cluster 1/2 nicht betreten (cluster_busy) */
 	u64 ip;			/* abgelehnt: idle-ip beschäftigt (ip_busy) */
 	u64 ungeleert;		/* abgelehnt: ACPM-Kanal 0 nicht geleert */
+	u64 abbrueche;		/* Austritte mit Abbruch-Merker (Android: cancel_count) */
 };
 
 struct exynos_pmu_context {
@@ -88,6 +91,8 @@ struct exynos_pmu_context {
 	ktime_t betr_timer[8];		/* nächster Timer je CPU beim C2-Eintritt */
 	struct gs101_cpd_modus betr[3];	/* Index = Cluster; Cluster 0 bleibt unbenutzt */
 	bool betr_sys_zaehlen;		/* SICD-Trockenlauf */
+	bool betr_sys_echt;		/* SICD im Betrieb wirklich betreten */
+	bool betr_sys_hinweis;		/* SICD-Hinweis und Weckmasken geschrieben */
 	struct gs101_cpd_modus betr_sys;	/* Systemmodus SICD */
 	u64 betr_start_ns, betr_stop_ns;	/* Beginn/Ende der laufenden Zählung */
 };
@@ -604,6 +609,19 @@ static bool gs101_betrieb_bereit;
 static unsigned int gs101_cpd_betrieb;
 static bool gs101_cpd_zaehlen;
 static bool gs101_sicd_zaehlen;
+static bool gs101_sicd_betrieb;
+
+/*
+ * Schritt 4 des Plans: Abbruch-Merker der EL3-Seite wie Androids nscode_base
+ * (exynos-cpupm.c: ioremap(0xBFFFF000), Kernzustand +0x2C + 4 * cpu, Bit 5 =
+ * CANCEL_FLAG). Erst nach der Probe über gs101_nscode_probe genutzt und nur,
+ * wenn die Seite nicht im Linux-RAM liegt. Ohne Merker gilt jeder Austritt als
+ * Abbruch und läuft über earlywkup_sicd (Obermenge von exit_sicd, wie im s2idle).
+ */
+#define GS101_NSCODE_BASE		0xBFFFF000
+#define GS101_NSCODE_CPU_STATE(cpu)	(0x2C + 4 * (cpu))
+#define GS101_NSCODE_CANCEL		BIT(5)
+static void __iomem *gs101_nscode;
 static unsigned int gs101_cpd_zielzeit_us = GS101_CPD_ZIELZEIT_US;
 module_param(gs101_cpd_zielzeit_us, uint, 0644);
 MODULE_PARM_DESC(gs101_cpd_zielzeit_us,
@@ -760,14 +778,63 @@ static void gs101_betrieb_system(unsigned int cpu)
 		m->ip++;
 		return;
 	}
-	/* enter_power_mode(): system_disabled, is_acpm_ipc_flushed() */
+	/* enter_power_mode(): system_disabled, is_acpm_ipc_flushed() (wirklich: bis 5 ms warten) */
 	if (m->ruht)
 		return;
-	if (!exynos_acpm_fvp_geleert(false)) {
+	if (!exynos_acpm_fvp_geleert(c->betr_sys_echt)) {
 		m->ungeleert++;
 		return;
 	}
+	/*
+	 * exynos_sicd_notify(SICD_ENTER): im Port noch ohne Teilnehmer (Schritt 7,
+	 * UART-RTS für Bluetooth, fehlt – Bluetooth für Messungen ausschalten).
+	 * cal_pm_enter(SYS_SICD): Hinweis 3 im eigenen CPU_INFORM (save_sicd und
+	 * enter_sicd sind leer); danach set_wakeup_mask() samt EINT-Masken.
+	 */
+	if (c->betr_sys_echt) {
+		unsigned int i;
+
+		regmap_write(c->pmureg, GS101_CPU_INFORM(smp_processor_id()), CPU_INFORM_SICD);
+		regmap_write(c->pmureg, GS101_WAKEUP_STAT, 0);
+		regmap_write(c->pmureg, GS101_WAKEUP_INT_EN, GS101_SICD_WAKEUP);
+		regmap_write(c->pmureg, GS101_WAKEUP2_STAT, 0);
+		regmap_write(c->pmureg, GS101_WAKEUP2_INT_EN, GS101_SICD_WAKEUP2);
+		for (i = 0; i < 3; i++)
+			regmap_write(c->pmureg, GS101_EINT_WAKEUP_MASK + 4 * i,
+				     gs101_eint_weckmaske(i));
+		c->betr_sys_hinweis = true;
+		m->hinweise++;
+	}
 	gs101_betrieb_modus_beginn(m);
+}
+
+/*
+ * exit_power_mode(SYSTEM) für den ersten aufwachenden Kern: mit Abbruch-Merker
+ * cal_pm_earlywakeup(SYS_SICD) = earlywkup_sicd, sonst cal_pm_exit(SYS_SICD) =
+ * exit_sicd (flexpmu_cal_system_gs101.h); danach exynos_sicd_notify(SICD_EXIT).
+ * Den CPU_INFORM des Kerns löscht __gs101_cpu_pmu_online() gleich danach.
+ */
+static void gs101_sicd_verlassen(unsigned int cpu)
+	__must_hold(&pmu_context->cpupm_lock)
+{
+	struct exynos_pmu_context *c = pmu_context;
+	void __iomem *ns = READ_ONCE(gs101_nscode);
+	bool abbruch = true;
+
+	if (ns)
+		abbruch = readl_relaxed(ns + GS101_NSCODE_CPU_STATE(cpu)) & GS101_NSCODE_CANCEL;
+
+	regmap_write(c->pmureg, GS101_WAKEUP_INT_EN, 0);
+	regmap_write(c->pmureg, GS101_WAKEUP2_INT_EN, 0);
+	gs101_ausstehend_loeschen(GS101_GRP27_INTR_BID_UPEND, GS101_GRP27_INTR_BID_CLEAR, ~0U);
+	gs101_ausstehend_loeschen(GS101_GRP31_INTR_BID_UPEND, GS101_GRP31_INTR_BID_CLEAR, ~0U);
+	if (abbruch) {
+		regmap_update_bits(c->pmureg, GS101_SYSTEM_CTRL, BIT(14), 0);
+		gs101_ausstehend_loeschen(GS101_GRP4_INTR_BID_UPEND, GS101_GRP4_INTR_BID_CLEAR, BIT(0));
+		if (ns)
+			c->betr_sys.abbrueche++;
+	}
+	c->betr_sys_hinweis = false;
 }
 
 /*
@@ -810,8 +877,11 @@ static void gs101_betrieb_exit(unsigned int cpu)
 
 	if (m->ruht)
 		gs101_betrieb_modus_ende(m);
-	if (c->betr_sys.ruht)
+	if (c->betr_sys.ruht) {
+		if (c->betr_sys_hinweis)
+			gs101_sicd_verlassen(cpu);
 		gs101_betrieb_modus_ende(&c->betr_sys);
+	}
 	__clear_bit(cpu, &c->betr_idle);
 }
 
@@ -829,7 +899,8 @@ static void gs101_betrieb_nichts(void *unbenutzt)
 static void gs101_betrieb_anwenden(void)
 {
 	struct exynos_pmu_context *c = pmu_context;
-	bool an = gs101_cpd_betrieb || gs101_cpd_zaehlen || gs101_sicd_zaehlen;
+	bool sys = gs101_sicd_zaehlen || gs101_sicd_betrieb;
+	bool an = gs101_cpd_betrieb || gs101_cpd_zaehlen || sys;
 	unsigned int cpu, cl;
 	unsigned long flags;
 	bool war;
@@ -861,11 +932,14 @@ static void gs101_betrieb_anwenden(void)
 			c->betr_stop_ns = ktime_get_mono_fast_ns();
 		}
 	}
-	if (c->betr_sys.ruht && !gs101_sicd_zaehlen)
+	/* ein laufender Kern hat einen betretenen Systemmodus schon verlassen (Austritt) */
+	WARN_ON_ONCE(c->betr_sys_hinweis);
+	if (c->betr_sys.ruht && !sys)
 		gs101_betrieb_modus_ende(&c->betr_sys);
 	c->betr_maske = gs101_cpd_betrieb;
-	c->betr_zaehlen = gs101_cpd_zaehlen || gs101_sicd_zaehlen;
-	c->betr_sys_zaehlen = gs101_sicd_zaehlen;
+	c->betr_zaehlen = gs101_cpd_zaehlen || sys;
+	c->betr_sys_zaehlen = sys;
+	c->betr_sys_echt = gs101_sicd_betrieb;
 	c->betr_aktiv = an;
 	raw_spin_unlock_irqrestore(&c->cpupm_lock, flags);
 
@@ -890,6 +964,11 @@ static int gs101_cpd_betrieb_set(const char *val, const struct kernel_param *kp)
 		return -EINVAL;
 
 	mutex_lock(&gs101_betrieb_mutex);
+	/* SICD im Betrieb setzt wie bei Android voraus, dass beide Cluster wirklich aus sind */
+	if (gs101_sicd_betrieb && maske != GS101_CPD_ERLAUBT) {
+		mutex_unlock(&gs101_betrieb_mutex);
+		return -EBUSY;
+	}
 	gs101_cpd_betrieb = maske;
 	gs101_betrieb_anwenden();
 	mutex_unlock(&gs101_betrieb_mutex);
@@ -955,6 +1034,89 @@ module_param_cb(gs101_sicd_zaehlen, &gs101_sicd_zaehlen_ops, &gs101_sicd_zaehlen
 MODULE_PARM_DESC(gs101_sicd_zaehlen,
 		 "gs101 SICD im Betrieb: Trockenlauf wie Android (idle-ip, ACPM-Flush), nur zählen");
 
+/*
+ * Schritt 9: SICD im Betrieb wirklich betreten (Hinweis, Weckmasken, Austritt
+ * wie Android). Nur mit gs101_cpd_betrieb = 6 (beide Cluster), Vorgabe aus.
+ */
+static int gs101_sicd_betrieb_set(const char *val, const struct kernel_param *kp)
+{
+	bool an;
+	int ret;
+
+	ret = kstrtobool(val, &an);
+	if (ret)
+		return ret;
+
+	mutex_lock(&gs101_betrieb_mutex);
+	if (an && gs101_cpd_betrieb != GS101_CPD_ERLAUBT) {
+		mutex_unlock(&gs101_betrieb_mutex);
+		return -EBUSY;
+	}
+	gs101_sicd_betrieb = an;
+	gs101_betrieb_anwenden();
+	mutex_unlock(&gs101_betrieb_mutex);
+
+	return 0;
+}
+
+static const struct kernel_param_ops gs101_sicd_betrieb_ops = {
+	.set = gs101_sicd_betrieb_set,
+	.get = param_get_bool,
+};
+module_param_cb(gs101_sicd_betrieb, &gs101_sicd_betrieb_ops, &gs101_sicd_betrieb, 0644);
+MODULE_PARM_DESC(gs101_sicd_betrieb,
+		 "gs101 SICD im Betrieb wirklich betreten wie Android (nur mit gs101_cpd_betrieb=6)");
+
+/* Schritt 4: Seite des Abbruch-Merkers einmal prüfen und abbilden (schreiben: 1) */
+static int gs101_nscode_probe_set(const char *val, const struct kernel_param *kp)
+{
+	void __iomem *p;
+	unsigned int cpu;
+	bool an;
+	int ret;
+
+	ret = kstrtobool(val, &an);
+	if (ret || !an)
+		return ret;
+
+	mutex_lock(&gs101_betrieb_mutex);
+	if (gs101_nscode) {
+		ret = 0;
+	} else if (region_intersects(GS101_NSCODE_BASE, SZ_4K, IORESOURCE_SYSTEM_RAM,
+				     IORES_DESC_NONE) != REGION_DISJOINT) {
+		pr_warn("exynos-pmu: %#x liegt im Linux-RAM – Abbruch-Merker nicht nutzbar\n",
+			GS101_NSCODE_BASE);
+		ret = -EBUSY;
+	} else {
+		p = ioremap(GS101_NSCODE_BASE, SZ_4K);
+		if (!p) {
+			ret = -ENOMEM;
+		} else {
+			for (cpu = 0; cpu < 8; cpu++)
+				pr_info("exynos-pmu: nscode CPU%u-Zustand %#010x\n", cpu,
+					readl_relaxed(p + GS101_NSCODE_CPU_STATE(cpu)));
+			WRITE_ONCE(gs101_nscode, p);
+			ret = 0;
+		}
+	}
+	mutex_unlock(&gs101_betrieb_mutex);
+
+	return ret;
+}
+
+static int gs101_nscode_probe_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d\n", READ_ONCE(gs101_nscode) != NULL);
+}
+
+static const struct kernel_param_ops gs101_nscode_probe_ops = {
+	.set = gs101_nscode_probe_set,
+	.get = gs101_nscode_probe_get,
+};
+module_param_cb(gs101_nscode_probe, &gs101_nscode_probe_ops, NULL, 0644);
+MODULE_PARM_DESC(gs101_nscode_probe,
+		 "gs101: Abbruch-Merker der EL3-Seite (0xBFFFF000) prüfen und nutzen (1 schreiben)");
+
 /* debugfs gs101-cpupm/time_in_state: Kopf und Moduszeilen im Format Androids */
 static int gs101_cpupm_show(struct seq_file *s, void *unbenutzt)
 {
@@ -983,7 +1145,7 @@ static int gs101_cpupm_show(struct seq_file *s, void *unbenutzt)
 			   div_u64(m[cl].zeit_ns, NSEC_PER_USEC),
 			   div64_u64(div_u64(m[cl].zeit_ns, NSEC_PER_USEC) * 100,
 				     max(gesamt, 1ULL)));
-	seq_printf(s, "%-7s %llu 0 %llu (%llu%%)\n", "sicd", sys.eintritte,
+	seq_printf(s, "%-7s %llu %llu %llu (%llu%%)\n", "sicd", sys.eintritte, sys.abbrueche,
 		   div_u64(sys.zeit_ns, NSEC_PER_USEC),
 		   div64_u64(div_u64(sys.zeit_ns, NSEC_PER_USEC) * 100, max(gesamt, 1ULL)));
 
@@ -1019,10 +1181,12 @@ static int gs101_cpupm_show(struct seq_file *s, void *unbenutzt)
 			   m[cl].eintritte, m[cl].hinweise, m[cl].kurz, status);
 	}
 	seq_printf(s,
-		   "sicd (Trockenlauf %s): versuche %llu, gesperrt %llu (Sperre %d), kern_wach %llu, timer_knapp %llu, letzter_kern %llu, cluster_wach %llu, idle_ip %llu, acpm_ungeleert %llu, eintritte %llu, kuerzer_als_ziel %llu\n",
-		   sys_zaehlen ? "an" : "aus", sys.versuche, sys.gesperrt,
+		   "sicd (Zählung %s, wirklich %s, Abbruch-Merker %s): versuche %llu, gesperrt %llu (Sperre %d), kern_wach %llu, timer_knapp %llu, letzter_kern %llu, cluster_wach %llu, idle_ip %llu, acpm_ungeleert %llu, eintritte %llu, mit_hinweis %llu, abbrueche %llu, kuerzer_als_ziel %llu\n",
+		   sys_zaehlen ? "an" : "aus", READ_ONCE(gs101_sicd_betrieb) ? "ja" : "nein",
+		   READ_ONCE(gs101_nscode) ? "ja" : "nein", sys.versuche, sys.gesperrt,
 		   atomic_read(&gs101_sicd_sperre), sys.wach, sys.knapp, sys.letzter,
-		   sys.cluster, sys.ip, sys.ungeleert, sys.eintritte, sys.kurz);
+		   sys.cluster, sys.ip, sys.ungeleert, sys.eintritte, sys.hinweise, sys.abbrueche,
+		   sys.kurz);
 
 	return 0;
 }

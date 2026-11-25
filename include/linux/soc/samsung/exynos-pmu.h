@@ -64,6 +64,19 @@ static inline void exynos_cpupm_sicd_sperren(void) { }
 static inline void exynos_cpupm_sicd_freigeben(void) { }
 #endif
 
+/*
+ * drivers/pinctrl/samsung/pinctrl-exynos.c (lokal): EINT-Weckmaske i wie
+ * Androids exynos_eint_wake_mask_array (Bit = 1: maskiert), für SICD.
+ */
+#ifdef CONFIG_PINCTRL_EXYNOS
+u32 gs101_eint_weckmaske(unsigned int i);
+#else
+static inline u32 gs101_eint_weckmaske(unsigned int i)
+{
+	return 0xffffffff;
+}
+#endif
+
 /* drivers/pinctrl/samsung/pinctrl-samsung.c (lokal, Pixel 6 S.2.3) */
 #ifdef CONFIG_PINCTRL_SAMSUNG
 void samsung_pinctrl_frueh_zurueck(void);

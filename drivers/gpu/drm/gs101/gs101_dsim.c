@@ -45,6 +45,7 @@
 
 #include "gs101_drm.h"
 #include "gs101_dsim_seq.h"
+#include "gs101_hiber.h"
 #include "gs101_hw.h"
 #include "gs101_regs.h"
 
@@ -325,11 +326,23 @@ static void gs101_dsim_recover_work(struct work_struct *work)
 	struct drm_device *drm = dsim->encoder.dev;
 	struct drm_modeset_acquire_ctx ctx;
 	struct drm_atomic_commit *state;
+	struct gs101_hiber *hiber;
 	bool done = false;
 	int ret;
 
 	if (!drm)
 		return;
+	/*
+	 * Hibernation (Schritt 4): während der Rettung sperren und vorher
+	 * austreten (vor den Sperren: der Austritt ist ein eigener Commit).
+	 * Bleibt der Self-Refresh trotzdem (Austritt gescheitert oder
+	 * ausgeschaltet), läuft das Aus/An unten aus dem Self-Refresh.
+	 * Android sperrt bei der Rettung nicht (decon_trigger_recovery); der
+	 * Port braucht die Sperre, damit nicht zwischen Aus und An ein
+	 * Eintritt läuft.
+	 */
+	hiber = gs101_decon_hiber(drm_crtc_from_index(drm, 0));
+	gs101_hiber_block_exit(hiber);
 	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
 	/*
 	 * unter den Sperren: weder beim Herunterfahren noch bei Display aus
@@ -353,6 +366,7 @@ static void gs101_dsim_recover_work(struct work_struct *work)
 	done = true;
 unlock:
 	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
+	gs101_hiber_unblock_enter(hiber);
 
 	scoped_guard(mutex, &dsim->cmd_lock) {
 		if (done) {

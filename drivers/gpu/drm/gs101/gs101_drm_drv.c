@@ -31,6 +31,7 @@
 #include <drm/drm_print.h>
 
 #include "gs101_drm.h"
+#include "gs101_hiber.h"
 
 struct dentry *gs101_debugfs_root;
 
@@ -214,13 +215,24 @@ static const struct drm_driver gs101_drm_driver = {
  * Ohne Vblank-Unterstützung: Das Flip-Ereignis schickt der DECON bei
  * „Bildende“ (oder der Wächter). Darum hier auf flip_done warten statt
  * auf Vblanks; erst danach dürfen alte Puffer freigegeben werden.
+ * Hibernation (Schritt 4): Ein- und Austritt bestehen aus dem Ab- und
+ * Einschalten der Ausgänge; deren Dauer geht an die Steuerung (debugfs).
  */
 static void gs101_drm_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *drm = state->dev;
+	struct drm_crtc_state *old_cs, *new_cs;
+	struct drm_crtc *crtc;
+	ktime_t t0, t1;
+	int i;
 
+	t0 = ktime_get();
 	drm_atomic_helper_commit_modeset_disables(drm, state);
 	drm_atomic_helper_commit_modeset_enables(drm, state);
+	t1 = ktime_get();
+	for_each_oldnew_crtc_in_state(state, crtc, old_cs, new_cs, i)
+		gs101_hiber_note(gs101_decon_hiber(crtc), old_cs->self_refresh_active,
+				 new_cs->self_refresh_active, new_cs->active, t0, t1);
 	drm_atomic_helper_commit_planes(drm, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
 	drm_atomic_helper_fake_vblank(state);
 	drm_atomic_helper_commit_hw_done(state);
@@ -228,11 +240,123 @@ static void gs101_drm_commit_tail(struct drm_atomic_commit *state)
 	drm_atomic_helper_cleanup_planes(drm, state);
 }
 
+/*
+ * Hibernation (Schritt 4): äußerer Tail wie Androids commit_tail
+ * (exynos_drm_drv.c): Betrifft der Commit einen aktiven CRTC (alt oder
+ * neu), ist die Hibernation vom Warten auf die Fences bis nach dem inneren
+ * Tail gesperrt; danach stellt unblock_enter den 50-ms-Zeitgeber neu.
+ * Sonst wie commit_tail in drm_atomic_helper.c; ohne
+ * drm_self_refresh_helper_update_avg_times – der Port nutzt die
+ * Self-Refresh-Helfer des DRM-Kerns nicht (Android ebenso).
+ */
+static void gs101_drm_commit_tail_outer(struct drm_atomic_commit *state)
+{
+	struct drm_device *dev = state->dev;
+	const struct drm_mode_config_helper_funcs *funcs = dev->mode_config.helper_private;
+	struct drm_crtc_state *old_cs, *new_cs;
+	struct drm_crtc *crtc;
+	unsigned int mask = 0;
+	int i;
+
+	for_each_oldnew_crtc_in_state(state, crtc, old_cs, new_cs, i) {
+		if (new_cs->active || old_cs->active) {
+			gs101_hiber_block(gs101_decon_hiber(crtc));
+			mask |= drm_crtc_mask(crtc);
+		}
+	}
+
+	drm_atomic_helper_wait_for_fences(dev, state, false);
+	drm_atomic_helper_wait_for_dependencies(state);
+	funcs->atomic_commit_tail(state);
+
+	/* nach hw_done nur noch die CRTC-Zeiger, nicht die Zustände */
+	for_each_new_crtc_in_state(state, crtc, new_cs, i)
+		if (mask & drm_crtc_mask(crtc))
+			gs101_hiber_unblock_enter(gs101_decon_hiber(crtc));
+
+	drm_atomic_helper_commit_cleanup_done(state);
+	drm_atomic_commit_put(state);
+}
+
+static void gs101_drm_commit_work(struct work_struct *work)
+{
+	gs101_drm_commit_tail_outer(container_of(work, struct drm_atomic_commit,
+						 commit_work));
+}
+
+/*
+ * Hibernation (Schritt 4): drm_atomic_helper_commit mit Androids
+ * Stall-Regel (exynos_atomic_commit): War der alte Zustand Self-Refresh,
+ * wartet ein nicht blockierender Commit auf den vorigen, statt -EBUSY zu
+ * liefern – sonst bekäme phoc beim ersten Bild nach dem Eintritt, solange
+ * der Eintritts-Commit sein flip_done noch nicht hat, „Device or resource
+ * busy“ (Plan Risiko 3). Der Commit bleibt nicht blockierend (Arbeit auf
+ * system_dfl_wq wie bisher). Sonst Zeile für Zeile wie der DRM-Helfer,
+ * damit sich mit Hibernation aus nichts ändert.
+ */
+static int gs101_drm_atomic_commit(struct drm_device *dev,
+				   struct drm_atomic_commit *state, bool nonblock)
+{
+	struct drm_crtc_state *old_cs;
+	struct drm_crtc *crtc;
+	bool stall = !nonblock;
+	int i, ret;
+
+	if (state->async_update) {
+		ret = drm_atomic_helper_prepare_planes(dev, state);
+		if (ret)
+			return ret;
+		drm_atomic_helper_async_commit(dev, state);
+		drm_atomic_helper_unprepare_planes(dev, state);
+		return 0;
+	}
+
+	if (!stall) {
+		for_each_old_crtc_in_state(state, crtc, old_cs, i) {
+			if (old_cs->self_refresh_active) {
+				stall = true;
+				break;
+			}
+		}
+	}
+
+	ret = drm_atomic_helper_setup_commit(state, !stall);
+	if (ret)
+		return ret;
+
+	INIT_WORK(&state->commit_work, gs101_drm_commit_work);
+
+	ret = drm_atomic_helper_prepare_planes(dev, state);
+	if (ret)
+		return ret;
+
+	if (!nonblock) {
+		ret = drm_atomic_helper_wait_for_fences(dev, state, true);
+		if (ret)
+			goto err;
+	}
+
+	ret = drm_atomic_helper_swap_state(state, true);
+	if (ret)
+		goto err;
+
+	drm_atomic_commit_get(state);
+	if (nonblock)
+		queue_work(system_dfl_wq, &state->commit_work);
+	else
+		gs101_drm_commit_tail_outer(state);
+	return 0;
+
+err:
+	drm_atomic_helper_unprepare_planes(dev, state);
+	return ret;
+}
+
 static const struct drm_mode_config_funcs gs101_mode_config_funcs = {
 	/* „dirty“: CPU-Zeichner (fbdev-Konsole) lösen so einen Commit aus */
 	.fb_create = drm_gem_fb_create_with_dirty,
 	.atomic_check = drm_atomic_helper_check,
-	.atomic_commit = drm_atomic_helper_commit,
+	.atomic_commit = gs101_drm_atomic_commit,
 };
 
 static const struct drm_mode_config_helper_funcs gs101_mode_config_helpers = {
@@ -310,6 +434,8 @@ static int gs101_drm_bind(struct device *dev)
 	 * dürfen dann keinen alten Zeiger finden (Review S.1).
 	 */
 	dev_set_drvdata(dev, drm);
+	/* Hibernation (Schritt 4): erst jetzt darf die Steuerung committen */
+	gs101_hiber_start(gs101_decon_hiber(drm_crtc_from_index(drm, 0)));
 
 	drm_client_setup(drm, NULL);
 	drm_info(drm, "gs101-drm angemeldet, simpledrm verdrängt\n");
@@ -324,6 +450,7 @@ static void gs101_drm_unbind(struct device *dev)
 {
 	struct drm_device *drm = dev_get_drvdata(dev);
 
+	gs101_hiber_stop(gs101_decon_hiber(drm_crtc_from_index(drm, 0)));
 	drm_dev_unregister(drm);
 	drm_atomic_helper_shutdown(drm);
 	component_unbind_all(dev, drm);
@@ -364,33 +491,60 @@ static void gs101_drm_remove(struct platform_device *pdev)
 	component_master_del(&pdev->dev, &gs101_drm_master_ops);
 }
 
-/* Beim Ausschalten/Neustart das Panel sauber schlafen legen */
+/*
+ * Beim Ausschalten/Neustart das Panel sauber schlafen legen. Hibernation
+ * (Schritt 4): vorher sperren und die Eintrittsarbeit abbrechen; aus dem
+ * Self-Refresh schaltet drm_atomic_helper_shutdown ganz ab.
+ */
 static void gs101_drm_shutdown(struct platform_device *pdev)
 {
 	struct drm_device *drm = platform_get_drvdata(pdev);
 
-	if (drm)
-		drm_atomic_helper_shutdown(drm);
+	if (!drm)
+		return;
+	gs101_hiber_suspend(gs101_decon_hiber(drm_crtc_from_index(drm, 0)));
+	drm_atomic_helper_shutdown(drm);
 }
 
 /*
  * S.1: System-Suspend wie „Display aus“ – Pipeline und Panel ab, bevor
  * genpd die Domänen DPU/DISP in der noirq-Phase anfasst (ohne das: kein
  * Bildende, DSI-Ausfall, Phosh-Absturz nach dem Aufwachen). DECON/DPP/DSIM
- * haben keine eigenen Sleep-Ops, die Reihenfolge zu ihnen spielt keine Rolle.
+ * haben keine eigenen Sleep-Ops in dieser Phase (DECON und DPP erst in
+ * suspend_late), die Reihenfolge zu ihnen spielt keine Rolle.
+ *
+ * Hibernation (Schritt 4): vorher sperren und die Eintrittsarbeit
+ * abbrechen, nach dem Resume entsperren. Steht die Anzeige im Self-Refresh,
+ * schaltet drm_atomic_helper_suspend sie von dort ganz ab (dupliziert mit
+ * active = effectively_active). Abweichung (Plan 2.3): Android tritt im
+ * Suspend in die Hibernation ein (für AOD); Phosh kennt kein AOD.
  */
 static int gs101_drm_sys_suspend(struct device *dev)
 {
 	struct drm_device *drm = dev_get_drvdata(dev);
+	struct gs101_hiber *h;
+	int ret;
 
-	return drm ? drm_mode_config_helper_suspend(drm) : 0;
+	if (!drm)
+		return 0;
+	h = gs101_decon_hiber(drm_crtc_from_index(drm, 0));
+	gs101_hiber_suspend(h);
+	ret = drm_mode_config_helper_suspend(drm);
+	if (ret)
+		gs101_hiber_resume(h);
+	return ret;
 }
 
 static int gs101_drm_sys_resume(struct device *dev)
 {
 	struct drm_device *drm = dev_get_drvdata(dev);
+	int ret;
 
-	return drm ? drm_mode_config_helper_resume(drm) : 0;
+	if (!drm)
+		return 0;
+	ret = drm_mode_config_helper_resume(drm);
+	gs101_hiber_resume(gs101_decon_hiber(drm_crtc_from_index(drm, 0)));
+	return ret;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(gs101_drm_pm_ops, gs101_drm_sys_suspend,

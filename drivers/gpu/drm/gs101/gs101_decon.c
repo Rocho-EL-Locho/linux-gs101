@@ -38,6 +38,7 @@
 
 #include "gs101_decon_seq.h"
 #include "gs101_drm.h"
+#include "gs101_hiber.h"
 #include "gs101_hw.h"
 #include "gs101_regs.h"
 
@@ -109,6 +110,8 @@ struct gs101_decon {
 	struct gs101_seq_buf stop_seq;
 	struct gs101_seq_buf inst_seq;
 	struct gs101_seq_buf reset_seq;
+	/* Hibernation Schritt 4 (gs101_hiber.c); Android: decon->hibernation */
+	struct gs101_hiber hiber;
 };
 
 static inline struct gs101_decon *to_decon(struct drm_crtc *crtc)
@@ -320,11 +323,22 @@ static int gs101_decon_atomic_check(struct drm_crtc *crtc,
 				    struct drm_atomic_commit *state)
 {
 	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+	struct gs101_decon *decon = to_decon(crtc);
+	int ret = 0;
 
 	/* ohne Ebene würde DECON einen womöglich schon freigegebenen Puffer lesen */
 	if (cs->active && !(cs->plane_mask & drm_plane_mask(crtc->primary)))
-		return -EINVAL;
-	return 0;
+		ret = -EINVAL;
+	/*
+	 * Hibernation wie Androids decon_atomic_check: bei jedem Check mit
+	 * aktivem CRTC den Zeitgeber vor den Commit schieben (sperren und
+	 * entsperren), auch für Test-Commits
+	 */
+	if (cs->active) {
+		gs101_hiber_block(&decon->hiber);
+		gs101_hiber_unblock_enter(&decon->hiber);
+	}
+	return ret;
 }
 
 /* DECON + DSC zurücksetzen; Zustand danach „aus“ bzw. „fehler“ */
@@ -612,6 +626,11 @@ struct device *gs101_decon_device(struct drm_crtc *crtc)
 	return to_decon(crtc)->dev;
 }
 
+struct gs101_hiber *gs101_decon_hiber(struct drm_crtc *crtc)
+{
+	return &to_decon(crtc)->hiber;
+}
+
 static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 				     struct drm_atomic_commit *state)
 {
@@ -771,6 +790,7 @@ static int gs101_decon_bind(struct device *dev, struct device *master,
 		return ret;
 	drm_crtc_helper_add(&decon->crtc, &gs101_decon_helper_funcs);
 	primary->possible_crtcs = drm_crtc_mask(&decon->crtc);
+	decon->hiber.crtc = &decon->crtc;
 	return 0;
 }
 
@@ -924,6 +944,9 @@ static int gs101_decon_probe(struct platform_device *pdev)
 				    gs101_decon_show);
 	debugfs_create_devm_seqfile(dev, "decon-regs", gs101_debugfs_root,
 				    gs101_decon_regs_show);
+	ret = gs101_hiber_init(&decon->hiber, dev, &decon->state);
+	if (ret)
+		return dev_err_probe(dev, ret, "Hibernation\n");
 	return component_add(dev, &gs101_decon_component_ops);
 }
 

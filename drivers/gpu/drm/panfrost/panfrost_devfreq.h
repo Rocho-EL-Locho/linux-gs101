@@ -29,6 +29,8 @@ struct panfrost_devfreq {
 	unsigned long gs101_offen;
 	/* GPU (und damit CMU_G3D) eingeschaltet; unter devfreq->lock */
 	bool gs101_an;
+	/* Systemschlaf seit dem letzten Einschalten: Stufe neu anwenden lassen */
+	bool gs101_nach_schlaf;
 
 	ktime_t busy_time;
 	ktime_t idle_time;

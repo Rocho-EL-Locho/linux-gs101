@@ -319,6 +319,35 @@ void panfrost_devfreq_fini(struct panfrost_device *pfdev)
 	}
 }
 
+/*
+ * Lokal (Pixel 6): Nach SYS_SLEEP („deep“) stehen die G3D-Glieder der Firmware
+ * in CMU_TOP (CLKCMU_G3D_BUSD Mux/Teiler) auf 0/0 = ~1066 MHz statt auf dem
+ * Tabellenwert der Stufe (151 MHz: 5/4 = ~124 MHz), die Firmware führt aber
+ * die alte Stufe. Gleiche Stufe erneut anfordern wirkt nicht (Firmware und
+ * Takt-Kern überspringen sie); erst ein Stufenwechsel schreibt die Glieder.
+ * Darum nach einem Systemschlaf beim ersten Einschalten einmal über die
+ * Nachbarstufe 202 MHz auf 151 MHz und dann auf die eigentliche Stufe
+ * (gemessen 2026-11-25: BUSD blieb sonst bei gleichbleibender Stufe 0/0).
+ * Nur bei eingeschalteter G3D-Domäne (sonst Reset, siehe gs101_an).
+ */
+#define GS101_G3D_TIEF_HZ	151000000
+#define GS101_G3D_NACHBAR_HZ	202000000
+
+static void panfrost_devfreq_gs101_auffrischen(struct panfrost_device *pfdev)
+{
+	unsigned long ziel = pfdev->pfdevfreq.current_frequency;
+	struct device *dev = pfdev->base.dev;
+
+	if (clk_set_rate(pfdev->clock, GS101_G3D_NACHBAR_HZ) ||
+	    clk_set_rate(pfdev->clock, GS101_G3D_TIEF_HZ)) {
+		dev_warn(dev, "gs101: G3D-Stufe nach dem Schlaf nicht aufgefrischt\n");
+		return;
+	}
+	if (ziel && ziel != GS101_G3D_TIEF_HZ && clk_set_rate(pfdev->clock, ziel))
+		dev_warn(dev, "gs101: G3D-Stufe %lu Hz nicht wieder gesetzt\n", ziel);
+	dev_dbg(dev, "gs101: G3D-Stufe nach dem Schlaf aufgefrischt (%lu Hz)\n", ziel);
+}
+
 void panfrost_devfreq_resume(struct panfrost_device *pfdev)
 {
 	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
@@ -331,6 +360,10 @@ void panfrost_devfreq_resume(struct panfrost_device *pfdev)
 	/* Lokal (Pixel 6): im Ruhezustand aufgeschobene Stufe nachholen */
 	mutex_lock(&pfdevfreq->devfreq->lock);
 	pfdevfreq->gs101_an = true;
+	if (pfdevfreq->gs101_l2_clk && READ_ONCE(pfdevfreq->gs101_nach_schlaf)) {
+		WRITE_ONCE(pfdevfreq->gs101_nach_schlaf, false);
+		panfrost_devfreq_gs101_auffrischen(pfdev);
+	}
 	if (pfdevfreq->gs101_offen) {
 		panfrost_devfreq_apply(pfdev, pfdev->base.dev,
 				       pfdevfreq->gs101_offen);

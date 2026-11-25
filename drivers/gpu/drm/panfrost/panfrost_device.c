@@ -522,6 +522,12 @@ static int panfrost_device_resume(struct device *dev)
 		}
 	}
 
+	/*
+	 * Lokal (Pixel 6, gs101): nach einem Systemschlaf die G3D-Stufe beim
+	 * nächsten Einschalten der GPU neu anwenden lassen (panfrost_devfreq.c).
+	 */
+	WRITE_ONCE(pfdev->pfdevfreq.gs101_nach_schlaf, true);
+
 	ret = pm_runtime_force_resume(dev);
 	if (ret)
 		goto err_resume;

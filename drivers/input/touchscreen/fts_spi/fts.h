@@ -356,6 +356,9 @@ struct fts_ts_info {
 	bool irq_installiert;
 	/* Touch folgt dem Display nicht (Parameter immer_an oder kein Panel im DT) */
 	bool immer_an;
+	/* Panel beim Probe noch nicht da: Folger nachträglich anmelden */
+	struct delayed_work folger_work;
+	unsigned int folger_versuche;
 	struct completion bus_resumed; /* resume_work fertig */
 	struct mutex bus_mutex; /* schützt bus_refmask und das Einreihen */
 	unsigned int bus_refmask; /* Bus-Referenzen, FTS_BUS_REF_* */

@@ -3814,6 +3814,42 @@ static const struct drm_panel_follower_funcs fts_panel_follower_funcs = {
 	.panel_unpreparing = fts_panel_unpreparing,
 };
 
+/*
+ * Lokal: Die Module laden erst lange nach dem Ende der Treiber-Wartezeit
+ * (deferred_probe_timeout); probt der Touch zufällig vor gs101-drm, ist das
+ * Panel noch nicht angemeldet (2026-11-25, r262: 130 ms zu früh). Dann probt
+ * er vorläufig ohne Kopplung und meldet sich hier nach, sobald das Panel da
+ * ist – wie Android, wo der Touch dem Panel immer folgt. Kommt es nicht
+ * (Notbremse: gs101_drm gesperrt), bleibt der Touch immer an. Läuft auf einer
+ * einfrierbaren Workqueue, also nie zugleich mit den PM-Rückrufen, die
+ * immer_an auswerten.
+ */
+#define FTS_FOLGER_VERSUCHE	120	/* je 1 s */
+
+static void fts_folger_work(struct work_struct *work)
+{
+	struct fts_ts_info *info = container_of(to_delayed_work(work),
+						struct fts_ts_info, folger_work);
+	int error;
+
+	info->panel_follower.funcs = &fts_panel_follower_funcs;
+	error = drm_panel_add_follower(info->dev, &info->panel_follower);
+	if (!error) {
+		info->immer_an = false;
+		dev_info(info->dev,
+			 "Panel nachträglich angemeldet: Touch folgt dem Display\n");
+		return;
+	}
+	if (error == -EPROBE_DEFER &&
+	    ++info->folger_versuche < FTS_FOLGER_VERSUCHE) {
+		queue_delayed_work(system_freezable_wq, &info->folger_work, HZ);
+		return;
+	}
+	dev_warn(info->dev,
+		 "Panel-Folger nicht angemeldet (%d), Touch bleibt immer an\n",
+		 error);
+}
+
 /**
  * From the name of the power regulator get/put the actual regulator structs (copying their references into fts_ts_info variable)
  * @param info pointer to fts_ts_info which contains info about the device and its hw setup
@@ -4815,6 +4851,7 @@ static int fts_probe(struct spi_device *client)
 	int skip_5_1 = 0;
 	u16 bus_type;
 	bool ohne_panel = false;
+	bool panel_spaeter = false;
 	bool proc_ok = false;
 
 	/*
@@ -4840,6 +4877,11 @@ static int fts_probe(struct spi_device *client)
 				   -EPROBE_DEFER) {
 			return dev_err_probe(&client->dev, -EPROBE_DEFER,
 					     "Panel noch nicht angemeldet\n");
+		} else if (PTR_ERR(panel) == -EPROBE_DEFER) {
+			dev_info(&client->dev,
+				 "Panel noch nicht angemeldet: Touch probt vorläufig ohne Display-Kopplung und meldet sich nach\n");
+			ohne_panel = true;
+			panel_spaeter = true;
 		} else {
 			dev_warn(&client->dev,
 				 "Panel fehlt (%ld): Touch probt ohne Display-Kopplung und bleibt immer an\n",
@@ -4893,6 +4935,7 @@ static int fts_probe(struct spi_device *client)
 	fts_info = info;
 	info->client = client;
 	info->dev = &info->client->dev;
+	INIT_DELAYED_WORK(&info->folger_work, fts_folger_work);
 	dev_set_drvdata(info->dev, info);
 
 	if (dp) {
@@ -5228,7 +5271,9 @@ static int fts_probe(struct spi_device *client)
 			info->immer_an = true;
 		}
 	}
-	if (info->immer_an)
+	if (panel_spaeter)
+		queue_delayed_work(system_freezable_wq, &info->folger_work, HZ);
+	else if (info->immer_an)
 		dev_info(info->dev, "Touch folgt dem Display nicht (immer an)\n");
 
 	logError(1, "%s Probe Finished! \n", tag);
@@ -5334,6 +5379,9 @@ static void fts_remove(struct spi_device *client)
 #endif
 
 	struct fts_ts_info *info = dev_get_drvdata(&(client->dev));
+
+	/* Nachträgliche Anmeldung beenden, bevor immer_an ausgewertet wird */
+	cancel_delayed_work_sync(&info->folger_work);
 
 	/*
 	 * Folger zuerst abmelden (ruft bei vorbereitetem Panel noch einmal

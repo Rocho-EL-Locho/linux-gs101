@@ -43,8 +43,8 @@
 
 #define GS101_FRAME_TIMEOUT_MS	100
 
-static bool decon_keep;
-module_param(decon_keep, bool, 0644);
+bool gs101_decon_keep;
+module_param_named(decon_keep, gs101_decon_keep, bool, 0644);
 MODULE_PARM_DESC(decon_keep, "DECON, DSC und DPP bei Display aus nie stoppen oder zurücksetzen (Verhalten 5b, Notschalter Spec 5c 4.5)");
 
 static const char * const gs101_decon_state_name[] = {
@@ -462,6 +462,19 @@ static void gs101_decon_atomic_enable(struct drm_crtc *crtc,
 	struct gs101_decon *decon = to_decon(crtc);
 	int ret;
 
+	/*
+	 * Hibernation (Schritt 4): Austritt wie Androids decon_exit_hibernation
+	 * – Domänen und Takte an, volle Init (decon_reg_init samt DSC), IRQs.
+	 * Android warnt, wenn der alte Zustand kein Self-Refresh war oder sich
+	 * Modus/Connector ändern.
+	 */
+	if (decon->state == GS101_DECON_HIBERNATION) {
+		struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(state, crtc);
+
+		WARN_ON_ONCE(!old->self_refresh_active || crtc->state->mode_changed ||
+			     crtc->state->connectors_changed);
+	}
+
 	/* Phase 5d.2: erst Domänen und Takte, dann der erste Registerzugriff */
 	ret = gs101_decon_power_on(decon);
 	if (ret) {
@@ -477,14 +490,44 @@ static void gs101_decon_atomic_enable(struct drm_crtc *crtc,
  * decon_reg_stop (per-frame, sonst sofort), dann DECON + DSC zurücksetzen,
  * zuletzt die Ebene (DPP-Reset, gs101_dpp.c) – aber nur, wenn der DECON
  * steht: sonst liest der DMA womöglich noch (Spec 5c 4.3, Review 5c).
+ *
+ * Hibernation (Schritt 4) wie Androids decon_disable: Mit
+ * self_refresh_active im neuen Zustand derselbe Stopp, danach Zustand
+ * „hibernation“ und Referenz abgeben (decon_enter_hibernation). Abweichung
+ * (Plan 2.3): Android stoppt dort ohne Reset (Reset nur nach
+ * Zeitüberschreitung) und setzt die DPP ohne Reset zurück; der Port nimmt
+ * den erprobten Display-aus-Weg mit Reset von DECON, DSC und DPP – bei
+ * abgeschalteter Domäne ohnehin ohne Wirkung, und die Prüfstufe pd_keep=1
+ * braucht keinen zweiten Weg. Display aus aus der Hibernation setzt nur
+ * den Zustand (Android ebenso): Der DECON steht schon und hat seine
+ * Referenz abgegeben.
  */
 static void gs101_decon_atomic_disable(struct drm_crtc *crtc,
 				       struct drm_atomic_commit *state)
 {
 	struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(state, crtc);
+	struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(state, crtc);
 	struct gs101_decon *decon = to_decon(crtc);
+	enum gs101_decon_disable_act act;
+	enum gs101_decon_state st;
 	int pf, inst = 0, rst = -ECANCELED;
 	unsigned int i;
+
+	act = gs101_decon_disable_act(decon->state, new && new->self_refresh_active);
+	if (act == GS101_DECON_DIS_NONE) {
+		WARN_ONCE(1, "gs101-decon: schon in der Hibernation\n");
+		return;
+	}
+	if (act == GS101_DECON_DIS_HIBER_OFF) {
+		/* kein Registerzugriff: Wächter und IRQs sind seit dem Eintritt aus */
+		cancel_delayed_work_sync(&decon->watchdog);
+		gs101_decon_finish(decon);
+		WRITE_ONCE(decon->frame_active, false);
+		WRITE_ONCE(decon->state, GS101_DECON_OFF);
+		/* hielt pd_keep die Referenz beim Eintritt, jetzt nachholen */
+		gs101_decon_power_off(decon);
+		return;
+	}
 
 	/*
 	 * Phase 5d.2, Review: Ist das Einschalten der Domäne gescheitert, hält
@@ -508,7 +551,7 @@ static void gs101_decon_atomic_disable(struct drm_crtc *crtc,
 	gs101_decon_finish(decon);
 	/* das letzte Bild ist fertig oder verworfen; nichts läuft mehr (Ledger 5a) */
 	WRITE_ONCE(decon->frame_active, false);
-	if (decon_keep)
+	if (gs101_decon_keep)
 		return;
 
 	pf = gs101_decon_run(decon, &decon->stop_seq, "DECON-Stopp");
@@ -521,8 +564,11 @@ static void gs101_decon_atomic_disable(struct drm_crtc *crtc,
 		decon->resets++;
 	}
 	decon->stops++;
-	WRITE_ONCE(decon->state, gs101_decon_stop_state(pf, inst, rst));
-	if (decon->stops == 1 || decon->state != GS101_DECON_OFF)
+	st = gs101_decon_stop_state(pf, inst, rst);
+	if (act == GS101_DECON_DIS_HIBER_ENTER)
+		st = gs101_decon_hiber_state(st);
+	WRITE_ONCE(decon->state, st);
+	if (decon->stops == 1 || (st != GS101_DECON_OFF && st != GS101_DECON_HIBERNATION))
 		gs101_decon_log(decon, "Stopp", pf ?: inst ?: rst);
 
 	if (gs101_decon_may_reset_dpp(decon->state))
@@ -541,8 +587,12 @@ void gs101_decon_quiesce(struct drm_crtc *crtc)
 	struct gs101_decon *decon = to_decon(crtc);
 	bool active;
 
-	/* Domäne nie angegangen (Einschalten gescheitert): kein Registerzugriff (Review 5d.2) */
-	if (!decon->pd.held)
+	/*
+	 * Domäne nie angegangen (Einschalten gescheitert): kein Registerzugriff
+	 * (Review 5d.2). Hibernation: steht schon (Display aus aus der
+	 * Hibernation), mit pd_keep=1 auch bei gehaltener Referenz.
+	 */
+	if (!decon->pd.held || decon->state == GS101_DECON_HIBERNATION)
 		return;
 	gs101_decon_set_trigger(decon, false);
 	if (read_poll_timeout(READ_ONCE, active, !active, 1000,

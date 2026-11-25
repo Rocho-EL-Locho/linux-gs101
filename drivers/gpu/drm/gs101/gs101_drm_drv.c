@@ -117,6 +117,20 @@ void gs101_pd_off(struct gs101_pd *pd)
 }
 
 /*
+ * Hibernation (Schritt 4), DSIM-Eintritt wie Androids dsim_encoder_disable
+ * (pm_runtime_put_sync): Referenz synchron abgeben, auch bei pd_keep – der
+ * DSIM soll in ULPS gehen; die Domänen hält dann der DECON (pd_keep).
+ */
+void gs101_pd_put_sync(struct gs101_pd *pd)
+{
+	if (!pd->held)
+		return;
+	pd->held = false;
+	pd->offs++;
+	pm_runtime_put_sync(pd->dev);
+}
+
+/*
  * Hibernation Schritt 4, Punkt 7 des Auftrags: Die cmu_dpu-Gates von DECON
  * und DPP hängen an deren Runtime-PM-Zustand wie bei Androids
  * decon_runtime_suspend/_resume (aclk). Damit gilt: Runtime-PM aktiv ⇒

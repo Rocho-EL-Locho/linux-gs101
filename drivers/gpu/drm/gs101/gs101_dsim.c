@@ -62,8 +62,8 @@ static bool lp_cmds;
 module_param(lp_cmds, bool, 0644);
 MODULE_PARM_DESC(lp_cmds, "DSI-Befehle im LP- statt HS-Modus senden (Notschalter, Spec 4.3)");
 
-static bool dsim_keep;
-module_param(dsim_keep, bool, 0644);
+bool gs101_dsim_keep;
+module_param_named(dsim_keep, gs101_dsim_keep, bool, 0644);
 MODULE_PARM_DESC(dsim_keep, "DSIM bei Display aus nie stoppen (Verhalten 5a, Notschalter Spec 5b 4.8)");
 
 enum gs101_dsim_state {
@@ -331,9 +331,14 @@ static void gs101_dsim_recover_work(struct work_struct *work)
 	if (!drm)
 		return;
 	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
-	/* unter den Sperren: weder beim Herunterfahren noch bei Display aus einschalten */
+	/*
+	 * unter den Sperren: weder beim Herunterfahren noch bei Display aus
+	 * einschalten. Hibernation (Schritt 4): Im Self-Refresh ist das Display
+	 * für den Nutzer an (effectively_active); das Aus/An läuft dann aus
+	 * dem Self-Refresh (Display aus aus der Hibernation, dann An).
+	 */
 	if (system_state != SYSTEM_RUNNING ||
-	    !drm_crtc_from_index(drm, 0)->state->active)
+	    !drm_atomic_crtc_effectively_active(drm_crtc_from_index(drm, 0)->state))
 		goto unlock;
 	dev_warn(dsim->dev, "Rettung: Anzeige aus und wieder an\n");
 	state = drm_atomic_helper_duplicate_state(drm, &ctx);
@@ -566,6 +571,18 @@ static ssize_t gs101_dsim_transfer(struct mipi_dsi_host *host,
 	 * Hibernation Schritt 3, wie Androids dsim_host_transfer: Referenz vor
 	 * cmd_lock holen (weckt den DSIM aus ULPS, der Rückruf nimmt cmd_lock
 	 * selbst), danach mit Autosuspend abgeben.
+	 *
+	 * HIBERNATION-BEFEHLSWEG (Schritt 4, Plan Risiko 2): In der Hibernation
+	 * weckt ein Befehl wie bei Android nur den DSIM – über den Gerätelink
+	 * dazu Domänen und cmu_dpu-Takte des DECON, der DECON selbst bleibt
+	 * gestoppt, es gibt kein Bild. Sperrt der DSIM nach dem ULPS-Austritt
+	 * Befehle bis zum ersten Bild (CMD_LOCK, wird am Gerät gemessen), wäre
+	 * hier stattdessen ein Austritt mit Bild nötig: gs101_hiber_block_exit()
+	 * + gs101_hiber_unblock_enter() vor der Referenz. Das ginge nur von
+	 * außerhalb eines Commits (Backlight-sysfs) – Panel-Befehle aus dem
+	 * Commit-Tail (Panel-Bridge enable/disable) liefen sonst in den eigenen
+	 * Commit (blockierender Commit unter Modeset-Sperren). Dafür bräuchte
+	 * es einen Merker „im Commit“ und den asynchronen Austritt.
 	 */
 	ret = pm_runtime_resume_and_get(dsim->dev);
 	if (ret) {
@@ -842,7 +859,21 @@ static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
 				      struct drm_atomic_commit *state)
 {
 	struct gs101_dsim *dsim = encoder_to_dsim(encoder);
+	struct drm_crtc *crtc = drm_atomic_get_new_crtc_for_encoder(state, encoder);
+	struct drm_crtc_state *old = crtc ? drm_atomic_get_old_crtc_state(state, crtc) : NULL;
 	int ret;
+
+	/*
+	 * Hibernation (Schritt 4), Austritt wie Androids dsim_encoder_enable:
+	 * die beim Eintritt abgegebene Referenz zurückholen; der Runtime-Resume
+	 * verlässt ULPS (volle Init, ULPS-Austritt, Start). Ein gescheiterter
+	 * Austritt setzt dort „fehler“ und stößt die Rettung an. Ohne cmd_lock:
+	 * Der Resume-Rückruf nimmt ihn selbst.
+	 */
+	if (old && old->self_refresh_active) {
+		gs101_pd_on(&dsim->pd);
+		return;
+	}
 
 	/* übernommen: Hardware läuft schon (Handover, wie Android skip_init) */
 	scoped_guard(mutex, &dsim->cmd_lock)
@@ -889,16 +920,56 @@ static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
 /*
  * Encoder aus: läuft nach Panel-disable (Sleep-In) und vor
  * Panel-unprepare (Reset, VCI aus). Danach: PLL aus, PHY isoliert.
+ *
+ * Hibernation (Schritt 4) wie Androids dsim_encoder_disable: Beim Eintritt
+ * (neuer Zustand self_refresh_active) bleiben Panel und TE-Pin an, der
+ * DSIM gibt nur seine Display-an-Referenz synchron ab (pm_runtime_put_sync)
+ * – direkt, nicht über gs101_pd_off, damit pd_keep=1 die Domänen hält
+ * (DECON, DPP), ULPS aber trotzdem kommt. Nach 20 ms Autosuspend seit dem
+ * letzten Befehl folgt der ULPS-Eintritt im Runtime-Suspend. Display aus
+ * aus der Hibernation holt erst die Referenz (ULPS-Austritt), dann folgt
+ * der gewohnte Stopp; die Panel-Bridge hat vorher schon per DSI abgeschaltet
+ * (weckt den DSIM selbst).
  */
 static void gs101_dsim_encoder_disable(struct drm_encoder *encoder,
 				       struct drm_atomic_commit *state)
 {
 	struct gs101_dsim *dsim = encoder_to_dsim(encoder);
+	struct drm_crtc_state *old, *new;
+	struct drm_crtc *crtc;
 	int ret;
 
-	if (dsim_keep)
+	if (READ_ONCE(gs101_dsim_keep))
 		return;
-	gs101_decon_quiesce(drm_crtc_from_index(encoder->dev, 0));
+	crtc = drm_atomic_get_old_crtc_for_encoder(state, encoder);
+	if (!crtc)
+		crtc = drm_crtc_from_index(encoder->dev, 0);
+	old = drm_atomic_get_old_crtc_state(state, crtc);
+	new = drm_atomic_get_new_crtc_state(state, crtc);
+	switch (gs101_dsim_disable_act(old && old->self_refresh_active,
+				       new && new->self_refresh_active)) {
+	case GS101_DSIM_DIS_NONE:
+		WARN_ONCE(1, "gs101-dsim: schon im Self-Refresh (%s)\n",
+			  gs101_dsim_state_name[dsim->state]);
+		return;
+	case GS101_DSIM_DIS_SR_ENTER:
+		/*
+		 * Androids regulärer Self-Refresh: nur in den Runtime-Leerlauf.
+		 * Vorher das laufende Bild abwarten (Port-Reihenfolge: Encoder
+		 * vor CRTC, Android hält den DECON davor an). TE-Pin bleibt an.
+		 * Ohne cmd_lock: Der Suspend-Rückruf nimmt ihn selbst.
+		 */
+		gs101_decon_quiesce(crtc);
+		gs101_pd_put_sync(&dsim->pd);
+		return;
+	case GS101_DSIM_DIS_SR_STOP:
+		/* Referenz zurück, die der Eintritt abgab (ULPS-Austritt im Resume) */
+		gs101_pd_on(&dsim->pd);
+		break;
+	case GS101_DSIM_DIS_STOP:
+		break;
+	}
+	gs101_decon_quiesce(crtc);
 
 	guard(mutex)(&dsim->cmd_lock);
 	if (dsim->state == GS101_DSIM_OFF)
@@ -932,7 +1003,22 @@ static void gs101_dsim_encoder_disable(struct drm_encoder *encoder,
 	gs101_pd_off(&dsim->pd);
 }
 
+/*
+ * Hibernation (Schritt 4) wie Androids exynos_panel_atomic_check
+ * (panel-samsung-drv.c): Self-Refresh nur im Command-Mode – der Port kennt
+ * nur ihn (S6E3FC3, Bildspeicher im Panel). Ohne self_refresh_aware lässt
+ * die Hibernation-Steuerung den Eintritts-Commit aus.
+ */
+static int gs101_dsim_encoder_atomic_check(struct drm_encoder *encoder,
+					   struct drm_crtc_state *crtc_state,
+					   struct drm_connector_state *conn_state)
+{
+	conn_state->self_refresh_aware = true;
+	return 0;
+}
+
 static const struct drm_encoder_helper_funcs gs101_dsim_encoder_helpers = {
+	.atomic_check = gs101_dsim_encoder_atomic_check,
 	.atomic_enable = gs101_dsim_encoder_enable,
 	.atomic_disable = gs101_dsim_encoder_disable,
 };

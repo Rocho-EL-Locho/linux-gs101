@@ -52,10 +52,14 @@ struct gs101_pd {
 
 /* Notschalter: Domänen nie abgeben (Verhalten 5d.1) */
 extern bool gs101_pd_keep;
+/* Notschalter decon_keep (Spec 5c 4.5) und dsim_keep (Spec 5b 4.8); sperren auch die Hibernation */
+extern bool gs101_decon_keep;
+extern bool gs101_dsim_keep;
 
 int gs101_pd_init(struct gs101_pd *pd, struct device *dev, bool clocks);
 int gs101_pd_on(struct gs101_pd *pd);
 void gs101_pd_off(struct gs101_pd *pd);
+void gs101_pd_put_sync(struct gs101_pd *pd);
 /* Runtime-Rückrufe von DECON und DPP */
 int gs101_pd_clk_on(struct gs101_pd *pd);
 void gs101_pd_clk_off(struct gs101_pd *pd);

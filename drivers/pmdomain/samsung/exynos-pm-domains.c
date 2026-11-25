@@ -26,6 +26,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/soc/samsung/exynos-pmu.h>
 
 #define EXYNOS_SMC_CMD_PREPARE_PD_ONOFF		0x82000410
 #define EXYNOS_GET_IN_PD_DOWN			0
@@ -123,6 +124,11 @@ struct exynos_pm_domain {
 	 */
 	bool hsi0_aus_uebersprungen;
 	unsigned int hsi0_uebersprungen;
+	/*
+	 * idle-ip wie Androids exynos-pd.c: beschäftigt vor dem Einschalten,
+	 * ruhend nach dem Ausschalten; Domänen mit skip-idle-ip melden nichts.
+	 */
+	int idle_ip;
 };
 
 /* Einschaltreihenfolge; aus: erst [1..3], dann [0] (Android exynos-pd.c) */
@@ -557,6 +563,8 @@ static int exynos_pd_power_on(struct generic_pm_domain *domain)
 		goto aus;
 	}
 
+	/* Android exynos_pd_power_on_pre */
+	exynos_update_ip_idle_status(pd->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 	ret = exynos_pd_power(domain, true);
 	if (ret) {
 		exynos_pd_hsi0_regulators(pd, false);
@@ -592,6 +600,8 @@ static int exynos_pd_power_off(struct generic_pm_domain *domain)
 	ret = exynos_pd_power(domain, false);
 	if (ret)
 		goto aus;
+	/* Android exynos_pd_power_off_post */
+	exynos_update_ip_idle_status(pd->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 
 	/*
 	 * Ignore regulator errors - the domain was disabled after all.
@@ -746,6 +756,7 @@ static int exynos_pd_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	pd->dev = dev;
+	pd->idle_ip = -1;
 
 	pd->pd.name = exynos_get_domain_name(dev, np);
 	if (!pd->pd.name)
@@ -842,6 +853,18 @@ static int exynos_pd_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to read status\n");
 
 	on = val & pd->cfg->local_pwr_cfg;
+
+	/*
+	 * idle-ip wie Androids exynos_pd_probe (nur gs101). Android meldet erst
+	 * beim ersten Aus „ruhend“; bei uns ist eine schon ausgeschaltete
+	 * Domäne von Anfang an ruhend (Android startet mit allen Domänen an).
+	 */
+	if (of_device_is_compatible(np, "google,gs101-pd") &&
+	    !of_property_read_bool(np, "skip-idle-ip")) {
+		pd->idle_ip = exynos_get_idle_ip_index(pd->pd.name);
+		if (!on)
+			exynos_update_ip_idle_status(pd->idle_ip, EXYNOS_IDLE_IP_RUHEND);
+	}
 
 	pd->hsi0 = of_device_is_compatible(np, "google,gs101-pd") &&
 		   !strcmp(pd->pd.name, "hsi0");

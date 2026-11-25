@@ -2418,6 +2418,8 @@
 				reg = <0x1c00 0x80>;
 				#power-domain-cells = <0>;
 				label = "eh";
+				/* Lokal: wie Android gs101-pm-domains.dtsi, kein idle-ip */
+				skip-idle-ip;
 				samsung,dtzpc = <&dtzpc_eh>;
 			};
 
@@ -2433,6 +2435,8 @@
 				reg = <0x2080 0x80>;
 				#power-domain-cells = <0>;
 				label = "hsi0";
+				/* Lokal: wie Android gs101-pm-domains.dtsi, kein idle-ip */
+				skip-idle-ip;
 				samsung,dtzpc = <&dtzpc_hsi0>;
 			};
 
@@ -2441,6 +2445,8 @@
 				reg = <0x1e00 0x80>;
 				#power-domain-cells = <0>;
 				label = "g3d";
+				/* Lokal: wie Android gs101-pm-domains.dtsi, kein idle-ip */
+				skip-idle-ip;
 				samsung,dtzpc = <&dtzpc_g3d>;
 			};
 
@@ -2458,6 +2464,8 @@
 				#power-domain-cells = <0>;
 				power-domains = <&pd_disp>;
 				label = "dpu";
+				/* Lokal: wie Android gs101-pm-domains.dtsi, kein idle-ip */
+				skip-idle-ip;
 				samsung,dtzpc = <&dtzpc_dpu>;
 			};
 
@@ -2466,6 +2474,8 @@
 				reg = <0x2280 0x80>;
 				#power-domain-cells = <0>;
 				label = "disp";
+				/* Lokal: wie Android gs101-pm-domains.dtsi, kein idle-ip */
+				skip-idle-ip;
 				samsung,dtzpc = <&dtzpc_disp>;
 			};
 

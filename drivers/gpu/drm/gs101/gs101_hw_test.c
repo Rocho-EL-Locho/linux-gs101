@@ -107,6 +107,80 @@ static void gs101_test_decon_decisions(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_decon_enable_act(GS101_DECON_ERROR), GS101_DECON_ACT_RESET_INIT);
 	KUNIT_EXPECT_EQ(test, gs101_decon_enable_act(GS101_DECON_OFF_NORESET),
 			GS101_DECON_ACT_STOP_RESET_INIT);
+	/* Hibernation: kein Start, Ebene darf zurückgesetzt werden, Austritt = volle Init */
+	KUNIT_EXPECT_FALSE(test, gs101_decon_may_start(GS101_DECON_HIBERNATION, true));
+	KUNIT_EXPECT_TRUE(test, gs101_decon_may_reset_dpp(GS101_DECON_HIBERNATION));
+	KUNIT_EXPECT_EQ(test, gs101_decon_enable_act(GS101_DECON_HIBERNATION),
+			GS101_DECON_ACT_INIT);
+}
+
+/* Hibernation (Schritt 4): CRTC aus wie Androids decon_disable */
+static void gs101_test_decon_disable_act(struct kunit *test)
+{
+	/* Eintritt nur aus „läuft“ (an, übernommen) */
+	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_ON, true),
+			GS101_DECON_DIS_HIBER_ENTER);
+	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_ADOPTED, true),
+			GS101_DECON_DIS_HIBER_ENTER);
+	/* schon in der Hibernation: nichts (Android: enter nur aus ON) */
+	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_HIBERNATION, true),
+			GS101_DECON_DIS_NONE);
+	/* Display aus aus der Hibernation: nur Zustand, kein Registerzugriff */
+	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_HIBERNATION, false),
+			GS101_DECON_DIS_HIBER_OFF);
+	/* Display aus wie bisher */
+	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_ON, false),
+			GS101_DECON_DIS_STOP);
+	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_ADOPTED, false),
+			GS101_DECON_DIS_STOP);
+	/* Fehlerzustände: gewohnter Weg, auch beim Eintritt */
+	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_ERROR, true),
+			GS101_DECON_DIS_STOP);
+	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_OFF_NORESET, true),
+			GS101_DECON_DIS_STOP);
+	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_OFF, true),
+			GS101_DECON_DIS_STOP);
+	/* Zustand nach dem Eintritts-Stopp: nur „gestoppt und zurückgesetzt“ wird hibernation */
+	KUNIT_EXPECT_EQ(test, gs101_decon_hiber_state(GS101_DECON_OFF),
+			GS101_DECON_HIBERNATION);
+	KUNIT_EXPECT_EQ(test, gs101_decon_hiber_state(GS101_DECON_OFF_NORESET),
+			GS101_DECON_OFF_NORESET);
+	KUNIT_EXPECT_EQ(test, gs101_decon_hiber_state(GS101_DECON_ERROR), GS101_DECON_ERROR);
+	/* Runtime-Rückrufe (cmu_dpu-Gates) nie bei laufendem DECON */
+	KUNIT_EXPECT_FALSE(test, gs101_decon_rpm_ok(GS101_DECON_ON));
+	KUNIT_EXPECT_FALSE(test, gs101_decon_rpm_ok(GS101_DECON_ADOPTED));
+	KUNIT_EXPECT_TRUE(test, gs101_decon_rpm_ok(GS101_DECON_OFF));
+	KUNIT_EXPECT_TRUE(test, gs101_decon_rpm_ok(GS101_DECON_HIBERNATION));
+	KUNIT_EXPECT_TRUE(test, gs101_decon_rpm_ok(GS101_DECON_ERROR));
+	KUNIT_EXPECT_TRUE(test, gs101_decon_rpm_ok(GS101_DECON_OFF_NORESET));
+}
+
+/* Hibernation (Schritt 4): Encoder aus wie Androids dsim_encoder_disable */
+static void gs101_test_dsim_disable_act(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_dsim_disable_act(false, false), GS101_DSIM_DIS_STOP);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_disable_act(false, true), GS101_DSIM_DIS_SR_ENTER);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_disable_act(true, false), GS101_DSIM_DIS_SR_STOP);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_disable_act(true, true), GS101_DSIM_DIS_NONE);
+}
+
+/* Hibernation (Schritt 4): Androids is_hibernaton_blocked/_exynos_hibernation_run */
+static void gs101_test_hiber_try(struct kunit *test)
+{
+	/* frei und läuft: Eintritt */
+	KUNIT_EXPECT_EQ(test, gs101_hiber_try(true, 0, GS101_DECON_ON), GS101_HIBER_TRY_ENTER);
+	KUNIT_EXPECT_EQ(test, gs101_hiber_try(true, 0, GS101_DECON_ADOPTED),
+			GS101_HIBER_TRY_ENTER);
+	/* gesperrt oder ausgeschaltet bei laufendem DECON: -EBUSY */
+	KUNIT_EXPECT_EQ(test, gs101_hiber_try(true, 1, GS101_DECON_ON), GS101_HIBER_TRY_BUSY);
+	KUNIT_EXPECT_EQ(test, gs101_hiber_try(false, 0, GS101_DECON_ON), GS101_HIBER_TRY_BUSY);
+	/* DECON läuft nicht (aus, schon Hibernation, Fehler): nichts */
+	KUNIT_EXPECT_EQ(test, gs101_hiber_try(true, 0, GS101_DECON_HIBERNATION),
+			GS101_HIBER_TRY_SKIP);
+	KUNIT_EXPECT_EQ(test, gs101_hiber_try(true, 0, GS101_DECON_OFF), GS101_HIBER_TRY_SKIP);
+	KUNIT_EXPECT_EQ(test, gs101_hiber_try(true, 0, GS101_DECON_ERROR), GS101_HIBER_TRY_SKIP);
+	KUNIT_EXPECT_EQ(test, gs101_hiber_try(true, 2, GS101_DECON_OFF_NORESET),
+			GS101_HIBER_TRY_SKIP);
 }
 
 /* Phase 5d.2: Domänen nur bei gestopptem und zurückgesetztem DECON abgeben */
@@ -117,6 +191,8 @@ static void gs101_test_pd_decisions(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, gs101_decon_may_power_off(GS101_DECON_ON));
 	KUNIT_EXPECT_FALSE(test, gs101_decon_may_power_off(GS101_DECON_OFF_NORESET));
 	KUNIT_EXPECT_FALSE(test, gs101_decon_may_power_off(GS101_DECON_ERROR));
+	/* Hibernation: gestoppt und zurückgesetzt wie aus */
+	KUNIT_EXPECT_TRUE(test, gs101_decon_may_power_off(GS101_DECON_HIBERNATION));
 	/* CMU_DISP: Bootloader-Werte → nichts zu tun; Reset-Werte (Vorab-Test 3) → zurückschreiben */
 	KUNIT_EXPECT_FALSE(test, gs101_disp_needs_restore(0x10, 0xF1000000));
 	KUNIT_EXPECT_TRUE(test, gs101_disp_needs_restore(0, 0));
@@ -275,6 +351,9 @@ static struct kunit_case gs101_hw_cases[] = {
 	KUNIT_CASE(gs101_test_decon_stop_state),
 	KUNIT_CASE(gs101_test_decon_decisions),
 	KUNIT_CASE(gs101_test_pd_decisions),
+	KUNIT_CASE(gs101_test_decon_disable_act),
+	KUNIT_CASE(gs101_test_dsim_disable_act),
+	KUNIT_CASE(gs101_test_hiber_try),
 	KUNIT_CASE(gs101_test_decon_boot),
 	KUNIT_CASE(gs101_test_dpp_boot),
 	KUNIT_CASE(gs101_test_dsim_boot),

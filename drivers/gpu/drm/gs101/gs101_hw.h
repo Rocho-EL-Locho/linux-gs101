@@ -50,6 +50,7 @@ enum gs101_decon_state {
 	GS101_DECON_OFF,		/* gestoppt und zurückgesetzt */
 	GS101_DECON_OFF_NORESET,	/* Stopp gescheitert, darum nicht zurückgesetzt */
 	GS101_DECON_ERROR,		/* Init oder Reset gescheitert */
+	GS101_DECON_HIBERNATION,	/* Self-Refresh: gestoppt, zurückgesetzt, Referenz abgegeben */
 };
 
 /* Was der CRTC beim Einschalten tun muss (Review 5c) */
@@ -60,6 +61,32 @@ enum gs101_decon_enable_act {
 	GS101_DECON_ACT_STOP_RESET_INIT,	/* aus-ohne-reset: erst erneut stoppen */
 };
 
+/*
+ * Hibernation (Schritt 4): was der CRTC beim Abschalten tun muss, wie
+ * Androids decon_disable/decon_enter_hibernation
+ */
+enum gs101_decon_disable_act {
+	GS101_DECON_DIS_STOP,		/* Display aus: stoppen, zurücksetzen, Ebene ab, Domäne abgeben */
+	GS101_DECON_DIS_HIBER_ENTER,	/* dasselbe, Zustand danach „hibernation“ */
+	GS101_DECON_DIS_HIBER_OFF,	/* Display aus aus der Hibernation: nur Zustand „aus“ */
+	GS101_DECON_DIS_NONE,		/* schon in der Hibernation */
+};
+
+/* Hibernation (Schritt 4): Encoder aus, wie Androids dsim_encoder_disable */
+enum gs101_dsim_disable_act {
+	GS101_DSIM_DIS_STOP,		/* Display aus: stoppen, Referenz abgeben */
+	GS101_DSIM_DIS_SR_ENTER,	/* Eintritt: nur Referenz abgeben (ULPS per Runtime-PM) */
+	GS101_DSIM_DIS_SR_STOP,		/* Display aus aus der Hibernation: Referenz holen, stoppen */
+	GS101_DSIM_DIS_NONE,		/* schon im Self-Refresh */
+};
+
+/* Hibernation (Schritt 4): Eintrittsversuch wie Androids _exynos_hibernation_run */
+enum gs101_hiber_try {
+	GS101_HIBER_TRY_ENTER,		/* Eintritts-Commit schicken */
+	GS101_HIBER_TRY_BUSY,		/* gesperrt, DECON läuft: -EBUSY */
+	GS101_HIBER_TRY_SKIP,		/* gesperrt, DECON läuft nicht: nichts */
+};
+
 enum gs101_wd_action gs101_watchdog_action(bool frame_active, unsigned int retries);
 enum gs101_decon_state gs101_decon_stop_state(int perframe, int instant, int reset);
 bool gs101_decon_may_start(enum gs101_decon_state s, bool dpp_ready);
@@ -68,6 +95,15 @@ enum gs101_decon_enable_act gs101_decon_enable_act(enum gs101_decon_state s);
 /* Phase 5d.2: Energiedomänen DPU/DISP */
 bool gs101_decon_may_power_off(enum gs101_decon_state s);
 bool gs101_disp_needs_restore(u32 bus_user, u32 option);
+/* Hibernation (Schritt 4) */
+enum gs101_decon_disable_act gs101_decon_disable_act(enum gs101_decon_state s,
+						     bool self_refresh);
+enum gs101_decon_state gs101_decon_hiber_state(enum gs101_decon_state stopped);
+bool gs101_decon_rpm_ok(enum gs101_decon_state s);
+enum gs101_dsim_disable_act gs101_dsim_disable_act(bool was_self_refresh,
+						   bool self_refresh);
+enum gs101_hiber_try gs101_hiber_try(bool enabled, int block_cnt,
+				     enum gs101_decon_state s);
 u32 gs101_rdma_size(u32 width, u32 height);
 u32 gs101_trig_con(u32 cur, bool unmask);
 u32 gs101_shd_up_req(void);

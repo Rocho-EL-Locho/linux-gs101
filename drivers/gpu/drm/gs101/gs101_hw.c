@@ -77,11 +77,12 @@ bool gs101_decon_may_reset_dpp(enum gs101_decon_state s)
 /*
  * Phase 5d.2: Der DECON gibt seine Runtime-PM-Referenz (und damit die
  * Domänen DPU/DISP) nur ab, wenn er gestoppt und zurückgesetzt ist. Nach
- * einem gescheiterten Stopp oder Reset könnte er noch laufen.
+ * einem gescheiterten Stopp oder Reset könnte er noch laufen. Hibernation
+ * (Schritt 4): Der Eintritt stoppt und setzt zurück wie Display aus.
  */
 bool gs101_decon_may_power_off(enum gs101_decon_state s)
 {
-	return s == GS101_DECON_OFF;
+	return s == GS101_DECON_OFF || s == GS101_DECON_HIBERNATION;
 }
 
 /*
@@ -102,6 +103,7 @@ enum gs101_decon_enable_act gs101_decon_enable_act(enum gs101_decon_state s)
 	case GS101_DECON_ON:
 		return GS101_DECON_ACT_KEEP;
 	case GS101_DECON_OFF:
+	case GS101_DECON_HIBERNATION:	/* Austritt: wie Androids decon_exit_hibernation volle Init */
 		return GS101_DECON_ACT_INIT;
 	case GS101_DECON_OFF_NORESET:
 		return GS101_DECON_ACT_STOP_RESET_INIT;
@@ -109,6 +111,75 @@ enum gs101_decon_enable_act gs101_decon_enable_act(enum gs101_decon_state s)
 	default:
 		return GS101_DECON_ACT_RESET_INIT;
 	}
+}
+
+/*
+ * Hibernation (Schritt 4), CRTC aus, wie Androids decon_disable: Mit
+ * @self_refresh (neuer Zustand self_refresh_active) tritt ein laufender
+ * DECON in die Hibernation ein; steht er schon dort, bleibt alles, wie es
+ * ist. Ohne @self_refresh (Display aus) wird ein DECON in der Hibernation
+ * nur „aus“ – er ist schon gestoppt und hat seine Referenz abgegeben.
+ * Ein DECON in einem Fehlerzustand geht den gewohnten Weg (Stopp, Reset).
+ */
+enum gs101_decon_disable_act gs101_decon_disable_act(enum gs101_decon_state s,
+						     bool self_refresh)
+{
+	if (s == GS101_DECON_HIBERNATION)
+		return self_refresh ? GS101_DECON_DIS_NONE : GS101_DECON_DIS_HIBER_OFF;
+	if (self_refresh && (s == GS101_DECON_ADOPTED || s == GS101_DECON_ON))
+		return GS101_DECON_DIS_HIBER_ENTER;
+	return GS101_DECON_DIS_STOP;
+}
+
+/*
+ * Zustand nach dem Stopp beim Hibernation-Eintritt: gestoppt und
+ * zurückgesetzt heißt „hibernation“. Ein gescheiterter Stopp oder Reset
+ * bleibt, was er ist (aus-ohne-reset, fehler): Dann gibt der DECON seine
+ * Referenz nicht ab, und das nächste An stoppt bzw. setzt erneut zurück.
+ */
+enum gs101_decon_state gs101_decon_hiber_state(enum gs101_decon_state stopped)
+{
+	return stopped == GS101_DECON_OFF ? GS101_DECON_HIBERNATION : stopped;
+}
+
+/*
+ * Runtime-Rückrufe des DECON (cmu_dpu-Gates) wie Androids
+ * decon_runtime_suspend/_resume: nicht, solange er läuft (an, übernommen).
+ */
+bool gs101_decon_rpm_ok(enum gs101_decon_state s)
+{
+	return s != GS101_DECON_ADOPTED && s != GS101_DECON_ON;
+}
+
+/*
+ * Encoder aus wie Androids dsim_encoder_disable: Self-Refresh im neuen
+ * Zustand = Eintritt (nur Referenz abgeben); aus dem Self-Refresh ganz aus
+ * = erst Referenz holen (ULPS-Austritt), dann der gewohnte Stopp.
+ */
+enum gs101_dsim_disable_act gs101_dsim_disable_act(bool was_self_refresh,
+						   bool self_refresh)
+{
+	if (self_refresh)
+		return was_self_refresh ? GS101_DSIM_DIS_NONE : GS101_DSIM_DIS_SR_ENTER;
+	return was_self_refresh ? GS101_DSIM_DIS_SR_STOP : GS101_DSIM_DIS_STOP;
+}
+
+/*
+ * Androids is_hibernaton_blocked/_exynos_hibernation_run: Eintritt nur,
+ * wenn eingeschaltet, nichts sperrt und der DECON läuft. Gesperrt bei
+ * laufendem DECON liefert Android -EBUSY, sonst nichts. „Übernommen“ zählt
+ * hier als laufend (Abweichung: Android sperrt im Zustand HANDOVER, der
+ * dort mit dem ersten Einschalten endet; im Port bleibt „übernommen“ bis
+ * zum ersten Display aus, Phase 5c).
+ */
+enum gs101_hiber_try gs101_hiber_try(bool enabled, int block_cnt,
+				     enum gs101_decon_state s)
+{
+	bool on = s == GS101_DECON_ADOPTED || s == GS101_DECON_ON;
+
+	if (!enabled || block_cnt > 0 || !on)
+		return on ? GS101_HIBER_TRY_BUSY : GS101_HIBER_TRY_SKIP;
+	return GS101_HIBER_TRY_ENTER;
 }
 
 /* Shadow-Update für DECON (global + Kompression) und das Bootloader-Fenster */

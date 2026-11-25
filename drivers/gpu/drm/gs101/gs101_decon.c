@@ -52,6 +52,7 @@ static const char * const gs101_decon_state_name[] = {
 	[GS101_DECON_OFF] = "aus",
 	[GS101_DECON_OFF_NORESET] = "aus-ohne-reset",
 	[GS101_DECON_ERROR] = "fehler",
+	[GS101_DECON_HIBERNATION] = "hibernation",
 };
 
 struct gs101_decon {

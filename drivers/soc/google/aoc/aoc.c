@@ -642,6 +642,11 @@ static void aoc_fw_callback(const struct firmware *fw, void *ctx)
 		int rc = gsa_send_aoc_cmd(prvdata->gsa_dev, GSA_AOC_START);
 		if (rc < 0) {
 			dev_err(dev, "GSA: Failed to start AOC: %d\n", rc);
+			/*
+			 * Lokal: Android gibt die SICD-Sperre hier nie wieder frei
+			 * (SICD bliebe bis zum Neustart gesperrt) – freigeben.
+			 */
+			enable_power_mode(0, POWERMODE_TYPE_SYSTEM);
 			goto free_fw;
 		}
 	} else {

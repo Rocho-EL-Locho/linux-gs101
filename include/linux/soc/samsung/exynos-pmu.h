@@ -48,12 +48,22 @@ static inline struct regmap *exynos_get_pmu_regmap_by_phandle(struct device_node
  */
 #define EXYNOS_IDLE_IP_BESCHAEFTIGT	0
 #define EXYNOS_IDLE_IP_RUHEND		1
+/* Ereignisse der SICD-Notifier-Kette (Werte wie Androids SICD_ENTER/SICD_EXIT) */
+#define EXYNOS_SICD_ENTER		2
+#define EXYNOS_SICD_EXIT		3
+struct notifier_block;
 #ifdef CONFIG_EXYNOS_PMU
 int exynos_get_idle_ip_index(const char *name);
 void exynos_update_ip_idle_status(int index, int idle);
 void exynos_cpupm_sicd_sperren(void);
 void exynos_cpupm_sicd_freigeben(void);
+int exynos_sicd_notifier_register(struct notifier_block *nb);
 #else
+static inline int exynos_sicd_notifier_register(struct notifier_block *nb)
+{
+	return 0;
+}
+
 static inline int exynos_get_idle_ip_index(const char *name)
 {
 	return -ENODEV;

@@ -15,6 +15,9 @@
 #include <linux/jump_label.h>
 #include <linux/math64.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
+#include <linux/spinlock.h>
+#include <linux/uaccess.h>
 #include <linux/seq_file.h>
 #include <linux/smp.h>
 #include <linux/timekeeping.h>
@@ -60,6 +63,7 @@ struct gs101_cpd_modus {
 	u64 ip;			/* abgelehnt: idle-ip beschäftigt (ip_busy) */
 	u64 ungeleert;		/* abgelehnt: ACPM-Kanal 0 nicht geleert */
 	u64 abbrueche;		/* Austritte mit Abbruch-Merker (Android: cancel_count) */
+	u64 notifier;		/* abgelehnt: SICD-Notifier lehnte ab */
 };
 
 struct exynos_pmu_context {
@@ -571,6 +575,39 @@ void exynos_cpupm_sicd_freigeben(void)
 EXPORT_SYMBOL_GPL(exynos_cpupm_sicd_freigeben);
 
 /*
+ * SICD-Notifier wie Androids exynos-cpupm (Abschnitt Notifier): Teilnehmer
+ * (UART mit RTS-Steuerung) werden vor dem SICD-Eintritt und nach dem
+ * Austritt gerufen, im Leerlaufpfad mit IRQs aus. Lehnt einer den Eintritt
+ * ab, bleibt es bei C2/CPD.
+ */
+static DEFINE_RWLOCK(gs101_sicd_notifier_lock);
+static RAW_NOTIFIER_HEAD(gs101_sicd_notifier_kette);
+
+int exynos_sicd_notifier_register(struct notifier_block *nb)
+{
+	unsigned long flags;
+	int ret;
+
+	write_lock_irqsave(&gs101_sicd_notifier_lock, flags);
+	ret = raw_notifier_chain_register(&gs101_sicd_notifier_kette, nb);
+	write_unlock_irqrestore(&gs101_sicd_notifier_lock, flags);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos_sicd_notifier_register);
+
+static int gs101_sicd_notify(int ereignis, int v)
+{
+	int ret;
+
+	read_lock(&gs101_sicd_notifier_lock);
+	ret = raw_notifier_call_chain(&gs101_sicd_notifier_kette, ereignis, &v);
+	read_unlock(&gs101_sicd_notifier_lock);
+
+	return notifier_to_errno(ret);
+}
+
+/*
  * Lokal (Pixel 6): CPD im Betrieb wie Androids exynos-cpupm
  * (quellen/soc/gs/drivers/soc/google/exynos-cpupm.c, Modi cpd_cl1/cpd_cl2 aus
  * gs101-cpu.dtsi). Geht ein Kern in C2, prüft er wie entry_allow(), ob sein
@@ -786,14 +823,17 @@ static void gs101_betrieb_system(unsigned int cpu)
 		return;
 	}
 	/*
-	 * exynos_sicd_notify(SICD_ENTER): im Port noch ohne Teilnehmer (Schritt 7,
-	 * UART-RTS für Bluetooth, fehlt – Bluetooth für Messungen ausschalten).
-	 * cal_pm_enter(SYS_SICD): Hinweis 3 im eigenen CPU_INFORM (save_sicd und
-	 * enter_sicd sind leer); danach set_wakeup_mask() samt EINT-Masken.
+	 * exynos_sicd_notify(SICD_ENTER) (Teilnehmer: BT-UART mit RTS-Steuerung),
+	 * dann cal_pm_enter(SYS_SICD): Hinweis 3 im eigenen CPU_INFORM (save_sicd
+	 * und enter_sicd sind leer); danach set_wakeup_mask() samt EINT-Masken.
 	 */
 	if (c->betr_sys_echt) {
 		unsigned int i;
 
+		if (gs101_sicd_notify(EXYNOS_SICD_ENTER, 0)) {
+			m->notifier++;
+			return;
+		}
 		regmap_write(c->pmureg, GS101_CPU_INFORM(smp_processor_id()), CPU_INFORM_SICD);
 		regmap_write(c->pmureg, GS101_WAKEUP_STAT, 0);
 		regmap_write(c->pmureg, GS101_WAKEUP_INT_EN, GS101_SICD_WAKEUP);
@@ -835,7 +875,36 @@ static void gs101_sicd_verlassen(unsigned int cpu)
 			c->betr_sys.abbrueche++;
 	}
 	c->betr_sys_hinweis = false;
+	gs101_sicd_notify(EXYNOS_SICD_EXIT, abbruch);
 }
+
+/*
+ * debugfs gs101-cpupm/sicd_notify (Schritt 7, Abnahme ohne SICD): „1“ ruft
+ * die Teilnehmer wie vor einem SICD-Eintritt, „0“ wie nach dem Austritt –
+ * mit IRQs aus wie im Leerlaufpfad.
+ */
+static ssize_t gs101_sicd_notify_write(struct file *f, const char __user *buf,
+				       size_t len, loff_t *pos)
+{
+	unsigned long flags;
+	bool an;
+	int ret;
+
+	ret = kstrtobool_from_user(buf, len, &an);
+	if (ret)
+		return ret;
+
+	local_irq_save(flags);
+	ret = gs101_sicd_notify(an ? EXYNOS_SICD_ENTER : EXYNOS_SICD_EXIT, 0);
+	local_irq_restore(flags);
+
+	return ret ?: len;
+}
+
+static const struct file_operations gs101_sicd_notify_fops = {
+	.write = gs101_sicd_notify_write,
+	.llseek = noop_llseek,
+};
 
 /*
  * CPU_PM_ENTER außerhalb des Systemschlafs, nach dem C2-Hinweis; IRQs aus,
@@ -1181,11 +1250,12 @@ static int gs101_cpupm_show(struct seq_file *s, void *unbenutzt)
 			   m[cl].eintritte, m[cl].hinweise, m[cl].kurz, status);
 	}
 	seq_printf(s,
-		   "sicd (Zählung %s, wirklich %s, Abbruch-Merker %s): versuche %llu, gesperrt %llu (Sperre %d), kern_wach %llu, timer_knapp %llu, letzter_kern %llu, cluster_wach %llu, idle_ip %llu, acpm_ungeleert %llu, eintritte %llu, mit_hinweis %llu, abbrueche %llu, kuerzer_als_ziel %llu\n",
+		   "sicd (Zählung %s, wirklich %s, Abbruch-Merker %s): versuche %llu, gesperrt %llu (Sperre %d), kern_wach %llu, timer_knapp %llu, letzter_kern %llu, cluster_wach %llu, idle_ip %llu, acpm_ungeleert %llu, notifier %llu, eintritte %llu, mit_hinweis %llu, abbrueche %llu, kuerzer_als_ziel %llu\n",
 		   sys_zaehlen ? "an" : "aus", READ_ONCE(gs101_sicd_betrieb) ? "ja" : "nein",
 		   READ_ONCE(gs101_nscode) ? "ja" : "nein", sys.versuche, sys.gesperrt,
 		   atomic_read(&gs101_sicd_sperre), sys.wach, sys.knapp, sys.letzter,
-		   sys.cluster, sys.ip, sys.ungeleert, sys.eintritte, sys.hinweise, sys.abbrueche,
+		   sys.cluster, sys.ip, sys.ungeleert, sys.notifier, sys.eintritte, sys.hinweise,
+		   sys.abbrueche,
 		   sys.kurz);
 
 	return 0;
@@ -1197,8 +1267,12 @@ static void gs101_betrieb_init(void)
 	/* Android gs101-cpu.dtsi: idle-ip { extern-idle-ip = "dbg_core"; } = PMU IDLE_IP(0) */
 	gs101_idle_ip_anlegen("dbg_core", true, GS101_IDLE_IP(0));
 
-	debugfs_create_file("time_in_state", 0400, debugfs_create_dir("gs101-cpupm", NULL),
-			    NULL, &gs101_cpupm_fops);
+	{
+		struct dentry *d = debugfs_create_dir("gs101-cpupm", NULL);
+
+		debugfs_create_file("time_in_state", 0400, d, NULL, &gs101_cpupm_fops);
+		debugfs_create_file("sicd_notify", 0200, d, NULL, &gs101_sicd_notify_fops);
+	}
 
 	/* Schalter von der Kernel-Zeile übernehmen */
 	mutex_lock(&gs101_betrieb_mutex);

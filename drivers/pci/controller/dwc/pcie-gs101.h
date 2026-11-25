@@ -56,6 +56,7 @@ struct gs101_pcie {
 	enum gs101_pcie_state state;	/* der IRQ liest es mit READ_ONCE */
 	bool powered;			/* PHY-Regler, Isolation, Takte an */
 	bool chip_on;			/* WL_REG_ON (vpcie); unabhängig vom Link (C.2) */
+	int idle_ip;			/* wie Android mit use-sicd: Link versorgt = beschäftigt, sonst -1 */
 
 	/*
 	 * ASPM L1 / L1-Substates wie Android (Schalter pcie_gs101.l1ss, Plan

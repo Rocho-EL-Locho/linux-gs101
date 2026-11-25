@@ -2226,6 +2226,8 @@
 		/* PCIe-Kanal 1 (HSI2, „GEN4_1“, Instanz 003): WLAN, Phase C.1 (lokal) */
 		pcie_1: pcie@14520000 {
 			compatible = "google,gs101-pcie";
+			/* Lokal: wie Android gs101-common.dtsi (pcie_1, WLAN) – Link an sperrt SICD */
+			use-sicd = "true";
 			reg = <0x14520000 0x2000>,
 			      <0x14550000 0x2000>,
 			      <0x14540000 0x1000>,

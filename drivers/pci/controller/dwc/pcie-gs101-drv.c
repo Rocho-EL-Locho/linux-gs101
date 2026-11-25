@@ -30,6 +30,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/seq_file.h>
+#include <linux/soc/samsung/exynos-pmu.h>
 #include <linux/string.h>
 
 #include "pcie-gs101.h"
@@ -171,6 +172,8 @@ static int gs101_pcie_power_on(struct gs101_pcie *p)
 	bool chip_was_on = p->chip_on;
 	int ret;
 
+	/* Android exynos_pcie_rc_poweron (use-sicd): beschäftigt */
+	exynos_update_ip_idle_status(p->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 	p->l1ss_link = gs101_pcie_l1ss_wahl(p);
 	p->pci.l1ss_support = p->l1ss_link;	/* sonst löscht dw_pcie_setup_rc() die L1SS-Fähigkeit */
 	ret = regulator_enable(p->vdd18);
@@ -209,6 +212,7 @@ err_vdd085:
 	regulator_disable(p->vdd085);
 err_vdd18:
 	regulator_disable(p->vdd18);
+	exynos_update_ip_idle_status(p->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 	return ret;
 }
 
@@ -227,6 +231,8 @@ static void gs101_pcie_power_off(struct gs101_pcie *p)
 	regulator_disable(p->vdd085);
 	regulator_disable(p->vdd18);
 	p->powered = false;
+	/* Android exynos_pcie_rc_poweroff (use-sicd): ruhend */
+	exynos_update_ip_idle_status(p->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 }
 
 /* Schritte 5–10 (Spec 3.3): PHY, Resets, EQ aus, PERST# frei, ELBI */
@@ -712,6 +718,7 @@ static int gs101_pcie_probe(struct platform_device *pdev)
 	if (!p)
 		return -ENOMEM;
 	p->dev = dev;
+	p->idle_ip = -1;
 	p->pci.dev = dev;
 	p->pci.ops = &gs101_pcie_dw_ops;
 	p->pci.pp.ops = &gs101_pcie_host_ops;
@@ -792,6 +799,15 @@ static int gs101_pcie_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, gs101_pcie_debugfs_remove, p->debugfs);
 	if (ret)
 		return ret;
+
+	/*
+	 * Android exynos_pcie_rc_probe: mit use-sicd = "true" ein idle-ip,
+	 * gleich ruhend; beschäftigt, solange der Link versorgt ist.
+	 */
+	if (of_property_match_string(dev->of_node, "use-sicd", "true") == 0) {
+		p->idle_ip = exynos_get_idle_ip_index(dev_name(dev));
+		exynos_update_ip_idle_status(p->idle_ip, EXYNOS_IDLE_IP_RUHEND);
+	}
 
 	ret = gs101_pcie_compat_init(p);
 	if (ret)

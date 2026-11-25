@@ -106,6 +106,7 @@ struct gs101_dsim {
 	struct work_struct recover_work;
 	struct dentry *recover_file;
 	struct gs101_pd pd;		/* Phase 5d.2: Domänen DPU/DISP */
+	struct device_link *dev_link;	/* Hibernation Schritt 4: DSIM → DECON (Runtime-PM) */
 	unsigned long next_recover;	/* jiffies: frühestens wieder retten */
 	unsigned int recover_frames;	/* DECON-Bildende-Zähler bei der letzten Rettung */
 	unsigned int recover_streak;	/* Rettungen ohne Bild dazwischen */
@@ -227,6 +228,12 @@ static int gs101_dsim_show(struct seq_file *s, void *data)
 	seq_printf(s, "Domäne       %s (an %u, aus %u)\n",
 		   dsim->pd.held ? "gehalten" : "abgegeben", dsim->pd.ons, dsim->pd.offs);
 	seq_printf(s, "Panel        %s\n", dsim->panel ? "angemeldet" : "-");
+	seq_printf(s, "Gerätelink   %s\n", dsim->dev_link ? "DECON" : "-");
+	/* ohne Gerätelink hält niemand die cmu_dpu-Takte des DECON (Schritt 4) */
+	if (!dsim->dev_link) {
+		seq_puts(s, "# kein Gerätelink zum DECON: Register nicht gelesen\n");
+		return 0;
+	}
 	if (!gs101_pd_active(&dsim->pd)) {
 		seq_puts(s, "# Domäne aus: Register nicht gelesen\n");
 		return 0;
@@ -264,6 +271,10 @@ static int gs101_dsim_regs_show(struct seq_file *s, void *data)
 	u32 off;
 
 	guard(mutex)(&dsim->cmd_lock);
+	if (!dsim->dev_link) {
+		seq_puts(s, "# kein Gerätelink zum DECON: nicht gelesen\n");
+		return 0;
+	}
 	if (!gs101_pd_active(&dsim->pd)) {
 		seq_puts(s, "# Domäne aus: nicht gelesen\n");
 		return 0;
@@ -926,6 +937,35 @@ static const struct drm_encoder_helper_funcs gs101_dsim_encoder_helpers = {
 	.atomic_disable = gs101_dsim_encoder_disable,
 };
 
+/*
+ * Hibernation Schritt 4: Gerätelink DSIM → DECON mit DL_FLAG_PM_RUNTIME wie
+ * Androids dsim_encoder_enable. Ist der DSIM aktiv (Runtime-PM), ist es der
+ * DECON auch – und mit ihm die cmu_dpu-Takte, die der DSIM für jeden
+ * Registerzugriff braucht (DSIM liegt in DISP, die Gates in CMU_DPU). Ein
+ * DSI-Befehl in der Hibernation weckt so über pm_runtime_resume_and_get
+ * erst den DECON (Domänen, Takte), dann den DSIM (ULPS-Austritt); der
+ * DECON schläft erst nach dem DSIM.
+ *
+ * Abweichung: Android legt den Link im Encoder-enable an, beim Wechsel aus
+ * „suspend“ vor dem ersten pm_runtime_get_sync. Im Port ist der DSIM seit
+ * dem Probe aktiv (übernommen, Referenz gehalten) und der Encoder-enable
+ * kehrt dann sofort zurück. Darum hier beim Binden, mit DL_FLAG_RPM_ACTIVE
+ * (der aktive DSIM hält den DECON ab sofort) und ohne Verwaltung durch den
+ * Treiberkern (DL_FLAG_STATELESS statt AUTOREMOVE_SUPPLIER): Das Binden
+ * läuft oft noch im Probe des DSIM, und es gibt nur einen DECON.
+ */
+static int gs101_dsim_link_decon(struct gs101_dsim *dsim, struct drm_crtc *crtc)
+{
+	if (dsim->dev_link)
+		return 0;
+	dsim->dev_link = device_link_add(dsim->dev, gs101_decon_device(crtc),
+					 DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
+					 DL_FLAG_RPM_ACTIVE);
+	if (!dsim->dev_link)
+		return dev_err_probe(dsim->dev, -EINVAL, "Gerätelink zum DECON\n");
+	return 0;
+}
+
 static int gs101_dsim_bind(struct device *dev, struct device *master,
 			   void *data)
 {
@@ -952,11 +992,25 @@ static int gs101_dsim_bind(struct device *dev, struct device *master,
 	connector = drm_bridge_connector_init(drm, &dsim->encoder);
 	if (IS_ERR(connector))
 		return PTR_ERR(connector);
-	return drm_connector_attach_encoder(connector, &dsim->encoder);
+	ret = drm_connector_attach_encoder(connector, &dsim->encoder);
+	if (ret)
+		return ret;
+	return gs101_dsim_link_decon(dsim, drm_crtc_from_index(drm, 0));
+}
+
+static void gs101_dsim_unbind(struct device *dev, struct device *master,
+			      void *data)
+{
+	struct gs101_dsim *dsim = dev_get_drvdata(dev);
+
+	if (dsim->dev_link)
+		device_link_del(dsim->dev_link);
+	dsim->dev_link = NULL;
 }
 
 static const struct component_ops gs101_dsim_component_ops = {
 	.bind = gs101_dsim_bind,
+	.unbind = gs101_dsim_unbind,
 };
 
 static int gs101_dsim_attach(struct mipi_dsi_host *host,

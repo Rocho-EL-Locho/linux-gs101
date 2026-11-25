@@ -17,6 +17,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
 
 #include <drm/drm_atomic.h>
@@ -263,7 +264,10 @@ static void gs101_dpp_atomic_disable(struct drm_plane *plane,
 			 ret, readl(dpp->dma + RDMA_IN_CTRL_0),
 			 readl(dpp->dma + RDMA_BASEADDR_Y8),
 			 readl(dpp->dpp + DPP_COM_IO_CON));
-	/* Phase 5d.2: gestoppt und zurückgesetzt – Referenz abgeben (DECON gibt zuletzt ab) */
+	/*
+	 * Phase 5d.2: gestoppt und zurückgesetzt – Referenz abgeben (DECON gibt
+	 * zuletzt ab); die Takte schaltet der Runtime-Suspend ab
+	 */
 	gs101_pd_off(&dpp->pd);
 }
 
@@ -280,6 +284,39 @@ static const struct drm_plane_funcs gs101_dpp_plane_funcs = {
 	.reset = drm_atomic_helper_plane_reset,
 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+};
+
+/*
+ * Hibernation Schritt 4: wie der DECON (gs101_decon.c) hängen die
+ * cmu_dpu-Gates des DPP an seinem Runtime-Zustand, damit „aktiv“ auch hier
+ * „Domäne und Takte an“ heißt (Leseweg dpp/dpp-regs). Bisher schaltete
+ * gs101_pd_off die Takte vor dem asynchronen Abgeben ab: Bis zum
+ * Runtime-Suspend war der DPP noch „aktiv“, aber ohne eigene Takte. Android
+ * hat für den DPP keine eigenen Takte; im Port hält er dieselben Gates wie
+ * der DECON.
+ */
+static int gs101_dpp_runtime_suspend(struct device *dev)
+{
+	struct gs101_dpp *dpp = dev_get_drvdata(dev);
+
+	gs101_pd_clk_off(&dpp->pd);
+	return 0;
+}
+
+static int gs101_dpp_runtime_resume(struct device *dev)
+{
+	struct gs101_dpp *dpp = dev_get_drvdata(dev);
+	int ret = gs101_pd_clk_on(&dpp->pd);
+
+	if (ret)
+		dev_err(dev, "cmu_dpu-Takte an: %d\n", ret);
+	return ret;
+}
+
+/* Systemschlaf: wie beim DECON (Referenz aus device_prepare) */
+static const struct dev_pm_ops gs101_dpp_pm_ops = {
+	RUNTIME_PM_OPS(gs101_dpp_runtime_suspend, gs101_dpp_runtime_resume, NULL)
+	LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 };
 
 static int gs101_dpp_bind(struct device *dev, struct device *master,
@@ -381,6 +418,7 @@ struct platform_driver gs101_dpp_driver = {
 	.driver = {
 		.name = "gs101-dpp",
 		.of_match_table = gs101_dpp_of_match,
+		.pm = pm_ptr(&gs101_dpp_pm_ops),
 		.suppress_bind_attrs = true,
 	},
 };

@@ -29,10 +29,15 @@ unsigned int gs101_decon_frames(struct drm_crtc *crtc);
 /* Ebene L0 eingerichtet (nicht im Reset-Zustand): der DECON darf starten */
 bool gs101_dpp_ready(struct drm_plane *plane);
 
+/* DECON-Gerät (Gerätelink DSIM → DECON, Hibernation Schritt 4) */
+struct device *gs101_decon_device(struct drm_crtc *crtc);
+
 /*
  * Phase 5d.2: Energiedomänen DPU/DISP über Runtime-PM. Jedes Gerät (DECON,
- * DPP, DSIM) hält seine Referenz und seine cmu_dpu-Takte, solange es läuft;
- * gibt das letzte sie ab, schaltet genpd beide Domänen ab.
+ * DPP, DSIM) hält seine Referenz, solange es läuft; gibt das letzte sie ab,
+ * schaltet genpd beide Domänen ab. Ab Hibernation Schritt 4 schalten DECON
+ * und DPP ihre cmu_dpu-Takte in den Runtime-Rückrufen (gs101_pd_clk_*),
+ * der DSIM hängt per Gerätelink am DECON.
  */
 struct clk_bulk_data;
 
@@ -40,7 +45,7 @@ struct gs101_pd {
 	struct device *dev;
 	struct clk_bulk_data *clks;
 	int nclks;
-	bool held;		/* Referenz und Takte gehalten */
+	bool held;		/* eigene Display-an-Referenz gehalten */
 	unsigned int ons;	/* abgegeben und wieder geholt */
 	unsigned int offs;	/* abgegeben */
 };
@@ -51,7 +56,10 @@ extern bool gs101_pd_keep;
 int gs101_pd_init(struct gs101_pd *pd, struct device *dev, bool clocks);
 int gs101_pd_on(struct gs101_pd *pd);
 void gs101_pd_off(struct gs101_pd *pd);
-/* Lesen bei Display aus: nur wenn die Domäne an ist; danach gs101_pd_idle() */
+/* Runtime-Rückrufe von DECON und DPP */
+int gs101_pd_clk_on(struct gs101_pd *pd);
+void gs101_pd_clk_off(struct gs101_pd *pd);
+/* Lesen: nur wenn das Gerät aktiv ist (Domäne und Takte an); danach gs101_pd_idle() */
 bool gs101_pd_active(struct gs101_pd *pd);
 void gs101_pd_idle(struct gs101_pd *pd);
 

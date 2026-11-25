@@ -38,21 +38,28 @@ bool gs101_pd_keep;
 module_param_named(pd_keep, gs101_pd_keep, bool, 0644);
 MODULE_PARM_DESC(pd_keep, "Energiedomänen DPU/DISP bei Display aus nicht abschalten (Verhalten 5d.1, Notschalter Spec 5d.2 3.4)");
 
-/* devm: gehaltene Takte und Referenz abgeben (Probe-Fehler, Review 5d.2) */
+/*
+ * devm: Referenz abgeben und – solange das Gerät laut Runtime-PM aktiv ist –
+ * die Takte, die dieser Zustand hält (Probe-Fehler, Review 5d.2). Läuft
+ * nach pm_runtime_disable (devm gibt in umgekehrter Reihenfolge frei).
+ */
 static void gs101_pd_release(void *data)
 {
 	struct gs101_pd *pd = data;
 
-	if (!pd->held)
-		return;
-	clk_bulk_disable_unprepare(pd->nclks, pd->clks);
-	pm_runtime_put_noidle(pd->dev);
+	if (!pm_runtime_status_suspended(pd->dev)) {
+		clk_bulk_disable_unprepare(pd->nclks, pd->clks);
+		pm_runtime_set_suspended(pd->dev);
+	}
+	if (pd->held)
+		pm_runtime_put_noidle(pd->dev);
 	pd->held = false;
 }
 
 /*
  * Probe: Die Domänen sind an (Bootloader), die Takte laufen. Runtime-PM
- * „aktiv“ mit gehaltener Referenz, Takte einschalten (zählt nur hoch).
+ * „aktiv“ mit gehaltener Referenz, Takte einschalten (zählt nur hoch) –
+ * „aktiv“ heißt ab Hibernation Schritt 4 immer „Takte an“ (siehe unten).
  * Scheitert der Probe danach, gibt devm beides wieder ab; die Domänen
  * bleiben trotzdem an, weil genpd vor sync_state nichts abschaltet.
  */
@@ -79,7 +86,10 @@ int gs101_pd_init(struct gs101_pd *pd, struct device *dev, bool clocks)
 	return devm_pm_runtime_enable(dev);
 }
 
-/* Display an, vor dem ersten Registerzugriff: Domänen an, dann Takte (weckt cmu_dpu) */
+/*
+ * Display an, vor dem ersten Registerzugriff: Domänen an. Die cmu_dpu-Takte
+ * von DECON und DPP schaltet ihr Runtime-Resume ein (gs101_pd_clk_on).
+ */
 int gs101_pd_on(struct gs101_pd *pd)
 {
 	int ret;
@@ -91,26 +101,44 @@ int gs101_pd_on(struct gs101_pd *pd)
 		dev_err(pd->dev, "Energiedomäne an: %d\n", ret);
 		return ret;
 	}
-	ret = clk_bulk_prepare_enable(pd->nclks, pd->clks);
-	if (ret) {
-		dev_err(pd->dev, "cmu_dpu-Takte an: %d\n", ret);
-		pm_runtime_put(pd->dev);
-		return ret;
-	}
 	pd->held = true;
 	pd->ons++;
 	return 0;
 }
 
-/* Display aus, nach dem Stopp: Takte, dann Referenz abgeben (außer pd_keep) */
+/* Display aus, nach dem Stopp: Referenz abgeben (außer pd_keep); Takte im Runtime-Suspend */
 void gs101_pd_off(struct gs101_pd *pd)
 {
 	if (!pd->held || READ_ONCE(gs101_pd_keep))
 		return;
-	clk_bulk_disable_unprepare(pd->nclks, pd->clks);
 	pd->held = false;
 	pd->offs++;
 	pm_runtime_put(pd->dev);
+}
+
+/*
+ * Hibernation Schritt 4, Punkt 7 des Auftrags: Die cmu_dpu-Gates von DECON
+ * und DPP hängen an deren Runtime-PM-Zustand wie bei Androids
+ * decon_runtime_suspend/_resume (aclk). Damit gilt: Runtime-PM aktiv ⇒
+ * Domäne an und Takte an. Den DSIM hält der Gerätelink DSIM → DECON
+ * (gs101_dsim.c): DSIM aktiv ⇒ DECON aktiv ⇒ Takte an. Die Lesewege
+ * prüfen „aktiv“ über gs101_pd_active() (pm_runtime_get_if_active): Der
+ * Status ist erst nach dem Resume-Rückruf ACTIVE und schon vor dem
+ * Suspend-Rückruf SUSPENDING, und bei abgeschaltetem Runtime-PM
+ * (Systemschlaf ab suspend_late) liefert die Abfrage -EINVAL – dann wird
+ * nichts gelesen. Im Systemschlaf hält die Referenz aus device_prepare()
+ * die Geräte aktiv; darum schalten DECON und DPP ihre Gates in
+ * suspend_late per pm_runtime_force_suspend() ab und in resume_early bzw.
+ * beim nächsten Display an wieder ein.
+ */
+int gs101_pd_clk_on(struct gs101_pd *pd)
+{
+	return clk_bulk_prepare_enable(pd->nclks, pd->clks);
+}
+
+void gs101_pd_clk_off(struct gs101_pd *pd)
+{
+	clk_bulk_disable_unprepare(pd->nclks, pd->clks);
 }
 
 bool gs101_pd_active(struct gs101_pd *pd)

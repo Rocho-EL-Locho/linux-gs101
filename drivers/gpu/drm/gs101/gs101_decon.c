@@ -22,6 +22,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/sysfs.h>
@@ -74,6 +75,8 @@ struct gs101_decon {
 	struct notifier_block pd_nb;
 	unsigned int disp_restores;
 	unsigned int disp_restore_errors;
+	unsigned int rpm_suspends;	/* Hibernation Schritt 4: Gates per Runtime-PM aus */
+	unsigned int rpm_resumes;	/* … und wieder an */
 	bool irqs_off;			/* bei abgegebener Domäne: kein Registerzugriff im IRQ */
 	spinlock_t reg_lock;		/* TRIG_CON: Commit und IRQ */
 	struct drm_crtc crtc;
@@ -149,6 +152,9 @@ static int gs101_decon_show(struct seq_file *s, void *data)
 		   decon->pd.offs, READ_ONCE(gs101_pd_keep));
 	seq_printf(s, "CMU_DISP       %u× zurückgeschrieben (Fehler %u)\n",
 		   decon->disp_restores, decon->disp_restore_errors);
+	seq_printf(s, "Runtime-PM     Gates aus %u, an %u, Nutzung %d\n",
+		   READ_ONCE(decon->rpm_suspends), READ_ONCE(decon->rpm_resumes),
+		   atomic_read(&decon->dev->power.usage_count));
 	seq_printf(s, "frame_starts   %u\n", decon->frame_starts);
 	seq_printf(s, "frame_dones    %u\n", decon->frame_dones);
 	seq_printf(s, "timeouts       %u\n", decon->timeouts);
@@ -551,6 +557,11 @@ unsigned int gs101_decon_frames(struct drm_crtc *crtc)
 	return READ_ONCE(to_decon(crtc)->frame_dones);
 }
 
+struct device *gs101_decon_device(struct drm_crtc *crtc)
+{
+	return to_decon(crtc)->dev;
+}
+
 static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 				     struct drm_atomic_commit *state)
 {
@@ -620,6 +631,74 @@ static const struct drm_crtc_funcs gs101_decon_crtc_funcs = {
 	.reset = drm_atomic_helper_crtc_reset,
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+};
+
+/*
+ * Hibernation Schritt 4: cmu_dpu-Gates im Runtime-PM wie Androids
+ * decon_runtime_suspend/_resume (aclk, aclk_disp). Begründung und
+ * Invariante „aktiv ⇒ Domäne und Takte an“ bei gs101_pd_clk_on()
+ * (gs101_drm_drv.c). Die Rückrufe fassen keine DECON-Register an: Über den
+ * Gerätelink weckt ein DSI-Befehl in der Hibernation den DECON nur
+ * (Domäne, Takte), Zustand und Register bleiben (Android ebenso).
+ *
+ * Wie Android nie bei laufendem DECON (an, übernommen). Abweichung: Android
+ * liefert dann -EINVAL; das bliebe als runtime_error stehen und sperrte die
+ * Runtime-PM des DECON bis zum Neustart. Hier -EBUSY: Das Gerät bleibt in
+ * einem stimmigen Zustand (Takte wie der Status), der nächste Versuch geht
+ * wieder. Im Systemschlaf (pm_runtime_force_suspend/_resume, Runtime-PM
+ * aus) nur eine Warnung – sonst scheiterte der Schlaf, wenn die Anzeige
+ * nie gebunden wurde (simpledrm, DECON „übernommen“).
+ */
+static int gs101_decon_rpm_check(struct gs101_decon *decon, const char *what)
+{
+	enum gs101_decon_state st = READ_ONCE(decon->state);
+
+	if (gs101_decon_rpm_ok(st))
+		return 0;
+	dev_warn(decon->dev, "%s im Zustand %s\n", what, gs101_decon_state_name[st]);
+	if (!pm_runtime_enabled(decon->dev))
+		return 0;
+	WARN_ON_ONCE(1);
+	return -EBUSY;
+}
+
+static int gs101_decon_runtime_suspend(struct device *dev)
+{
+	struct gs101_decon *decon = dev_get_drvdata(dev);
+	int ret = gs101_decon_rpm_check(decon, "Runtime-Suspend");
+
+	if (ret)
+		return ret;
+	gs101_pd_clk_off(&decon->pd);
+	WRITE_ONCE(decon->rpm_suspends, decon->rpm_suspends + 1);
+	return 0;
+}
+
+static int gs101_decon_runtime_resume(struct device *dev)
+{
+	struct gs101_decon *decon = dev_get_drvdata(dev);
+	int ret = gs101_decon_rpm_check(decon, "Runtime-Resume");
+
+	if (ret)
+		return ret;
+	ret = gs101_pd_clk_on(&decon->pd);
+	if (ret)
+		dev_err(dev, "cmu_dpu-Takte an: %d\n", ret);
+	else
+		WRITE_ONCE(decon->rpm_resumes, decon->rpm_resumes + 1);
+	return ret;
+}
+
+/*
+ * Systemschlaf: Die Referenz aus device_prepare() hält den DECON (und über
+ * den Gerätelink der DSIM) aktiv, das Display aus im Suspend des DRM-Masters
+ * gibt also keine Gates frei. Darum hier in suspend_late, vor CMU_DPU
+ * (Lieferant, schläft später) und vor dem Domänen-Aus in der noirq-Phase,
+ * wie das Muster von CMU_DPU (clk-gs101.c, gs101_cmu_suspend_noirq).
+ */
+static const struct dev_pm_ops gs101_decon_pm_ops = {
+	RUNTIME_PM_OPS(gs101_decon_runtime_suspend, gs101_decon_runtime_resume, NULL)
+	LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 };
 
 static int gs101_decon_bind(struct device *dev, struct device *master,
@@ -745,6 +824,7 @@ static int gs101_decon_probe(struct platform_device *pdev)
 	/*
 	 * Die Domänen sind an und die cmu_dpu-Takte laufen schon (Bootloader);
 	 * Runtime-PM „aktiv“ mit Referenz, Takte nur hochzählen (Phase 5d.2).
+	 * Ab hier gehören die Takte zum Runtime-Zustand (Rückrufe oben).
 	 */
 	ret = gs101_pd_init(&decon->pd, dev, true);
 	if (ret)
@@ -809,6 +889,7 @@ struct platform_driver gs101_decon_driver = {
 		.name = "gs101-decon",
 		.of_match_table = gs101_decon_of_match,
 		.dev_groups = gs101_decon_groups,
+		.pm = pm_ptr(&gs101_decon_pm_ops),
 		.suppress_bind_attrs = true,
 	},
 };

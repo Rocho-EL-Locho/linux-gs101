@@ -17,6 +17,7 @@
 #include <linux/platform_data/spi-s3c64xx.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/soc/samsung/exynos-pmu.h>
 #include <linux/soc/samsung/exynos-usi.h>
 #include <linux/spi/spi.h>
 #include <linux/types.h>
@@ -229,6 +230,7 @@ struct s3c64xx_spi_driver_data {
 	unsigned int			fifo_depth;
 	u32				rx_fifomask;
 	u32				tx_fifomask;
+	int				idle_ip;	/* lokal: wie Android, beschäftigt bei laufenden Takten */
 };
 
 static void s3c64xx_flush_fifo(struct s3c64xx_spi_driver_data *sdd)
@@ -1411,6 +1413,8 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
 				     &autosuspend_ms);
 	else
 		autosuspend_ms = AUTOSUSPEND_TIMEOUT;
+	/* Android s3c64xx_spi_probe: idle-ip anmelden (beschäftigt, die Takte laufen) */
+	sdd->idle_ip = exynos_get_idle_ip_index(dev_name(&pdev->dev));
 	pm_runtime_set_autosuspend_delay(&pdev->dev, autosuspend_ms);
 	pm_runtime_use_autosuspend(&pdev->dev);
 	pm_runtime_set_active(&pdev->dev);
@@ -1454,6 +1458,7 @@ err_pm_put:
 	pm_runtime_put_noidle(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 	pm_runtime_set_suspended(&pdev->dev);
+	exynos_update_ip_idle_status(sdd->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 
 	return ret;
 }
@@ -1472,6 +1477,8 @@ static void s3c64xx_spi_remove(struct platform_device *pdev)
 	pm_runtime_put_noidle(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 	pm_runtime_set_suspended(&pdev->dev);
+	/* Android s3c64xx_spi_remove; die Takte gibt devm gleich danach frei */
+	exynos_update_ip_idle_status(sdd->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 }
 
 /*
@@ -1538,6 +1545,8 @@ static int s3c64xx_spi_resume(struct device *dev)
 	 * Runtime-Resume nach.
 	 */
 	if (s3c64xx_spi_android_pm(dev, sdd)) {
+		/* Android s3c64xx_spi_resume_operation: beschäftigt, solange die Takte laufen */
+		exynos_update_ip_idle_status(sdd->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 		ret = clk_prepare_enable(sdd->src_clk);
 		if (!ret) {
 			ret = clk_prepare_enable(sdd->clk);
@@ -1547,6 +1556,8 @@ static int s3c64xx_spi_resume(struct device *dev)
 			}
 			clk_disable_unprepare(sdd->src_clk);
 		}
+		if (!pm_runtime_active(dev))
+			exynos_update_ip_idle_status(sdd->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 		if (ret)
 			dev_warn(dev, "Neueinrichtung nach dem Systemschlaf: %d\n",
 				 ret);
@@ -1563,6 +1574,8 @@ static int s3c64xx_spi_runtime_suspend(struct device *dev)
 	clk_disable_unprepare(sdd->clk);
 	clk_disable_unprepare(sdd->src_clk);
 	clk_disable_unprepare(sdd->ioclk);
+	/* Android s3c64xx_spi_runtime_suspend */
+	exynos_update_ip_idle_status(sdd->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 
 	return 0;
 }
@@ -1573,10 +1586,12 @@ static int s3c64xx_spi_runtime_resume(struct device *dev)
 	struct s3c64xx_spi_driver_data *sdd = spi_controller_get_devdata(host);
 	int ret;
 
+	/* Android s3c64xx_spi_runtime_resume (dort nach dem Einschalten der Takte) */
+	exynos_update_ip_idle_status(sdd->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 	if (sdd->port_conf->clk_ioclk) {
 		ret = clk_prepare_enable(sdd->ioclk);
 		if (ret != 0)
-			return ret;
+			goto err_idle;
 	}
 
 	ret = clk_prepare_enable(sdd->src_clk);
@@ -1595,6 +1610,8 @@ err_disable_src_clk:
 	clk_disable_unprepare(sdd->src_clk);
 err_disable_ioclk:
 	clk_disable_unprepare(sdd->ioclk);
+err_idle:
+	exynos_update_ip_idle_status(sdd->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 
 	return ret;
 }

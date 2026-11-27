@@ -554,6 +554,7 @@ static int s2mpg10_enable_ext_control(struct s2mps11_info *s2mps11,
 				      struct regulator_dev *rdev)
 {
 	const struct s2mpg10_regulator_desc *s2mpg10_desc;
+	unsigned int alt, shift;
 	int ret;
 
 	switch (s2mps11->dev_type) {
@@ -565,6 +566,24 @@ static int s2mpg10_enable_ext_control(struct s2mps11_info *s2mps11,
 	default:
 		return 0;
 	}
+
+	/*
+	 * Lokal (Pixel 6, S.2.3): vorgefundene Signalwahl festhalten. Android
+	 * schreibt PCTRLSEL nie (regulator-initial-mode = SEC_OPMODE_SUSPEND
+	 * ohne Signalwahl), es gilt also der Wert, den der Bootloader
+	 * hinterlässt. Weicht samsung,ext-control davon ab, folgt die Schiene
+	 * einem anderen Signal als unter Android.
+	 */
+	shift = ffs(s2mpg10_desc->pctrlsel_mask) - 1;
+	if (!regmap_read(rdev_get_regmap(rdev), s2mpg10_desc->pctrlsel_reg, &alt))
+		dev_info(rdev_get_dev(rdev),
+			 "%s: PCTRLSEL-Register 0x%02x Bits %d–%d vorgefunden 0x%x, neu 0x%x%s\n",
+			 rdev->desc->name, s2mpg10_desc->pctrlsel_reg, shift,
+			 fls(s2mpg10_desc->pctrlsel_mask) - 1,
+			 (alt & s2mpg10_desc->pctrlsel_mask) >> shift,
+			 s2mpg10_desc->pctrlsel_val >> shift,
+			 (alt & s2mpg10_desc->pctrlsel_mask) == s2mpg10_desc->pctrlsel_val ?
+			 "" : " (weicht ab)");
 
 	ret = regmap_update_bits(rdev_get_regmap(rdev),
 				 s2mpg10_desc->pctrlsel_reg,

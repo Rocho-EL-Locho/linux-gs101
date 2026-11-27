@@ -61,6 +61,13 @@ MODULE_PARM_DESC(lp_cmds, "DSI-Befehle im LP- statt HS-Modus senden (Notschalter
 
 static bool dsim_keep;
 module_param(dsim_keep, bool, 0644);
+/*
+ * Messhilfe (2026-11-27): ulps-probe mit abgeschaltetem TE-Pin. Klärt, ob die
+ * gescheiterten ULPS-Austritte (DPHY_STATUS 0x20f: Datenlanes übernehmen die
+ * ULPS-Anforderung nicht) mit dem TE-Takt zusammenhängen.
+ */
+static bool ulps_probe_te_aus;
+module_param(ulps_probe_te_aus, bool, 0644);
 MODULE_PARM_DESC(dsim_keep, "DSIM bei Display aus nie stoppen (Verhalten 5a, Notschalter Spec 5b 4.8)");
 
 enum gs101_dsim_state {
@@ -594,6 +601,8 @@ static int gs101_dsim_ulps_probe(struct gs101_dsim *dsim, unsigned int ms)
 			break;
 		}
 		memset(&dsim->ulps, 0, sizeof(dsim->ulps));
+		if (ulps_probe_te_aus)
+			gs101_dsim_te_pins(dsim, false);
 		dsim->ulps.dphy_vor = readl(dsim->regs + DSIM_DPHY_STATUS);
 		t0 = ktime_get();
 		/* wie dsim_reg_stop_and_enter_ulps(): die CAL läuft auch nach einem Fehler weiter */
@@ -638,6 +647,11 @@ static int gs101_dsim_ulps_probe(struct gs101_dsim *dsim, unsigned int ms)
 		dsim->ulps.link1_befehl = readl(dsim->regs + DSIM_LINK_STATUS1);
 	ret = dsim->ulps.ret_nop ?: dsim->ulps.ret_lesen;
 unlock:
+	/* TE-Pin erst nach den Testbefehlen wieder an: TE-an sperrt Befehle bis zum ersten Bild */
+	if (ulps_probe_te_aus) {
+		scoped_guard(mutex, &dsim->cmd_lock)
+			gs101_dsim_te_pins(dsim, true);
+	}
 	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
 
 	scoped_guard(mutex, &dsim->cmd_lock) {

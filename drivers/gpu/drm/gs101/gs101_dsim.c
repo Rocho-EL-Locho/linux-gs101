@@ -119,10 +119,13 @@ struct gs101_dsim {
 	/* Hibernation Schritt 2 (Messhilfe): ULPS-Folgen und Ergebnis der letzten Probe */
 	struct gs101_seq_op ulps_in_ops[GS101_SEQ_MAX_OPS];
 	struct gs101_seq_op ulps_out_ops[GS101_SEQ_MAX_OPS];
+	struct gs101_seq_op ulps_retry_ops[GS101_SEQ_MAX_OPS];
 	int n_ulps_in;
 	int n_ulps_out;
+	int n_ulps_retry;
 	struct dentry *ulps_file;
 	unsigned int ulps_ok, ulps_fehler;
+	unsigned int ulps_wiederholt;	/* Austritte, die erst die Wiederholung schaffte */
 	struct {
 		u32 dphy_vor, dphy_ulps, dphy_nach, link1_nach, link1_befehl;
 		int ret_ein, ret_aus, ret_lesen, ret_nop;
@@ -150,6 +153,27 @@ static int gs101_dsim_run(struct gs101_dsim *dsim, const struct gs101_seq_op *op
 {
 	lockdep_assert_held(&dsim->cmd_lock);
 	return gs101_seq_run(&dsim->seq, ops, n, what, best_effort);
+}
+
+/*
+ * ULPS-Austritt wie _dsim_exit_ulps_locked() (volle Init, dann ULPS-Teil).
+ * Scheitert er, einmal den ULPS-Teil wiederholen (gs101_dsim_ulps_retry_seq:
+ * trifft der Austritt ein TE-Ereignis, übernehmen die Datenlanes die
+ * Anforderung nicht). Aufrufer hält cmd_lock, D-PHY nicht isoliert.
+ */
+static int gs101_dsim_ulps_austritt(struct gs101_dsim *dsim)
+{
+	int ret;
+
+	lockdep_assert_held(&dsim->cmd_lock);
+	ret = gs101_dsim_run(dsim, dsim->ulps_out_ops, dsim->n_ulps_out, "ULPS-Austritt", false);
+	if (!ret)
+		return 0;
+	ret = gs101_dsim_run(dsim, dsim->ulps_retry_ops, dsim->n_ulps_retry,
+			     "ULPS-Austritt (Wiederholung)", false);
+	if (!ret)
+		dsim->ulps_wiederholt++;
+	return ret;
 }
 
 static void gs101_dsim_te_pins(struct gs101_dsim *dsim, bool on)
@@ -211,8 +235,10 @@ static int gs101_dsim_show(struct seq_file *s, void *data)
 	seq_printf(s, "Inits        %u (Fehler %u)\n", dsim->inits, dsim->init_errors);
 	seq_printf(s, "Stopps       %u\n", dsim->stops);
 	seq_printf(s, "Rettungen    %u (in Folge %u)\n", dsim->recoveries, dsim->recover_streak);
-	seq_printf(s, "Abläufe      Init %d, Stopp %d, ULPS-Eintritt %d, ULPS-Austritt %d Schritte\n",
-		   dsim->n_init, dsim->n_stop, dsim->n_ulps_in, dsim->n_ulps_out);
+	seq_printf(s, "Abläufe      Init %d, Stopp %d, ULPS-Eintritt %d, ULPS-Austritt %d (Wiederholung %d) Schritte\n",
+		   dsim->n_init, dsim->n_stop, dsim->n_ulps_in, dsim->n_ulps_out,
+		   dsim->n_ulps_retry);
+	seq_printf(s, "ULPS-Austritt erst mit Wiederholung %u\n", dsim->ulps_wiederholt);
 	if (dsim->ulps_ok || dsim->ulps_fehler)
 		seq_printf(s, "ULPS-Probe   ok %u, Fehler %u; zuletzt DPHY_STATUS vor 0x%08x, im ULPS 0x%08x, nach 0x%08x, LINK_STATUS1 nach Austritt 0x%08x, nach Befehl 0x%08x, Eintritt %d (%lld µs), Austritt %d (%lld µs), NOP %d, Lesen %d (Power-Mode 0x%02x)\n",
 			   dsim->ulps_ok, dsim->ulps_fehler, dsim->ulps.dphy_vor, dsim->ulps.dphy_ulps,
@@ -617,9 +643,7 @@ static int gs101_dsim_ulps_probe(struct gs101_dsim *dsim, unsigned int ms)
 			dsim->phy_isolated = false;
 		t0 = ktime_get();
 		/* isolierte D-PHY nicht anfassen (Review 5c) */
-		dsim->ulps.ret_aus = dsim->phy_isolated ? -EIO :
-			gs101_dsim_run(dsim, dsim->ulps_out_ops, dsim->n_ulps_out,
-				       "ULPS-Austritt", false);
+		dsim->ulps.ret_aus = dsim->phy_isolated ? -EIO : gs101_dsim_ulps_austritt(dsim);
 		dsim->ulps.us_aus = ktime_us_delta(ktime_get(), t0);
 		dsim->ulps.dphy_nach = readl(dsim->regs + DSIM_DPHY_STATUS);
 		dsim->ulps.link1_nach = readl(dsim->regs + DSIM_LINK_STATUS1);
@@ -952,6 +976,10 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "ULPS-Austritt-Ablauf\n");
 	dsim->n_ulps_out = ret;
+	ret = gs101_dsim_ulps_retry_seq(dsim->ulps_retry_ops, ARRAY_SIZE(dsim->ulps_retry_ops));
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "ULPS-Wiederholungs-Ablauf\n");
+	dsim->n_ulps_retry = ret;
 
 	/* Domänen an (Bootloader): Runtime-PM „aktiv“ mit Referenz (Phase 5d.2) */
 	ret = gs101_pd_init(&dsim->pd, dev, false);

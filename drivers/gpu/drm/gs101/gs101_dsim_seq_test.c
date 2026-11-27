@@ -558,6 +558,47 @@ static void gs101_test_ulps_exit_is_init(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, j, ni);
 }
 
+/*
+ * Wiederholung nach gescheitertem Austritt (2026-11-27): aus dem Zustand nach dem
+ * Fehler (Init gelaufen, ULPS angefordert, nur die Taktlane in ULPS) nimmt die Folge
+ * den halben Eintritt zurück, wiederholt den ULPS-Teil und startet. Ihr ULPS-Teil
+ * ist das Ende der Austrittsfolge.
+ */
+static void gs101_test_ulps_retry(struct kunit *test)
+{
+	u32 st = DPHY_STATUS_ULPS_DAT | DPHY_STATUS_ULPS_CLK;
+	u32 req = ESCMODE_TX_ULPS_CLK | ESCMODE_TX_ULPS_DATA;
+	u32 ex = ESCMODE_TX_ULPS_CLK_EXIT | ESCMODE_TX_ULPS_DATA_EXIT;
+	struct gs101_model *m = model_new(test);
+	struct gs101_seq_op *init, *exit, *retry;
+	int ni = seq_build(test, true, true, &init);
+	int nex = ulps_build(test, false, true, &exit);
+	int nr, i, verlassen;
+
+	retry = kunit_kcalloc(test, GS101_SEQ_MAX_OPS, sizeof(*retry), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, retry);
+	nr = gs101_dsim_ulps_retry_seq(retry, GS101_SEQ_MAX_OPS);
+	KUNIT_ASSERT_GT(test, nr, 0);
+
+	/* Zustand nach dem Fehler nachstellen */
+	model_run(test, m, init, ni);
+	m->rg[GS101_RG_DSIM][DSIM_ESCMODE / 4] |= req;
+	m->rg[GS101_RG_DSIM][DSIM_DPHY_STATUS / 4] |= DPHY_STATUS_ULPS_CLK;
+	model_run(test, m, retry, nr);
+	KUNIT_EXPECT_EQ(test, m->rg[GS101_RG_DSIM][DSIM_DPHY_STATUS / 4] & st, 0U);
+	KUNIT_EXPECT_EQ(test, m->rg[GS101_RG_DSIM][DSIM_ESCMODE / 4] & (req | ex), 0U);
+	KUNIT_EXPECT_TRUE(test, m->rg[GS101_RG_DSIM][DSIM_CLK_CTRL / 4] & CLK_CTRL_TX_REQUEST_HSCLK);
+
+	/* erst verlassen (Austrittsanforderung vor der ersten neuen ULPS-Anforderung) */
+	verlassen = find_op(retry, nr, GS101_RG_DSIM, GS101_OP_RMW, DSIM_ESCMODE, ex, ex);
+	KUNIT_EXPECT_EQ(test, verlassen, 0);
+	/* ULPS-Teil = Ende der Austrittsfolge */
+	KUNIT_ASSERT_GT(test, nex, nr);
+	for (i = 5; i < nr; i++)
+		KUNIT_EXPECT_EQ_MSG(test, memcmp(&retry[i], &exit[nex - nr + i], sizeof(*retry)), 0,
+				    "Wiederholung Schritt %d", i);
+}
+
 /* zu kleiner Puffer: Fehler statt Überlauf */
 static void gs101_test_overflow(struct kunit *test)
 {
@@ -583,6 +624,7 @@ static struct kunit_case gs101_dsim_seq_cases[] = {
 	KUNIT_CASE(gs101_test_ulps_enter),
 	KUNIT_CASE(gs101_test_ulps_exit),
 	KUNIT_CASE(gs101_test_ulps_exit_is_init),
+	KUNIT_CASE(gs101_test_ulps_retry),
 	KUNIT_CASE(gs101_test_overflow),
 	{ }
 };

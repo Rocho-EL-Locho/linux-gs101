@@ -337,6 +337,26 @@ int gs101_dsim_ulps_enter_seq(struct gs101_seq_op *ops, size_t max)
  * Twakeup, Code 100 µs), beide Anforderungen löschen, dsim_reg_start().
  * Die PMU-Isolation schaltet der Treiber vorher selbst aus.
  */
+/* ULPS verlassen und abwarten, 100 µs, beide Anforderungen löschen (dsim_reg_set_smddi_ulps) */
+static void seq_ulps_verlassen(struct gs101_seq *s)
+{
+	seq_ulps_exit_request(s, true);
+	seq_poll(s, GS101_RG_DSIM, DSIM_DPHY_STATUS,
+		 DPHY_STATUS_ULPS_DAT | DPHY_STATUS_ULPS_CLK, 0);
+	seq_delay(s, 100);
+	seq_ulps_request(s, false);
+	seq_ulps_exit_request(s, false);
+}
+
+/* ULPS-Teil des Austritts für eine Samsung-DDI: anfordern, abwarten, verlassen, Start */
+static void seq_ulps_wecken(struct gs101_seq *s)
+{
+	seq_ulps_request(s, true);
+	seq_ulps_wait_enter(s);
+	seq_ulps_verlassen(s);
+	seq_start(s);
+}
+
 int gs101_dsim_ulps_exit_seq(bool sysreg, struct gs101_seq_op *ops, size_t max)
 {
 	struct gs101_seq s = { .ops = ops, .max = max };
@@ -344,15 +364,26 @@ int gs101_dsim_ulps_exit_seq(bool sysreg, struct gs101_seq_op *ops, size_t max)
 
 	if (ret)
 		return ret;
-	seq_ulps_request(&s, true);
-	seq_ulps_wait_enter(&s);
-	seq_ulps_exit_request(&s, true);
-	seq_poll(&s, GS101_RG_DSIM, DSIM_DPHY_STATUS,
-		 DPHY_STATUS_ULPS_DAT | DPHY_STATUS_ULPS_CLK, 0);
-	seq_delay(&s, 100);
-	seq_ulps_request(&s, false);
-	seq_ulps_exit_request(&s, false);
-	seq_start(&s);
+	seq_ulps_wecken(&s);
+	return seq_end(&s);
+}
+
+/*
+ * Wiederholung nach einem gescheiterten ULPS-Austritt (Abweichung von der
+ * CAL, 2026-11-27): Trifft der Austritt ein TE-Ereignis, geht nur die
+ * Taktlane in ULPS, die Datenlanes übernehmen die Anforderung nicht
+ * (DPHY_STATUS 0x20f; mit abgeschaltetem TE-Pin 0 von 200, sonst ~4 %).
+ * Android trifft das kaum, seine Austritte kommen aus Commits am Vsync.
+ * Erst den halben Eintritt zurücknehmen (Taktlane verlässt ULPS,
+ * Anforderungen gelöscht), dann den ULPS-Teil einmal wiederholen – rund
+ * 1 ms später ist das TE-Ereignis vorbei. Die Init bleibt stehen.
+ */
+int gs101_dsim_ulps_retry_seq(struct gs101_seq_op *ops, size_t max)
+{
+	struct gs101_seq s = { .ops = ops, .max = max };
+
+	seq_ulps_verlassen(&s);
+	seq_ulps_wecken(&s);
 	return seq_end(&s);
 }
 

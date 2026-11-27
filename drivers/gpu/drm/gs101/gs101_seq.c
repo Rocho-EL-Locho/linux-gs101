@@ -70,10 +70,22 @@ int gs101_seq_run(struct gs101_seq_ctx *ctx, const struct gs101_seq_op *ops,
 		}
 		if (!err)
 			continue;
-		if (__ratelimit(&ctx->rs))
-			dev_err(ctx->dev,
-				"%s: Schritt %d (Bereich %u +0x%04x Maske 0x%08x Wert 0x%08x) fehlgeschlagen: %d\n",
-				what, i, op->region, op->off, op->mask, op->val, err);
+		/*
+		 * Bei einem Warteschritt den zuletzt gelesenen Wert mitmelden: Er
+		 * zeigt, welche Bits fehlen (z. B. welche D-PHY-Lane nicht in ULPS
+		 * ging, Hibernation-Plan Schritt 2).
+		 */
+		if (__ratelimit(&ctx->rs)) {
+			if (err == -ETIMEDOUT && (op->kind == GS101_OP_POLL ||
+						  op->kind == GS101_OP_POLL_FRAME))
+				dev_err(ctx->dev,
+					"%s: Schritt %d (Bereich %u +0x%04x Maske 0x%08x Wert 0x%08x) fehlgeschlagen: %d, zuletzt gelesen 0x%08x\n",
+					what, i, op->region, op->off, op->mask, op->val, err, v);
+			else
+				dev_err(ctx->dev,
+					"%s: Schritt %d (Bereich %u +0x%04x Maske 0x%08x Wert 0x%08x) fehlgeschlagen: %d\n",
+					what, i, op->region, op->off, op->mask, op->val, err);
+		}
 		if (!ret)
 			ret = err;
 		if (!best_effort || err == -EINVAL)

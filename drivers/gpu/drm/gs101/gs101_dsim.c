@@ -661,6 +661,12 @@ static int gs101_dsim_runtime_suspend(struct device *dev)
 		dev_warn(dsim->dev, "ULPS-Eintritt: D-PHY isoliert, Ablauf übersprungen\n");
 		dsim->rpm_err++;
 	} else {
+		/*
+		 * TE fernhalten bis nach dem Start beim Austritt (Abweichung von
+		 * Android, siehe gs101_dsim_ulps_probe): ein TE-Ereignis in der
+		 * Neueinrichtung sperrt den DSIM (CMD_LOCK) bis zum nächsten Bild.
+		 */
+		gs101_dsim_te_pins(dsim, false);
 		/* wie dsim_reg_stop_and_enter_ulps(): die CAL läuft auch nach einem Fehler weiter */
 		ret = gs101_dsim_run(dsim, dsim->ulps_in_ops, dsim->n_ulps_in,
 				     "ULPS-Eintritt", true);
@@ -692,6 +698,8 @@ static int gs101_dsim_runtime_resume(struct device *dev)
 				     "ULPS-Austritt", false);
 	}
 	dsim->rpm_ulps_out++;
+	/* nach dem Start stört TE nicht mehr; nach einem Fehler setzt die Rettung ihn ohnehin */
+	gs101_dsim_te_pins(dsim, true);
 	if (ret) {
 		/*
 		 * wie eine gescheiterte Init: Zustand „fehler“, Rettung (Aus/An)

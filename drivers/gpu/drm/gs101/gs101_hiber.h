@@ -51,6 +51,7 @@ struct gs101_hiber {
 int gs101_hiber_init(struct gs101_hiber *h, struct device *dev,
 		     const enum gs101_decon_state *decon_state);
 void gs101_hiber_start(struct gs101_hiber *h);
+bool gs101_hiber_switch_on(void);
 void gs101_hiber_stop(struct gs101_hiber *h);
 
 int gs101_hiber_block(struct gs101_hiber *h);

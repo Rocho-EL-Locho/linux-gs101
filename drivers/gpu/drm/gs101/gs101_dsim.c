@@ -847,6 +847,13 @@ static ssize_t gs101_dsim_ulps_write(struct file *file, const char __user *ubuf,
 		return ret;
 	if (!ms || ms > 60000)
 		return -EINVAL;
+	/*
+	 * Nicht neben der Hibernation: Der Tail eines Eintritts-Commits läuft ohne
+	 * Modeset-Sperren; die Probe könnte den DECON noch für gehalten halten,
+	 * während der Tail ihn abschaltet (Durchsicht Schritt 5, Wettlauf 3).
+	 */
+	if (gs101_hiber_switch_on())
+		return -EBUSY;
 	ret = gs101_dsim_ulps_probe(dsim, ms);
 	return ret ?: len;
 }

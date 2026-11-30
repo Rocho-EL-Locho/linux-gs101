@@ -56,6 +56,12 @@
 static bool gs101_hiber_param;
 static struct gs101_hiber *gs101_hiber_inst;
 
+/* Schalter gs101_drm.hibernation gesetzt? (Messhilfe ulps-probe sperrt sich dann) */
+bool gs101_hiber_switch_on(void)
+{
+	return READ_ONCE(gs101_hiber_param);
+}
+
 static bool gs101_hiber_enabled(struct gs101_hiber *h)
 {
 	/*

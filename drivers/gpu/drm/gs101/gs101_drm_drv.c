@@ -218,6 +218,31 @@ static const struct drm_driver gs101_drm_driver = {
  * Hibernation (Schritt 4): Ein- und Austritt bestehen aus dem Ab- und
  * Einschalten der Ausgänge; deren Dauer geht an die Steuerung (debugfs).
  */
+/*
+ * Hibernation: drm_atomic_helper_update_legacy_modeset_state() (aus
+ * modeset_disables) leitet den Legacy-DPMS-Wert aus crtc_state->active ab und
+ * meldet in der Hibernation (active = 0, self_refresh_active = 1) „Off“, obwohl
+ * das Panel sein Bild weiter zeigt. Bewusste Abweichung: Der Wert bleibt „On“,
+ * denn er ist der einzige Display-Zustand, den Userspace ohne Compositor lesen
+ * kann (sysfs „dpms“; der Einschlafdienst schliefe sonst bei stehendem Bild
+ * ein). Android liest ihn nicht, daher dort ohne Folgen.
+ */
+static void gs101_drm_hiber_legacy_dpms(struct drm_atomic_commit *state)
+{
+	struct drm_connector_state *new_conn_state;
+	struct drm_connector *connector;
+	struct drm_crtc_state *crtc_state;
+	int i;
+
+	for_each_new_connector_in_state(state, connector, new_conn_state, i) {
+		if (!new_conn_state->crtc)
+			continue;
+		crtc_state = drm_atomic_get_new_crtc_state(state, new_conn_state->crtc);
+		if (crtc_state && crtc_state->self_refresh_active)
+			connector->dpms = DRM_MODE_DPMS_ON;
+	}
+}
+
 static void gs101_drm_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *drm = state->dev;
@@ -228,6 +253,7 @@ static void gs101_drm_commit_tail(struct drm_atomic_commit *state)
 
 	t0 = ktime_get();
 	drm_atomic_helper_commit_modeset_disables(drm, state);
+	gs101_drm_hiber_legacy_dpms(state);
 	drm_atomic_helper_commit_modeset_enables(drm, state);
 	t1 = ktime_get();
 	for_each_oldnew_crtc_in_state(state, crtc, old_cs, new_cs, i)

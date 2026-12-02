@@ -1708,11 +1708,18 @@ static void exynos_ufs_post_hibern8(struct ufs_hba *hba, enum uic_cmd_dme cmd)
 
 	if (cmd == UIC_CMD_DME_HIBER_ENTER) {
 		ufs->entry_hibern8_t = ktime_get();
+		/*
+		 * Lokal (Pixel 6, S.2.3): erst die PHY-Werte für Hibern8 (PLL und
+		 * Treiber aus), dann die Takte stoppen – wie Androids
+		 * exynos_ufs_hibern8_notify (ufs_cal_post_h8_enter vor
+		 * exynos_ufs_gate_clk). Umgekehrt stoppt REFCLK_STOP den
+		 * Referenztakt der PHY, bevor sie die Abschaltung übernimmt.
+		 */
+		phy_notify_state(ufs->phy, phystate);
+
 		exynos_ufs_gate_clks(ufs);
 		if (ufs->opts & EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL)
 			exynos_ufs_enable_auto_ctrl_hcc(ufs);
-
-		phy_notify_state(ufs->phy, phystate);
 	}
 }
 

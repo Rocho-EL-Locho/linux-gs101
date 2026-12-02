@@ -74,6 +74,17 @@
 #define UNIPRO_PCLK_CTRL_EN	BIT(6)
 #define UNIPRO_MCLK_CTRL_EN	BIT(5)
 #define HCI_CORECLK_CTRL_EN	BIT(4)
+/*
+ * Lokal (Pixel 6, S.2.3): weitere Freigaben aus Androids ufs-vs-regs.h
+ * (HCI_FORCE_HCS). Ohne REFCLKOUT_STOP_EN bleibt REFCLKOUT_STOP in
+ * HCI_CLKSTOP_CTRL wirkungslos und der Referenztakt zum UFS-Chip läuft in
+ * Hibern8 weiter. UFSP_DRCG_EN = dynamisches Takt-Gating des UFSP (FMP).
+ * MPHY_APBCLK_STOP_EN (Bit 10) setzt Android auch, nimmt es aber um jeden
+ * PHY-Zugriff herum zurück (ufs_call_cal); der Mainline-PHY-Treiber greift
+ * ohne dieses Wissen auf die PHY zu, deshalb bewusst nicht übernommen.
+ */
+#define REFCLKOUT_STOP_EN	BIT(11)
+#define UFSP_DRCG_EN		BIT(8)
 #define CLK_CTRL_EN_MASK	(REFCLK_CTRL_EN |\
 				 UNIPRO_PCLK_CTRL_EN |\
 				 UNIPRO_MCLK_CTRL_EN)
@@ -542,13 +553,18 @@ static void exynos_ufs_ctrl_clkstop(struct exynos_ufs *ufs, bool en)
 {
 	u32 ctrl = hci_readl(ufs, HCI_CLKSTOP_CTRL);
 	u32 misc = hci_readl(ufs, HCI_MISC);
+	u32 mask = CLK_CTRL_EN_MASK;
+
+	/* Lokal (Pixel 6): Referenztakt zum UFS-Chip in Hibern8 aus wie Android */
+	if (ufs->opts & EXYNOS_UFS_OPT_ANDROID_CLKSTOP_EN)
+		mask |= REFCLKOUT_STOP_EN;
 
 	if (en) {
-		hci_writel(ufs, misc | CLK_CTRL_EN_MASK, HCI_MISC);
+		hci_writel(ufs, misc | mask, HCI_MISC);
 		hci_writel(ufs, ctrl | CLK_STOP_MASK, HCI_CLKSTOP_CTRL);
 	} else {
 		hci_writel(ufs, ctrl & ~CLK_STOP_MASK, HCI_CLKSTOP_CTRL);
-		hci_writel(ufs, misc & ~CLK_CTRL_EN_MASK, HCI_MISC);
+		hci_writel(ufs, misc & ~mask, HCI_MISC);
 	}
 }
 
@@ -1830,6 +1846,17 @@ static void exynos_ufs_hibern8_notify(struct ufs_hba *hba,
 	}
 }
 
+/*
+ * Lokal (Pixel 6, S.2.3): Android setzt nach jedem Host-Reset die
+ * Takt-Stopp-Freigaben in HCI_FORCE_HCS (exynos_ufs_hce_enable_notify,
+ * POST_CHANGE: exynos_ufs_ctrl_clk); UFSP_DRCG_EN bleibt dort dauerhaft an.
+ */
+static int gs101_ufs_post_hce_enable(struct exynos_ufs *ufs)
+{
+	hci_writel(ufs, hci_readl(ufs, HCI_MISC) | UFSP_DRCG_EN, HCI_MISC);
+	return 0;
+}
+
 static int gs101_ufs_suspend(struct exynos_ufs *ufs)
 {
 	hci_writel(ufs, 0 << 0, HCI_GPIO_OUT);
@@ -2345,9 +2372,11 @@ static const struct exynos_ufs_drv_data gs101_ufs_drvs = {
 				  UFSHCD_QUIRK_SKIP_DEF_UNIPRO_TIMEOUT_SETTING,
 	.opts			= EXYNOS_UFS_OPT_SKIP_CONFIG_PHY_ATTR |
 				  EXYNOS_UFS_OPT_UFSPR_SECURE |
-				  EXYNOS_UFS_OPT_TIMER_TICK_SELECT,
+				  EXYNOS_UFS_OPT_TIMER_TICK_SELECT |
+				  EXYNOS_UFS_OPT_ANDROID_CLKSTOP_EN,
 	.iocc_mask		= UFS_GS101_SHARABLE,
 	.drv_init		= gs101_ufs_drv_init,
+	.post_hce_enable	= gs101_ufs_post_hce_enable,
 	.pre_link		= gs101_ufs_pre_link,
 	.post_link		= gs101_ufs_post_link,
 	.pre_pwr_change		= gs101_ufs_pre_pwr_change,

@@ -28,6 +28,8 @@
 #include <linux/regmap.h>
 #include <linux/delay.h>
 #include <linux/math64.h>
+#include <linux/suspend.h>
+#include <linux/syscore_ops.h>
 
 #define S3C2410_WTCON		0x00
 #define S3C2410_WTDAT		0x04
@@ -206,6 +208,11 @@ struct s3c2410_wdt {
 	const struct s3c2410_wdt_variant *drv_data;
 	struct regmap *pmureg;
 	u32 max_cnt;
+	/* gs101 (lokal): Schlafpfad wie Android, siehe s3c2410wdt_schlaf_wie_android() */
+	bool			schlaf_android;
+	bool			im_schlaf;
+	struct syscore		syscore;
+	struct notifier_block	pm_nb;
 };
 
 static const struct s3c2410_wdt_variant drv_data_s3c6410 = {
@@ -748,6 +755,108 @@ static void s3c2410wdt_wdt_disable_action(void *data)
 	s3c2410wdt_enable(data, false);
 }
 
+/*
+ * gs101 (lokal, Pixel 6, S.2.3 – nicht für upstream): Schlafpfad des Watchdogs
+ * wie Androids s3c2410_wdt.c (gs-Kernel, Watchdog des kleinen Clusters, dort
+ * s3c2410wdt_pm_notifier, s3c2410wdt_dev_suspend/-resume für LITTLE_CLUSTER und
+ * s3c2410wdt_syscore_suspend/-resume):
+ *  - PM_SUSPEND_PREPARE frischt ihn auf,
+ *  - die Geräte-Callbacks lassen ihn laufen,
+ *  - syscore_suspend frischt ihn als Letztes auf und sichert WTCON/WTDAT;
+ *    er zählt weiter, bis die Firmware im SYS_SLEEP den Block MISC abschaltet,
+ *  - syscore_resume stellt ihn nach exit_sleep sofort neu (anhalten, Interrupt
+ *    löschen, WTDAT/WTCNT/WTCON zurück, PMU-Freigaben).
+ * Ein Hänger irgendwo im Schlaf- oder Aufwachpfad endet so wie bei Android im
+ * Watchdog-Neustart. Mainline schaltet ihn schon im Geräte-Suspend ab und erst
+ * im Geräte-Resume wieder an; dazwischen (späte Gerätephasen, syscore,
+ * Firmware, frühes Aufwachen) fing nichts einen Hänger (Alltagslauf r285,
+ * 02.12.2026: über 17 h kein Rückweg).
+ * Bewusste Abweichung: Bei s2idle (Android nutzt es nicht) bleibt es beim
+ * Mainline-Ablauf, denn dort läuft der SoC weiter und der Watchdog löste im
+ * Leerlauf aus. Windowed-Watchdog (WTMINCNT) und Mehrstufen-Watchdog des
+ * großen Clusters nutzt Mainline nicht; entfallen.
+ */
+static bool s3c2410wdt_schlaf_wie_android(struct s3c2410_wdt *wdt)
+{
+	return wdt->schlaf_android &&
+	       pm_suspend_target_state != PM_SUSPEND_TO_IDLE;
+}
+
+static int s3c2410wdt_pm_notifier(struct notifier_block *nb,
+				  unsigned long ereignis, void *v)
+{
+	struct s3c2410_wdt *wdt = container_of(nb, struct s3c2410_wdt, pm_nb);
+
+	if (ereignis == PM_SUSPEND_PREPARE)
+		s3c2410wdt_keepalive(&wdt->wdt_device);
+
+	return NOTIFY_OK;
+}
+
+static int s3c2410wdt_syscore_suspend(void *data)
+{
+	struct s3c2410_wdt *wdt = data;
+
+	if (!wdt->im_schlaf)
+		return 0;
+
+	s3c2410wdt_keepalive(&wdt->wdt_device);
+	wdt->wtcon_save = readl(wdt->reg_base + S3C2410_WTCON);
+	wdt->wtdat_save = readl(wdt->reg_base + S3C2410_WTDAT);
+
+	return 0;
+}
+
+static void s3c2410wdt_syscore_resume(void *data)
+{
+	struct s3c2410_wdt *wdt = data;
+	unsigned long flags;
+
+	if (!wdt->im_schlaf)
+		return;
+
+	spin_lock_irqsave(&wdt->lock, flags);
+	__s3c2410wdt_stop(wdt);
+	if (wdt->drv_data->quirks & QUIRK_HAS_WTCLRINT_REG)
+		writel(0x1, wdt->reg_base + S3C2410_WTCLRINT);
+	writel(wdt->wtdat_save, wdt->reg_base + S3C2410_WTDAT);
+	writel(wdt->wtdat_save, wdt->reg_base + S3C2410_WTCNT); /* Reset count */
+	writel(wdt->wtcon_save, wdt->reg_base + S3C2410_WTCON);
+	spin_unlock_irqrestore(&wdt->lock, flags);
+
+	s3c2410wdt_enable(wdt, true);
+	dev_info(wdt->dev, "watchdog %sabled (syscore wie Android)\n",
+		 (wdt->wtcon_save & S3C2410_WTCON_ENABLE) ? "en" : "dis");
+}
+
+static const struct syscore_ops s3c2410wdt_syscore_ops = {
+	.suspend = s3c2410wdt_syscore_suspend,
+	.resume = s3c2410wdt_syscore_resume,
+};
+
+static void s3c2410wdt_schlaf_abmelden(void *data)
+{
+	struct s3c2410_wdt *wdt = data;
+
+	unregister_pm_notifier(&wdt->pm_nb);
+	unregister_syscore(&wdt->syscore);
+}
+
+static int s3c2410wdt_schlaf_anmelden(struct s3c2410_wdt *wdt)
+{
+	if (wdt->drv_data != &drv_data_gs101_cl0 || !IS_ENABLED(CONFIG_PM_SLEEP))
+		return 0;
+
+	wdt->schlaf_android = true;
+	wdt->syscore.ops = &s3c2410wdt_syscore_ops;
+	wdt->syscore.data = wdt;
+	register_syscore(&wdt->syscore);
+	wdt->pm_nb.notifier_call = s3c2410wdt_pm_notifier;
+	register_pm_notifier(&wdt->pm_nb);
+
+	return devm_add_action_or_reset(wdt->dev, s3c2410wdt_schlaf_abmelden, wdt);
+}
+
 static int s3c2410wdt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -863,6 +972,10 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = s3c2410wdt_schlaf_anmelden(wdt);
+	if (ret)
+		return ret;
+
 	platform_set_drvdata(pdev, wdt);
 
 	/* print out a statement of readiness */
@@ -890,6 +1003,11 @@ static int s3c2410wdt_suspend(struct device *dev)
 	int ret;
 	struct s3c2410_wdt *wdt = dev_get_drvdata(dev);
 
+	/* gs101 wie Android: läuft weiter, syscore übernimmt (s.o.) */
+	wdt->im_schlaf = s3c2410wdt_schlaf_wie_android(wdt);
+	if (wdt->im_schlaf)
+		return 0;
+
 	/* Save watchdog state, and turn it off. */
 	wdt->wtcon_save = readl(wdt->reg_base + S3C2410_WTCON);
 	wdt->wtdat_save = readl(wdt->reg_base + S3C2410_WTDAT);
@@ -908,6 +1026,12 @@ static int s3c2410wdt_resume(struct device *dev)
 {
 	int ret;
 	struct s3c2410_wdt *wdt = dev_get_drvdata(dev);
+
+	/* gs101 wie Android: syscore_resume hat ihn schon neu gestellt */
+	if (wdt->im_schlaf) {
+		wdt->im_schlaf = false;
+		return 0;
+	}
 
 	/* Restore watchdog state. */
 	writel(wdt->wtdat_save, wdt->reg_base + S3C2410_WTDAT);

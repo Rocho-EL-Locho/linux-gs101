@@ -60,6 +60,15 @@
 
 &cont_splash_mem {
 	reg = <0x0 0xfac00000 (1080 * 2400 * 4)>;
+	/*
+	 * Lokal (5e.3 Schritt 4): Das Bootbild liest der DMA der DPU physisch
+	 * bei 0xfac00000, bis gs101-drm das erste eigene Bild setzt. Für den
+	 * DECON als Kunden der SysMMU ist der Bereich darum 1:1 abzubilden
+	 * (IOMMU_RESV_DIRECT, Androids Gegenstück: samsung,iommu-identity-map);
+	 * wirksam wird das erst mit einer Übersetzungsdomäne (Schritt 5).
+	 * Adresse und Größe in den Zellen des Busses des Kunden (soc: 1/1).
+	 */
+	iommu-addresses = <&decon0 0xfac00000 (1080 * 2400 * 4)>;
 
 	status = "okay";
 };
@@ -106,6 +115,8 @@
 };
 
 &decon0 {
+	/* 5e.3 Schritt 4: Bootbild 1:1 hinter der SysMMU (iommu-addresses oben) */
+	memory-region = <&cont_splash_mem>;
 	status = "okay";
 };
 
@@ -113,7 +124,10 @@
 	status = "okay";
 };
 
-/* 5e.3 Schritt 1: Notschalter = status "disabled" */
+/*
+ * 5e.3: Notschalter = status "disabled" an allen dreien – der DECON hat dann
+ * keine SysMMU (DMA wie bis r291), der Treiber bindet nicht.
+ */
 &sysmmu_dpu0 {
 	status = "okay";
 };

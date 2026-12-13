@@ -25,10 +25,14 @@
  *   samsung_iommu.durchlass=1    Kunden bekommen die Identitätsdomäne
  *                                (Vorgabe bis zum Abschluss von 5e.3)
  *   samsung_iommu.fehler_panik=1 Panik bei einem Seitenfehler wie Android
- *   samsung_iommu.lesen=0        debugfs „lesen“ fasst die Hardware nicht an
+ *   samsung_iommu.lesen=0        debugfs „lesen“ und die CTRL-Diagnose im
+ *                                Resume fassen die Hardware nicht an
  *
  * debugfs (root) samsung-iommu/<Gerät>/:
- *   status  Kennwerte, Zustand und Zähler, ohne Hardwarezugriff
+ *   status  Kennwerte, Zustand und Zähler, ohne Hardwarezugriff; darunter
+ *           „CTRL nach Resume“: jedes Resume liest MMU_CTRL einmal und
+ *           vergleicht mit dem Reset-Wert 0x24 (Diagnose ab Schritt 4, mit
+ *           samsung_iommu.lesen=0 abgeschaltet)
  *   lesen   echo version|capa1|ctrl|cfg liest genau ein Register bei
  *           eingeschalteter Energiedomäne; die Zeile „lese …“ erscheint
  *           vor dem Zugriff im Kernel-Protokoll
@@ -108,10 +112,11 @@ module_param_named(fehler_panik, samsung_iommu_fehler_panik, bool, 0644);
 MODULE_PARM_DESC(fehler_panik,
 		 "Panik bei einem Seitenfehler wie Android (Vorgabe 0: löschen, zählen)");
 
-/* Notschalter: 0 = debugfs „lesen“ fasst die Hardware nicht an */
+/* Notschalter: 0 = debugfs „lesen“ und CTRL-Diagnose fassen die Hardware nicht an */
 static bool lesen = true;
 module_param(lesen, bool, 0644);
-MODULE_PARM_DESC(lesen, "Registerlesen über debugfs erlauben (Vorgabe 1)");
+MODULE_PARM_DESC(lesen,
+		 "Registerlesen über debugfs und CTRL-Diagnose im Resume erlauben (Vorgabe 1)");
 
 static const unsigned int sysmmu_reg_set[MAX_SET_IDX][MAX_REG_IDX] = {
 	/* Default without VM */
@@ -1369,6 +1374,12 @@ static int sysmmu_status_show(struct seq_file *s, void *unused)
 	seq_printf(s, "Suspend: %u\n", data->n_suspend);
 	seq_printf(s, "Einschaltfolgen: %u\n", data->n_enable);
 	seq_printf(s, "Abschaltfolgen: %u\n", data->n_disable);
+	seq_printf(s, "CTRL nach Resume: gleich %u, abweichend %u (Reset 0x%02x, zuletzt 0x%08x",
+		   data->n_ctrl_gleich, data->n_ctrl_abweichend, MMU_CTRL_RESET,
+		   data->ctrl_resume);
+	if (data->n_ctrl_abweichend)
+		seq_printf(s, ", zuletzt abweichend 0x%08x", data->ctrl_abweichend);
+	seq_puts(s, ")\n");
 	seq_printf(s, "Fehler: %u\n", data->n_fehler);
 	seq_printf(s, "unerwartete Interrupts: %u%s\n", data->n_irq_unerwartet,
 		   data->irq_gesperrt ? " (Leitung gesperrt)" : "");
@@ -1518,10 +1529,42 @@ static int __maybe_unused samsung_sysmmu_runtime_suspend(struct device *sysmmu)
 	return 0;
 }
 
+/*
+ * Diagnose (5e.3 Schritt 4), nur im Port: Im Resume – Energiedomäne und
+ * Takt sind an – MMU_CTRL einmal lesen und mit dem Reset-Wert vergleichen.
+ * Belegt ohne Schreibzugriff, dass die SysMMU nach jedem Einschalten der
+ * Domäne im Durchlass steht, und dass die Kette Kunde → Gerätelink → Resume
+ * läuft. Mit angebundener Übersetzungsdomäne ist „abweichend“ (0x25) nach
+ * einem Suspend ohne Aus der Domäne der erwartete Wert, weil Androids
+ * Abschaltfolge ohne Blockmodus das An-Bit stehen lässt. Gelesen wird vor
+ * der Einschaltfolge; __sysmmu_enable() liest CTRL danach selbst.
+ * Rückgabe: true, wenn im Durchlass ein anderer Wert als der Reset-Wert
+ * gelesen wurde.
+ */
+static bool sysmmu_pruefe_ctrl(struct sysmmu_drvdata *drvdata)
+{
+	u32 ctrl;
+
+	if (!lesen)
+		return false;
+
+	ctrl = readl_relaxed(drvdata->sfrbase + REG_MMU_CTRL);
+	drvdata->ctrl_resume = ctrl;
+	if (ctrl == MMU_CTRL_RESET) {
+		drvdata->n_ctrl_gleich++;
+		return false;
+	}
+	drvdata->n_ctrl_abweichend++;
+	drvdata->ctrl_abweichend = ctrl;
+
+	return drvdata->attached_count[0] == 0;
+}
+
 static int __maybe_unused samsung_sysmmu_runtime_resume(struct device *sysmmu)
 {
 	unsigned long flags;
 	struct sysmmu_drvdata *drvdata = dev_get_drvdata(sysmmu);
+	bool abweichend;
 	int ret;
 
 	/* Nur im Port: Takt „gate“, siehe Probe */
@@ -1534,11 +1577,17 @@ static int __maybe_unused samsung_sysmmu_runtime_resume(struct device *sysmmu)
 	spin_lock_irqsave(&drvdata->lock, flags);
 	drvdata->rpm_resume = true;
 	drvdata->n_resume++;
+	abweichend = sysmmu_pruefe_ctrl(drvdata);
 	if (drvdata->attached_count[0] > 0) {
 		__sysmmu_enable(drvdata);
 		drvdata->n_enable++;
 	}
 	spin_unlock_irqrestore(&drvdata->lock, flags);
+
+	if (abweichend)
+		dev_warn_ratelimited(sysmmu,
+				     "Durchlass, aber CTRL 0x%08x statt 0x%02x nach dem Resume\n",
+				     drvdata->ctrl_abweichend, MMU_CTRL_RESET);
 
 	return 0;
 }

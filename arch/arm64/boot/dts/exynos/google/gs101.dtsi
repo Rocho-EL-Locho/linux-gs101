@@ -2784,8 +2784,9 @@
 		/*
 		 * Lokal (5e.3 Schritt 2): SysMMU der Anzeige, Adressen, IRQ,
 		 * Domäne, QoS und TLB-Eigenschaften wie Androids
-		 * gs101-sysmmu.dtsi. Noch ohne Kunden (kein „iommus“ am DECON):
-		 * der Treiber schreibt kein Register. Weggelassen: Secure-IRQ,
+		 * gs101-sysmmu.dtsi. Kunde ist ab Schritt 4 der DECON („iommus“
+		 * an decon0); im Durchlass (Vorgabe) schreibt der Treiber
+		 * weiterhin kein Register. Weggelassen: Secure-IRQ,
 		 * sysmmu,secure_base, panic-action. Android hat am Knoten keinen
 		 * Takt (Q-Kanal); hier das Gatter der Stufe 1 unter Androids
 		 * Namen „gate“, damit CMU_DPU beim Zugriff sicher läuft.
@@ -2904,6 +2905,15 @@
 				 <&cmu_dpu CLK_GOUT_DPU_DPUF_ACLK_DPP>;
 			clock-names = "pclk", "busp", "busd", "aclk_dma", "aclk_dpp";
 			power-domains = <&pd_dpu>;
+			/*
+			 * Lokal (5e.3 Schritt 4): Kunde der DPU-SysMMUs ist
+			 * der DECON, Reihenfolge wie Androids drmdecon0
+			 * (gs101-drm-dpu.dtsi). Ohne samsung,iommu-group
+			 * (ein Kunde, keine Gruppe) und samsung,tzmp (keine
+			 * geschützten Inhalte). Vorgabe des Treibers ist
+			 * Durchlass (samsung_iommu.durchlass=1).
+			 */
+			iommus = <&sysmmu_dpu0>, <&sysmmu_dpu1>, <&sysmmu_dpu2>;
 			status = "disabled";
 		};
 

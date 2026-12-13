@@ -76,6 +76,11 @@ struct sysmmu_drvdata {
 	unsigned int n_disable;	/* Abschaltfolgen (__sysmmu_disable) */
 	unsigned int n_fehler;
 	unsigned int n_irq_unerwartet;
+	/* Diagnose (Schritt 4): CTRL im Resume gegen den Reset-Wert */
+	unsigned int n_ctrl_gleich;
+	unsigned int n_ctrl_abweichend;
+	u32 ctrl_resume;	/* zuletzt im Resume gelesen */
+	u32 ctrl_abweichend;	/* zuletzt abweichend gelesen */
 
 	/* debugfs „lesen“ (Schritt 1) */
 	struct mutex lesen_lock;	/* ein Lesebefehl zur Zeit */
@@ -235,6 +240,12 @@ static inline sysmmu_pte_t *section_entry(sysmmu_pte_t *pgtable,
 #define CTRL_MMU_BLOCK			BIT(1)
 #define CTRL_INT_ENABLE			BIT(2)
 #define CTRL_FAULT_STALL_MODE		BIT(3)
+
+/*
+ * Im Port: MMU_CTRL nach Reset bzw. nach jedem Einschalten der
+ * Energiedomäne, am Gerät gelesen (DPU0–2, Schritt 1). An-Bit 0 = Durchlass.
+ */
+#define MMU_CTRL_RESET			0x24
 
 #define CFG_MASK_GLOBAL			0x00000F80 /* Bit 11, 10-7 */
 #define CFG_MASK_VM			0xB00F1004 /* Bit 31, 29, 28, 19-16, 12, 2 */

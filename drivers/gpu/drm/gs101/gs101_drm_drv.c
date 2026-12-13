@@ -77,7 +77,18 @@ int gs101_pd_init(struct gs101_pd *pd, struct device *dev, bool clocks)
 		if (ret)
 			return dev_err_probe(dev, ret, "cmu_dpu-Takte\n");
 	}
-	pm_runtime_set_active(dev);
+	/*
+	 * 5e.3 Schritt 4: „aktiv“ setzen weckt die Lieferanten des Geräts –
+	 * beim DECON die drei SysMMUs der DPU (Gerätelinks mit
+	 * DL_FLAG_PM_RUNTIME). Scheitert das, bliebe das Gerät „suspended“,
+	 * während der Treiber es für aktiv hielte: dann lieber kein Probe
+	 * (simpledrm bleibt).
+	 */
+	ret = pm_runtime_set_active(dev);
+	if (ret) {
+		clk_bulk_disable_unprepare(pd->nclks, pd->clks);
+		return dev_err_probe(dev, ret, "Runtime-PM aktiv setzen (Lieferanten)\n");
+	}
 	pm_runtime_get_noresume(dev);
 	pd->held = true;
 	/* vor devm_pm_runtime_enable anmelden: devm gibt in umgekehrter Reihenfolge frei */

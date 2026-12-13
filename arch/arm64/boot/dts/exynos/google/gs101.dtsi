@@ -12,6 +12,7 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/soc/samsung,exynos-usi.h>
+#include <dt-bindings/soc/samsung,sysmmu-v8.h>
 
 / {
 	compatible = "google,gs101";
@@ -2781,17 +2782,28 @@
 		};
 
 		/*
-		 * Lokal (5e.3 Schritt 1): SysMMU der Anzeige, Adressen, IRQ und
-		 * Domäne wie Androids gs101-sysmmu.dtsi. Noch ohne Kunden (kein
-		 * „iommus“), der Treiber liest nur auf Befehl. Android hat am
-		 * Knoten keinen Takt (Q-Kanal); hier das Gatter der Stufe 1 unter
-		 * Androids Namen „gate“, damit CMU_DPU beim Zugriff sicher läuft.
+		 * Lokal (5e.3 Schritt 2): SysMMU der Anzeige, Adressen, IRQ,
+		 * Domäne, QoS und TLB-Eigenschaften wie Androids
+		 * gs101-sysmmu.dtsi. Noch ohne Kunden (kein „iommus“ am DECON):
+		 * der Treiber schreibt kein Register. Weggelassen: Secure-IRQ,
+		 * sysmmu,secure_base, panic-action. Android hat am Knoten keinen
+		 * Takt (Q-Kanal); hier das Gatter der Stufe 1 unter Androids
+		 * Namen „gate“, damit CMU_DPU beim Zugriff sicher läuft.
 		 */
 		sysmmu_dpu0: sysmmu@1c100000 {
 			compatible = "samsung,sysmmu-v8";
 			reg = <0x1c100000 0x10000>;
 			interrupts = <GIC_SPI 370 IRQ_TYPE_LEVEL_HIGH 0>;
 			port-name = "DPU L0/L1";
+			qos = <15>;
+			#iommu-cells = <0>;
+			sysmmu,default_tlb = <TLB_CFG(BL16, PREFETCH_PREDICTION)>;
+			sysmmu,tlb_property =
+			<1 TLB_CFG(BL1,  PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x2, 0x7)>,
+			<2 TLB_CFG(BL32, PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x4, 0x7)>,
+			<3 TLB_CFG(BL32, PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x5, 0x7)>,
+			<4 TLB_CFG(BL8,  PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x6, 0x7)>,
+			<5 TLB_CFG(BL8,  PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x7, 0x7)>;
 			clocks = <&cmu_dpu CLK_GOUT_DPU_SYSMMU_DPUD0_CLK_S1>;
 			clock-names = "gate";
 			power-domains = <&pd_dpu>;
@@ -2803,6 +2815,15 @@
 			reg = <0x1c110000 0x10000>;
 			interrupts = <GIC_SPI 373 IRQ_TYPE_LEVEL_HIGH 0>;
 			port-name = "DPU L2/L3";
+			qos = <15>;
+			#iommu-cells = <0>;
+			sysmmu,default_tlb = <TLB_CFG(BL16, PREFETCH_PREDICTION)>;
+			sysmmu,tlb_property =
+			<1 TLB_CFG(BL1,  PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x2, 0x7)>,
+			<2 TLB_CFG(BL32, PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x4, 0x7)>,
+			<3 TLB_CFG(BL32, PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x5, 0x7)>,
+			<4 TLB_CFG(BL8,  PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x6, 0x7)>,
+			<5 TLB_CFG(BL8,  PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x7, 0x7)>;
 			clocks = <&cmu_dpu CLK_GOUT_DPU_SYSMMU_DPUD1_CLK_S1>;
 			clock-names = "gate";
 			power-domains = <&pd_dpu>;
@@ -2814,6 +2835,19 @@
 			reg = <0x1c120000 0x10000>;
 			interrupts = <GIC_SPI 376 IRQ_TYPE_LEVEL_HIGH 0>;
 			port-name = "DPU L4/L5/W";
+			qos = <15>;
+			#iommu-cells = <0>;
+			sysmmu,default_tlb = <TLB_CFG(BL16, PREFETCH_PREDICTION)>;
+			sysmmu,tlb_property =
+			<1 TLB_CFG(BL1,  PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x2, 0x7)>,
+			<2 TLB_CFG(BL32, PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x4, 0x7)>,
+			<3 TLB_CFG(BL32, PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x5, 0x7)>,
+			<4 TLB_CFG(BL8,  PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x6, 0x7)>,
+			<5 TLB_CFG(BL8,  PREFETCH_PREDICTION) DIR_READ SYSMMU_ID_MASK(0x7, 0x7)>,
+			<6 TLB_CFG(BL1,  PREFETCH_PREDICTION) DIR_WRITE SYSMMU_ID_MASK(0x0, 0x7)>,
+			<7 TLB_CFG(BL1,  PREFETCH_PREDICTION) DIR_WRITE SYSMMU_ID_MASK(0x1, 0x7)>,
+			<8 TLB_CFG(BL1,  PREFETCH_PREDICTION) DIR_WRITE SYSMMU_ID_MASK(0x2, 0x7)>,
+			<9 TLB_CFG(BL1,  PREFETCH_PREDICTION) DIR_WRITE SYSMMU_ID_MASK(0x3, 0x7)>;
 			clocks = <&cmu_dpu CLK_GOUT_DPU_SYSMMU_DPUD2_CLK_S1>;
 			clock-names = "gate";
 			power-domains = <&pd_dpu>;

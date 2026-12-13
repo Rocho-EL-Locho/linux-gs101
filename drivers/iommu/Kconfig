@@ -273,11 +273,27 @@ config EXYNOS_IOMMU
 config SAMSUNG_IOMMU
 	bool "Samsung SysMMU v8 (Google gs101)"
 	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on !CPU_BIG_ENDIAN
+	select IOMMU_API
 	help
 	  SysMMU v8 der Google-Tensor-SoCs (gs101), portiert aus Androids
-	  samsung-iommu. Derzeit nur ein Gerüst: bildet die Register ab und
-	  liest auf Befehl über debugfs einzelne Register; keine Übersetzung,
-	  keine Anmeldung beim IOMMU-Kern.
+	  samsung-iommu: Hardware-Teil (An/Aus-Folgen, TLB-Eigenschaften,
+	  Seitentabellen, Fehler-Dump) wie Android, Anbindung an den
+	  IOMMU-Kern nach dem Muster von exynos-iommu. Solange kein Kunde
+	  eine Übersetzungsdomäne bekommt (Vorgabe samsung_iommu.durchlass=1),
+	  schreibt der Treiber kein Register.
+
+	  If unsure, say N here.
+
+config SAMSUNG_IOMMU_KUNIT_TEST
+	bool "KUnit-Tests des SysMMU-v8-Treibers" if !KUNIT_ALL_TESTS
+	depends on SAMSUNG_IOMMU=y && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Tests der Seitentabellen, der Schreibfolgen beim Ein- und
+	  Ausschalten und der TLB-Eigenschaften gegen ein Registermodell,
+	  ohne Hardware. Im Testbau laufen die Registerzugriffe des Treibers
+	  über das Modell.
 
 	  If unsure, say N here.
 

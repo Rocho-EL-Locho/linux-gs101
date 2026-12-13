@@ -270,6 +270,17 @@ config EXYNOS_IOMMU
 
 	  If unsure, say N here.
 
+config SAMSUNG_IOMMU
+	bool "Samsung SysMMU v8 (Google gs101)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	help
+	  SysMMU v8 der Google-Tensor-SoCs (gs101), portiert aus Androids
+	  samsung-iommu. Derzeit nur ein Gerüst: bildet die Register ab und
+	  liest auf Befehl über debugfs einzelne Register; keine Übersetzung,
+	  keine Anmeldung beim IOMMU-Kern.
+
+	  If unsure, say N here.
+
 config EXYNOS_IOMMU_DEBUG
 	bool "Debugging log for Exynos IOMMU"
 	depends on EXYNOS_IOMMU

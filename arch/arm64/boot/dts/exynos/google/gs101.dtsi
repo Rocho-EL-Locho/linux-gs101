@@ -2780,6 +2780,46 @@
 			status = "disabled";
 		};
 
+		/*
+		 * Lokal (5e.3 Schritt 1): SysMMU der Anzeige, Adressen, IRQ und
+		 * Domäne wie Androids gs101-sysmmu.dtsi. Noch ohne Kunden (kein
+		 * „iommus“), der Treiber liest nur auf Befehl. Android hat am
+		 * Knoten keinen Takt (Q-Kanal); hier das Gatter der Stufe 1 unter
+		 * Androids Namen „gate“, damit CMU_DPU beim Zugriff sicher läuft.
+		 */
+		sysmmu_dpu0: sysmmu@1c100000 {
+			compatible = "samsung,sysmmu-v8";
+			reg = <0x1c100000 0x10000>;
+			interrupts = <GIC_SPI 370 IRQ_TYPE_LEVEL_HIGH 0>;
+			port-name = "DPU L0/L1";
+			clocks = <&cmu_dpu CLK_GOUT_DPU_SYSMMU_DPUD0_CLK_S1>;
+			clock-names = "gate";
+			power-domains = <&pd_dpu>;
+			status = "disabled";
+		};
+
+		sysmmu_dpu1: sysmmu@1c110000 {
+			compatible = "samsung,sysmmu-v8";
+			reg = <0x1c110000 0x10000>;
+			interrupts = <GIC_SPI 373 IRQ_TYPE_LEVEL_HIGH 0>;
+			port-name = "DPU L2/L3";
+			clocks = <&cmu_dpu CLK_GOUT_DPU_SYSMMU_DPUD1_CLK_S1>;
+			clock-names = "gate";
+			power-domains = <&pd_dpu>;
+			status = "disabled";
+		};
+
+		sysmmu_dpu2: sysmmu@1c120000 {
+			compatible = "samsung,sysmmu-v8";
+			reg = <0x1c120000 0x10000>;
+			interrupts = <GIC_SPI 376 IRQ_TYPE_LEVEL_HIGH 0>;
+			port-name = "DPU L4/L5/W";
+			clocks = <&cmu_dpu CLK_GOUT_DPU_SYSMMU_DPUD2_CLK_S1>;
+			clock-names = "gate";
+			power-domains = <&pd_dpu>;
+			status = "disabled";
+		};
+
 		/* Lokal (Phase 5d.2) */
 		/* Lokal (S.2.3) */
 		dtzpc_g3d: dtzpc@1c410000 {

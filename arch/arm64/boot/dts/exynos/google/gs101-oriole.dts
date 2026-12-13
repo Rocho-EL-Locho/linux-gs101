@@ -113,6 +113,19 @@
 	status = "okay";
 };
 
+/* 5e.3 Schritt 1: Notschalter = status "disabled" */
+&sysmmu_dpu0 {
+	status = "okay";
+};
+
+&sysmmu_dpu1 {
+	status = "okay";
+};
+
+&sysmmu_dpu2 {
+	status = "okay";
+};
+
 &dsim0 {
 	status = "okay";
 	/* TE vom Panel: EINT bei Display an, Eingang bei Display aus (Android hw_te_on/off) */

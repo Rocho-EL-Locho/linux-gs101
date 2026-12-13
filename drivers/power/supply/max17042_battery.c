@@ -1153,6 +1153,14 @@ static void max17042_suspend_soc_alerts(struct max17042_chip *chip)
 	max17042_set_critical_soc_threshold(chip);
 }
 
+/*
+ * Wie Androids max1720x_battery.c (MAX1720X_TICLR_MS): Der Messchip braucht
+ * bis zu 351 ms, um ALRT nach dem Löschen von STATUS freizugeben. Ein
+ * Oneshot-Handler ohne Filter demaskiert bei der Rückkehr sofort, und der
+ * Pegel-Interrupt feuert erneut (Sturm bei jedem SOC-Alarm).
+ */
+#define MAX17042_TICLR_MS	500
+
 static irqreturn_t max17042_thread_handler(int id, void *dev)
 {
 	struct max17042_chip *chip = dev;
@@ -1162,6 +1170,14 @@ static irqreturn_t max17042_thread_handler(int id, void *dev)
 	ret = regmap_read(chip->regmap, MAX17042_STATUS, &val);
 	if (ret)
 		return IRQ_HANDLED;
+
+	/*
+	 * Kein Alarm des Messchips: Die Leitung ist mit IRQF_SHARED
+	 * angefordert, also wie Android im geteilten Fall nicht bremsen und
+	 * den Interrupt nicht für sich beanspruchen.
+	 */
+	if (!val)
+		return IRQ_NONE;
 
 	if ((val & STATUS_SMN_BIT) || (val & STATUS_SMX_BIT) ||
 	    (val & STATUS_DSOCI_BIT)) {
@@ -1174,6 +1190,10 @@ static irqreturn_t max17042_thread_handler(int id, void *dev)
 			  0xFFFF & ~(STATUS_POR_BIT | STATUS_BST_BIT));
 
 	power_supply_changed(chip->battery);
+
+	/* ALRT fällt erst nach bis zu 351 ms ab, vorher nicht demaskieren. */
+	msleep(MAX17042_TICLR_MS);
+
 	return IRQ_HANDLED;
 }
 

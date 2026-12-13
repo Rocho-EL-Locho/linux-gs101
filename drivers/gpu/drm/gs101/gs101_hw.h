@@ -110,6 +110,7 @@ u32 gs101_shd_up_req(void);
 int gs101_dpp_format(u32 fourcc);
 int gs101_dpp_check_layout(const struct gs101_layout *l);
 int gs101_dpp_check_addr(u64 addr, u64 size);
+bool gs101_dpp_addr_in_frame(u64 addr, u32 base, u32 src_size);
 int gs101_decon_check_boot(const struct gs101_decon_boot *b, const char **why);
 int gs101_dpp_check_boot(u32 img_size, u32 base, const char **why);
 int gs101_dsim_check_boot(u32 link_status1, const char **why);

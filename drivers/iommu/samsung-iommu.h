@@ -19,6 +19,7 @@
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/ratelimit.h>
+#include <linux/samsung-iommu.h>
 #include <linux/spinlock.h>
 
 #define PT_BASE_SHIFT 12
@@ -89,6 +90,9 @@ struct sysmmu_clientdata {
 	unsigned int sysmmu_count;
 	/* Im Port: angebundene Übersetzungsdomäne, NULL = Durchlass */
 	struct iommu_domain *domain;
+	/* Im Port: Fehler-Handler des Kunden (Android: am Gerät im IOMMU-Kern) */
+	samsung_iommu_fault_handler_t fault_handler;
+	void *fault_token;
 };
 
 enum {
@@ -239,6 +243,9 @@ static inline sysmmu_pte_t *section_entry(sysmmu_pte_t *pgtable,
 
 /* Schalter samsung_iommu.fehler_panik (samsung-iommu.c) */
 extern bool samsung_iommu_fehler_panik;
+
+/* Fehler an den Handler des Kunden melden; -ENOENT, wenn er keinen hat */
+int samsung_sysmmu_melde_kunden(struct device *dev, unsigned long iova, int flags);
 
 irqreturn_t samsung_sysmmu_irq_thread(int irq, void *dev_id);
 irqreturn_t samsung_sysmmu_irq(int irq, void *dev_id);

@@ -12,7 +12,8 @@
  * Stufe-2-Tabellen, das Lösen über Abschnittsgrenzen, die Schreibfolgen beim
  * Ein- und Ausschalten gegen Androids Reihenfolge, die TLB-Eigenschaften der
  * drei DPU-Knoten und – als Kern von Schritt 2 – dass ohne angebundene
- * Domäne kein Register geschrieben oder gelesen wird.
+ * Domäne kein Register geschrieben oder gelesen wird; dazu die Schnittstelle
+ * für Kunden (Fehler-Handler, Betriebsart).
  */
 
 #include <kunit/device.h>
@@ -695,6 +696,129 @@ static void sysmmu_test_anbinden_mehrfach(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, data->attached_count[0], 0);
 }
 
+static void sysmmu_test_kunde_weg(void *dev)
+{
+	((struct device *)dev)->iommu = NULL;
+}
+
+/*
+ * Macht das Testgerät zum Kunden der Test-SysMMU, wie es der IOMMU-Kern nach
+ * of_xlate und probe_device hinterlässt (dev->iommu mit Kundendaten).
+ */
+static void sysmmu_test_kunde(struct kunit *test)
+{
+	struct sysmmu_test *t = test->priv;
+	struct dev_iommu *di;
+
+	di = kunit_kzalloc(test, sizeof(*di), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, di);
+	t->data->iommu.ops = &samsung_sysmmu_ops;
+	di->iommu_dev = &t->data->iommu;
+	di->priv = &t->client;
+	t->dev->iommu = di;
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, sysmmu_test_kunde_weg, t->dev));
+}
+
+static struct {
+	struct device *dev;
+	unsigned long iova;
+	int flags;
+	void *token;
+	unsigned int n;
+	int ret;
+} sysmmu_test_fehler;
+
+static int sysmmu_test_fehler_handler(struct device *dev, unsigned long iova,
+				      int flags, void *token)
+{
+	sysmmu_test_fehler.dev = dev;
+	sysmmu_test_fehler.iova = iova;
+	sysmmu_test_fehler.flags = flags;
+	sysmmu_test_fehler.token = token;
+	sysmmu_test_fehler.n++;
+	return sysmmu_test_fehler.ret;
+}
+
+/*
+ * Schnittstelle für Kunden: Ein Gerät ohne SysMMU wird abgewiesen, der
+ * Handler eines Kunden bekommt Adresse, Richtung und sein Token, und die
+ * Betriebsart folgt der angebundenen Domäne. Nichts davon fasst ein Register
+ * an.
+ */
+static void sysmmu_test_kunden_schnittstelle(struct kunit *test)
+{
+	struct sysmmu_test *t = test->priv;
+	int token;
+
+	sysmmu_test_hw(test, DPU_CAPA1, NULL, 0);
+	memset(&sysmmu_test_fehler, 0, sizeof(sysmmu_test_fehler));
+
+	/* kein Kunde: nichts anzumelden, nichts zu melden */
+	KUNIT_EXPECT_EQ(test, -ENODEV,
+			samsung_iommu_register_fault_handler(t->dev,
+							     sysmmu_test_fehler_handler,
+							     &token));
+	KUNIT_EXPECT_EQ(test, -ENODEV, samsung_iommu_client_mode(t->dev));
+	KUNIT_EXPECT_EQ(test, -ENOENT,
+			samsung_sysmmu_melde_kunden(t->dev, 0x1000, IOMMU_FAULT_READ));
+	samsung_iommu_unregister_fault_handler(t->dev);
+
+	sysmmu_test_kunde(test);
+
+	/* Kunde ohne Handler: der Aufrufer fällt auf report_iommu_fault() zurück */
+	KUNIT_EXPECT_EQ(test, -ENOENT,
+			samsung_sysmmu_melde_kunden(t->dev, 0x1000, IOMMU_FAULT_READ));
+	KUNIT_EXPECT_EQ(test, -EINVAL,
+			samsung_iommu_register_fault_handler(t->dev, NULL, &token));
+
+	KUNIT_ASSERT_EQ(test, 0,
+			samsung_iommu_register_fault_handler(t->dev,
+							     sysmmu_test_fehler_handler,
+							     &token));
+	KUNIT_EXPECT_EQ(test, -EBUSY,
+			samsung_iommu_register_fault_handler(t->dev,
+							     sysmmu_test_fehler_handler,
+							     &token));
+	KUNIT_EXPECT_EQ(test, 0,
+			samsung_sysmmu_melde_kunden(t->dev, 0xfac01000,
+						    IOMMU_FAULT_READ));
+	KUNIT_EXPECT_EQ(test, sysmmu_test_fehler.n, 1);
+	KUNIT_EXPECT_PTR_EQ(test, sysmmu_test_fehler.dev, t->dev);
+	KUNIT_EXPECT_EQ(test, sysmmu_test_fehler.iova, 0xfac01000UL);
+	KUNIT_EXPECT_EQ(test, sysmmu_test_fehler.flags, IOMMU_FAULT_READ);
+	KUNIT_EXPECT_PTR_EQ(test, sysmmu_test_fehler.token, (void *)&token);
+
+	/* Rückgabe des Handlers geht unverändert an den IRQ-Thread (-EAGAIN) */
+	sysmmu_test_fehler.ret = -EAGAIN;
+	KUNIT_EXPECT_EQ(test, -EAGAIN,
+			samsung_sysmmu_melde_kunden(t->dev, 0x2000, IOMMU_FAULT_WRITE));
+	KUNIT_EXPECT_EQ(test, sysmmu_test_fehler.flags, IOMMU_FAULT_WRITE);
+
+	/* Bis hierher kein Registerzugriff */
+	KUNIT_EXPECT_EQ(test, modell.n_schreiben, 0);
+	KUNIT_EXPECT_EQ(test, modell.n_lesen, 0);
+
+	/*
+	 * Betriebsart: Durchlass, mit Übersetzungsdomäne Übersetzung (das
+	 * Anbinden schaltet hier ein: ohne Runtime-PM gilt das Gerät als aktiv)
+	 */
+	KUNIT_EXPECT_EQ(test, SAMSUNG_IOMMU_DURCHLASS,
+			samsung_iommu_client_mode(t->dev));
+	KUNIT_ASSERT_EQ(test, 0,
+			samsung_sysmmu_attach_client(t->domain, &t->client, t->dev));
+	KUNIT_EXPECT_EQ(test, SAMSUNG_IOMMU_UEBERSETZUNG,
+			samsung_iommu_client_mode(t->dev));
+	samsung_sysmmu_detach_client(&t->client, t->dev);
+	KUNIT_EXPECT_EQ(test, SAMSUNG_IOMMU_DURCHLASS,
+			samsung_iommu_client_mode(t->dev));
+
+	samsung_iommu_unregister_fault_handler(t->dev);
+	KUNIT_EXPECT_EQ(test, -ENOENT,
+			samsung_sysmmu_melde_kunden(t->dev, 0x1000, IOMMU_FAULT_READ));
+	KUNIT_EXPECT_EQ(test, sysmmu_test_fehler.n, 2);
+}
+
 /* TLB-Eigenschaften der drei DPU-Knoten gegen die TLB-Anzahl aus CAPA1 */
 static void sysmmu_test_tlb_eigenschaften(struct kunit *test)
 {
@@ -756,6 +880,7 @@ static struct kunit_case sysmmu_test_cases[] = {
 	KUNIT_CASE(sysmmu_test_ohne_kunden_kein_zugriff),
 	KUNIT_CASE(sysmmu_test_rpm_mit_kunde),
 	KUNIT_CASE(sysmmu_test_anbinden_mehrfach),
+	KUNIT_CASE(sysmmu_test_kunden_schnittstelle),
 	KUNIT_CASE(sysmmu_test_tlb_eigenschaften),
 	{}
 };

@@ -33,6 +33,17 @@ bool gs101_dpp_ready(struct drm_plane *plane);
 struct device *gs101_decon_device(struct drm_crtc *crtc);
 
 /*
+ * 5e.3 Schritt 3: Der DECON ist das DMA-Gerät der Karte (Androids
+ * priv->iommu_client) und ab Schritt 4 Kunde der SysMMU. Der Gerätelink
+ * DPP → DECON erzwingt „DPP aktiv ⇒ DECON aktiv“ (und damit später
+ * „⇒ SysMMU programmiert“); gs101_dpp_fault_dump() gibt bei einem
+ * SysMMU-Seitenfehler den Stand der Ebene aus.
+ */
+int gs101_dpp_link_decon(struct drm_plane *plane, struct device *decon);
+void gs101_dpp_unlink_decon(struct drm_plane *plane);
+void gs101_dpp_fault_dump(struct drm_plane *plane, unsigned long iova);
+
+/*
  * Phase 5d.2: Energiedomänen DPU/DISP über Runtime-PM. Jedes Gerät (DECON,
  * DPP, DSIM) hält seine Referenz, solange es läuft; gibt das letzte sie ab,
  * schaltet genpd beide Domänen ab. Ab Hibernation Schritt 4 schalten DECON

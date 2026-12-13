@@ -8,8 +8,10 @@
  *
  * Abweichungen von Android:
  *  - kein Secure-Zweig (kein Secure-IRQ, secure_base wird nie angefasst);
- *  - der Kunde wird über report_iommu_fault() benachrichtigt (Android:
- *    iommu_report_device_fault() über die Gruppe);
+ *  - der Kunde wird über seinen Handler aus
+ *    samsung_iommu_register_fault_handler() benachrichtigt, ohne Handler
+ *    über report_iommu_fault() (Android: iommu_report_device_fault() über
+ *    die Gruppe);
  *  - statt „panic-action“ (Scan-to-DRAM) wird der Interrupt gelöscht und
  *    gezählt, Panik nur mit samsung_iommu.fehler_panik=1;
  *  - ein Interrupt ohne angebundene Domäne oder bei ruhender SysMMU sperrt
@@ -432,10 +434,14 @@ irqreturn_t samsung_sysmmu_irq_thread(int irq, void *dev_id)
 	spin_unlock_irqrestore(&drvdata->lock, flags);
 
 	/* Android: iommu_report_device_fault() an jedes Gerät der Gruppe */
-	if (domain && client)
-		ret = report_iommu_fault(domain, client, addr,
-					 IS_READ_FAULT(info) ? IOMMU_FAULT_READ :
-							       IOMMU_FAULT_WRITE);
+	if (domain && client) {
+		int flags = IS_READ_FAULT(info) ? IOMMU_FAULT_READ :
+						  IOMMU_FAULT_WRITE;
+
+		ret = samsung_sysmmu_melde_kunden(client, addr, flags);
+		if (ret == -ENOENT)
+			ret = report_iommu_fault(domain, client, addr, flags);
+	}
 	if (ret == -EAGAIN) {
 		phys_addr_t pgtable;
 

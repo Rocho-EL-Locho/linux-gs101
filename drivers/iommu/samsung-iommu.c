@@ -35,6 +35,10 @@
  *
  * Nicht portiert: Secure-IRQ und secure_base, PASID/VID 1–7, dma-window,
  * Gruppenknoten, pKVM-S2MPU, panic-action.
+ *
+ * Für Kunden (include/linux/samsung-iommu.h): Fehler-Handler je Gerät wie
+ * Androids iommu_register_device_fault_handler() und die Abfrage
+ * Durchlass/Übersetzung.
  */
 
 #define pr_fmt(fmt) "sysmmu: " fmt
@@ -528,6 +532,92 @@ static int samsung_sysmmu_identity_attach(struct iommu_domain *identity_domain,
 		 "Übersetzung gelöst; Durchlass erst nach dem nächsten Aus/An der Energiedomäne\n");
 
 	return 0;
+}
+
+/*
+ * Schnittstelle für Kunden (5e.3 Schritt 3). Android hängt den Handler über
+ * iommu_register_device_fault_handler() an das Gerät und meldet mit
+ * iommu_report_device_fault(); hier liegt er in den Kundendaten. Der Mutex
+ * hält den Handler fest, solange der IRQ-Thread ihn ausführt.
+ */
+static DEFINE_MUTEX(sysmmu_fault_lock);
+
+/* Kundendaten nur, wenn das Gerät an einer SysMMU dieses Treibers hängt */
+static struct sysmmu_clientdata *sysmmu_kundendaten(struct device *dev)
+{
+	if (!dev || !dev->iommu || !dev->iommu->iommu_dev ||
+	    dev->iommu->iommu_dev->ops != &samsung_sysmmu_ops)
+		return NULL;
+
+	return dev_iommu_priv_get(dev);
+}
+
+int samsung_iommu_register_fault_handler(struct device *dev,
+					 samsung_iommu_fault_handler_t handler,
+					 void *token)
+{
+	struct sysmmu_clientdata *client = sysmmu_kundendaten(dev);
+	int ret = 0;
+
+	if (!client)
+		return -ENODEV;
+	if (!handler)
+		return -EINVAL;
+
+	mutex_lock(&sysmmu_fault_lock);
+	if (client->fault_handler) {
+		ret = -EBUSY;
+	} else {
+		client->fault_handler = handler;
+		client->fault_token = token;
+	}
+	mutex_unlock(&sysmmu_fault_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(samsung_iommu_register_fault_handler);
+
+void samsung_iommu_unregister_fault_handler(struct device *dev)
+{
+	struct sysmmu_clientdata *client = sysmmu_kundendaten(dev);
+
+	if (!client)
+		return;
+
+	mutex_lock(&sysmmu_fault_lock);
+	client->fault_handler = NULL;
+	client->fault_token = NULL;
+	mutex_unlock(&sysmmu_fault_lock);
+}
+EXPORT_SYMBOL_GPL(samsung_iommu_unregister_fault_handler);
+
+/* -ENODEV: kein Kunde einer SysMMU; sonst SAMSUNG_IOMMU_DURCHLASS/_UEBERSETZUNG */
+int samsung_iommu_client_mode(struct device *dev)
+{
+	struct sysmmu_clientdata *client = sysmmu_kundendaten(dev);
+
+	if (!client)
+		return -ENODEV;
+
+	return READ_ONCE(client->domain) ? SAMSUNG_IOMMU_UEBERSETZUNG :
+					   SAMSUNG_IOMMU_DURCHLASS;
+}
+EXPORT_SYMBOL_GPL(samsung_iommu_client_mode);
+
+int samsung_sysmmu_melde_kunden(struct device *dev, unsigned long iova, int flags)
+{
+	struct sysmmu_clientdata *client = sysmmu_kundendaten(dev);
+	int ret = -ENOENT;
+
+	if (!client)
+		return ret;
+
+	mutex_lock(&sysmmu_fault_lock);
+	if (client->fault_handler)
+		ret = client->fault_handler(dev, iova, flags, client->fault_token);
+	mutex_unlock(&sysmmu_fault_lock);
+
+	return ret;
 }
 
 static const struct iommu_domain_ops samsung_sysmmu_identity_ops = {

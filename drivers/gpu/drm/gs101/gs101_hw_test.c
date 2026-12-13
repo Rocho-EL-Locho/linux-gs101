@@ -54,6 +54,28 @@ static void gs101_test_dpp_addr(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_dpp_check_addr(0, 4096), -EINVAL);
 }
 
+/* 5e.3 Schritt 3: Fehleradresse der SysMMU gegen das Bild der Ebene */
+static void gs101_test_dpp_addr_in_frame(struct kunit *test)
+{
+	const u32 size = gs101_rdma_size(1088, 2400);
+	const u32 base = 0xf0800000;
+	const u64 len = 1088ULL * 2400 * 4;
+
+	KUNIT_EXPECT_TRUE(test, gs101_dpp_addr_in_frame(base, base, size));
+	KUNIT_EXPECT_TRUE(test, gs101_dpp_addr_in_frame(base + len - 1, base, size));
+	/* erstes Byte hinter dem Bild (Vorabruf) und davor */
+	KUNIT_EXPECT_FALSE(test, gs101_dpp_addr_in_frame(base + len, base, size));
+	KUNIT_EXPECT_FALSE(test, gs101_dpp_addr_in_frame(base - 1, base, size));
+	/* Ebene zurückgesetzt: BASEADDR 0 bzw. Größe 0 */
+	KUNIT_EXPECT_FALSE(test, gs101_dpp_addr_in_frame(0x1000, 0, size));
+	KUNIT_EXPECT_FALSE(test, gs101_dpp_addr_in_frame(base, base, 0));
+	/* Bild bis an die 4-GiB-Grenze: kein Überlauf */
+	KUNIT_EXPECT_TRUE(test, gs101_dpp_addr_in_frame(0xffffffffULL, 0xfffff000,
+						       gs101_rdma_size(1024, 1)));
+	KUNIT_EXPECT_FALSE(test, gs101_dpp_addr_in_frame(0x100000000ULL, 0xfffff000,
+							gs101_rdma_size(1024, 1)));
+}
+
 static void gs101_test_watchdog(struct kunit *test)
 {
 	/* kein Bild gestartet: Ereignis schicken ist sicher (Trigger ist maskiert) */
@@ -347,6 +369,7 @@ static struct kunit_case gs101_hw_cases[] = {
 	KUNIT_CASE(gs101_test_dpp_format),
 	KUNIT_CASE(gs101_test_layout),
 	KUNIT_CASE(gs101_test_dpp_addr),
+	KUNIT_CASE(gs101_test_dpp_addr_in_frame),
 	KUNIT_CASE(gs101_test_watchdog),
 	KUNIT_CASE(gs101_test_decon_stop_state),
 	KUNIT_CASE(gs101_test_decon_decisions),

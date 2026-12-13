@@ -12,7 +12,6 @@
 #include <linux/clk.h>
 #include <linux/component.h>
 #include <linux/debugfs.h>
-#include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -55,6 +54,7 @@ struct gs101_dpp {
 	phys_addr_t dma_phys;
 	phys_addr_t dpp_phys;
 	struct gs101_pd pd;		/* Phase 5d.2: Domänen DPU/DISP */
+	struct device_link *decon_link;	/* 5e.3 Schritt 3: DPP → DECON (Runtime-PM) */
 	struct drm_plane plane;
 	u32 format_override;	/* debugfs; > 0x3f = aus (Formattest, Aufgabe 5) */
 	/* Phase 5c: geändert nur im Commit-Ablauf (DRM arbeitet ihn je CRTC der Reihe nach ab) */
@@ -103,6 +103,7 @@ static int gs101_dpp_show(struct seq_file *s, void *data)
 	seq_printf(s, "Stopps           %u\n", dpp->stops);
 	seq_printf(s, "Domäne           %s (an %u, aus %u)\n",
 		   dpp->pd.held ? "gehalten" : "abgegeben", dpp->pd.ons, dpp->pd.offs);
+	seq_printf(s, "Gerätelink DECON %s\n", dpp->decon_link ? "ja" : "nein");
 	seq_printf(s, "format_override 0x%x\n", dpp->format_override);
 	if (!gs101_pd_active(&dpp->pd)) {
 		seq_puts(s, "# Domäne aus: Register nicht gelesen\n");
@@ -272,6 +273,79 @@ static void gs101_dpp_atomic_disable(struct drm_plane *plane,
 	gs101_pd_off(&dpp->pd);
 }
 
+/*
+ * 5e.3 Schritt 3: Gerätelink DPP → DECON mit DL_FLAG_PM_RUNTIME, wie der
+ * Link DSIM → DECON (gs101_dsim.c). Kunde der SysMMU ist der DECON
+ * (Android: iommus an drmdecon0, die DPP-Knoten haben keins); die SysMMU
+ * ist nur zwischen Runtime-Resume und -Suspend des DECON programmiert. Der
+ * DMA der Ebene darf darum nur laufen, solange der DECON aktiv ist.
+ *
+ * Der Ablauf hält das schon ein: Beim Einschalten holt der CRTC seine
+ * Referenz vor dem ersten Commit der Ebene (modeset_enables vor
+ * commit_planes), der DECON startet nur in den Zuständen an/übernommen und
+ * hält dort seine Referenz, und beim Abschalten ist die Ebene
+ * zurückgesetzt, bevor der DECON abgibt (gs101_decon_atomic_disable). Nicht
+ * hart galt es in zwei Fällen: Scheitert das Einschalten der Domäne am
+ * DECON (Zustand fehler), richtete der folgende Ebenen-Commit den DPP mit
+ * eigener Referenz allein ein; und hielt pd_keep=1 beim Eintritt in die
+ * Hibernation die Referenzen, gibt Display aus danach nur die des DECON
+ * ab. Mit dem Link weckt jedes Resume des DPP zuerst den DECON (und der
+ * seine Lieferanten), und der DECON schläft erst nach dem DPP.
+ *
+ * Wie beim DSIM: beim Binden, mit DL_FLAG_RPM_ACTIVE (der DPP ist seit dem
+ * Probe aktiv) und DL_FLAG_STATELESS. Der Link stellt den DPP in der
+ * Geräteliste hinter den DECON: Im Systemschlaf ruht der DPP vor ihm
+ * (suspend_late) und wacht nach ihm auf.
+ */
+int gs101_dpp_link_decon(struct drm_plane *plane, struct device *decon)
+{
+	struct gs101_dpp *dpp = to_dpp(plane);
+
+	if (dpp->decon_link)
+		return 0;
+	dpp->decon_link = device_link_add(dpp->dev, decon,
+					  DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
+					  DL_FLAG_RPM_ACTIVE);
+	if (!dpp->decon_link)
+		return dev_err_probe(dpp->dev, -EINVAL, "Gerätelink zum DECON\n");
+	return 0;
+}
+
+void gs101_dpp_unlink_decon(struct drm_plane *plane)
+{
+	struct gs101_dpp *dpp = to_dpp(plane);
+
+	if (dpp->decon_link)
+		device_link_del(dpp->decon_link);
+	dpp->decon_link = NULL;
+}
+
+/*
+ * 5e.3 Schritt 3: Stand der Ebene bei einem SysMMU-Seitenfehler (Android:
+ * decon_dump_all aus dpu_sysmmu_fault_handler). Läuft im IRQ-Thread der
+ * SysMMU; Register nur, wenn der DPP aktiv ist.
+ */
+void gs101_dpp_fault_dump(struct drm_plane *plane, unsigned long iova)
+{
+	struct gs101_dpp *dpp = to_dpp(plane);
+	u32 base, shd, size;
+
+	if (!gs101_pd_active(&dpp->pd)) {
+		dev_err(dpp->dev, "SysMMU-Seitenfehler bei 0x%lx: Ebene %s, Domäne aus\n",
+			iova, gs101_dpp_state_name[READ_ONCE(dpp->state)]);
+		return;
+	}
+	base = readl(dpp->dma + RDMA_BASEADDR_Y8);
+	shd = readl(dpp->dma + DMA_SHD_OFFSET + RDMA_BASEADDR_Y8);
+	size = readl(dpp->dma + DMA_SHD_OFFSET + RDMA_SRC_SIZE);
+	dev_err(dpp->dev,
+		"SysMMU-Seitenfehler bei 0x%lx (%s des Bilds): Ebene %s, BASEADDR_Y8 0x%08x Schatten 0x%08x SRC_SIZE 0x%08x RDMA_ENABLE 0x%08x\n",
+		iova, gs101_dpp_addr_in_frame(iova, shd, size) ? "innerhalb" : "außerhalb",
+		gs101_dpp_state_name[READ_ONCE(dpp->state)], base, shd, size,
+		readl(dpp->dma + RDMA_ENABLE));
+	gs101_pd_idle(&dpp->pd);
+}
+
 static const struct drm_plane_helper_funcs gs101_dpp_helper_funcs = {
 	.atomic_check = gs101_dpp_atomic_check,
 	.atomic_update = gs101_dpp_atomic_update,
@@ -355,9 +429,7 @@ static int gs101_dpp_bind(struct device *dev, struct device *master,
 	struct drm_device *drm = data;
 	int ret;
 
-	/* GEM-Puffer gegen den DPP anlegen: 32-Bit-DMA-Maske, CMA, kein IOMMU */
-	drm_dev_set_dma_dev(drm, dev);
-
+	/* DMA-Gerät der Karte ist ab 5e.3 Schritt 3 der DECON (gs101_decon_bind) */
 	ret = drm_universal_plane_init(drm, &dpp->plane, 0,
 				       &gs101_dpp_plane_funcs,
 				       gs101_dpp_formats,
@@ -405,11 +477,11 @@ static int gs101_dpp_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "DPP-Abläufe\n");
 
-	/* RDMA_BASEADDR_Y8 hat 32 Bit, die SysMMU bleibt umgangen (Spec 4.1) */
-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
-	if (ret)
-		return dev_err_probe(dev, ret, "keine 32-Bit-DMA-Maske\n");
-
+	/*
+	 * RDMA_BASEADDR_Y8 hat 32 Bit; die passende DMA-Maske trägt ab 5e.3
+	 * Schritt 3 der DECON als DMA-Gerät (Android ebenso: die DPP hat keine).
+	 * gs101_dpp_check_addr() prüft die Adresse je Commit.
+	 */
 	/* Domänen an, Takte laufen (Bootloader): Runtime-PM „aktiv“ (Phase 5d.2) */
 	ret = gs101_pd_init(&dpp->pd, dev, true);
 	if (ret)

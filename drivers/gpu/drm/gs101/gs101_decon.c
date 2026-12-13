@@ -15,14 +15,18 @@
 #include <linux/clk.h>
 #include <linux/component.h>
 #include <linux/debugfs.h>
+#include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/ratelimit.h>
+#include <linux/samsung-iommu.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/sysfs.h>
@@ -113,6 +117,11 @@ struct gs101_decon {
 	struct gs101_seq_buf reset_seq;
 	/* Hibernation Schritt 4 (gs101_hiber.c); Android: decon->hibernation */
 	struct gs101_hiber hiber;
+	/* 5e.3 Schritt 3: Seitenfehler der SysMMU (Handler unten) */
+	bool iommu_handler;		/* bei der SysMMU angemeldet */
+	unsigned int iommu_faults;
+	unsigned long iommu_fault_iova;	/* zuletzt */
+	struct ratelimit_state iommu_rs;
 };
 
 static inline struct gs101_decon *to_decon(struct drm_crtc *crtc)
@@ -142,6 +151,19 @@ static struct attribute *gs101_decon_attrs[] = {
 };
 ATTRIBUTE_GROUPS(gs101_decon);
 
+/* 5e.3: Betriebsart des DECON als Kunde der SysMMU (ab Schritt 4 im DT) */
+static const char *gs101_decon_iommu_mode(struct gs101_decon *decon)
+{
+	switch (samsung_iommu_client_mode(decon->dev)) {
+	case SAMSUNG_IOMMU_DURCHLASS:
+		return "Kunde, Durchlass";
+	case SAMSUNG_IOMMU_UEBERSETZUNG:
+		return "Kunde, Übersetzung";
+	default:
+		return "kein Kunde";
+	}
+}
+
 static int gs101_decon_show(struct seq_file *s, void *data)
 {
 	struct gs101_decon *decon = dev_get_drvdata(s->private);
@@ -159,6 +181,10 @@ static int gs101_decon_show(struct seq_file *s, void *data)
 	seq_printf(s, "Runtime-PM     Gates aus %u, an %u, Nutzung %d\n",
 		   READ_ONCE(decon->rpm_suspends), READ_ONCE(decon->rpm_resumes),
 		   atomic_read(&decon->dev->power.usage_count));
+	seq_printf(s, "SysMMU         %s, Fehler-Handler %s, Seitenfehler %u (zuletzt 0x%lx)\n",
+		   gs101_decon_iommu_mode(decon),
+		   decon->iommu_handler ? "angemeldet" : "nicht angemeldet",
+		   READ_ONCE(decon->iommu_faults), READ_ONCE(decon->iommu_fault_iova));
 	seq_printf(s, "frame_starts   %u\n", decon->frame_starts);
 	seq_printf(s, "frame_dones    %u\n", decon->frame_dones);
 	seq_printf(s, "timeouts       %u\n", decon->timeouts);
@@ -362,6 +388,60 @@ static void gs101_decon_log(struct gs101_decon *decon, const char *what, int ret
 		 readl(decon->main + DECON_DATA_PATH_CON_0),
 		 readl(decon->wincon + DECON_WIN_OFFSET(GS101_BOOT_WIN) + WINCON_CON_WIN),
 		 readl(decon->sub + DSC_OFFSET(0) + DSC_CONTROL_1));
+}
+
+/*
+ * 5e.3 Schritt 3: Seitenfehler der SysMMU, wie Androids
+ * dpu_sysmmu_fault_handler (exynos_drm_decon.c): nur festhalten und den
+ * Stand von DECON und Ebene ausgeben, Rückgabe 0 – was danach geschieht,
+ * entscheidet der SysMMU-Treiber (Android: panic-action; im Port Interrupt
+ * löschen und weiterlaufen, Panik mit samsung_iommu.fehler_panik=1). Läuft
+ * im IRQ-Thread der SysMMU. Abweichung: Android gibt jedes Mal alle
+ * Register aus (decon_dump_all), hier gedrosselt – im Stall-Modus folgt bei
+ * fehlender Abbildung Fehler auf Fehler. Wie Android nichts, solange der
+ * DECON nicht läuft (decon_is_effectively_active); gezählt wird trotzdem.
+ *
+ * Angemeldet wird beim Binden; ohne SysMMU am DECON (bis Schritt 3, oder
+ * SysMMU-Knoten „disabled“) gibt es nichts anzumelden. Auslösen kann er
+ * erst mit einer Übersetzungsdomäne (samsung_iommu.durchlass=0, Schritt 5).
+ */
+static int gs101_decon_iommu_fault(struct device *dev, unsigned long iova,
+				   int flags, void *token)
+{
+	struct gs101_decon *decon = token;
+	enum gs101_decon_state st = READ_ONCE(decon->state);
+
+	WRITE_ONCE(decon->iommu_faults, decon->iommu_faults + 1);
+	WRITE_ONCE(decon->iommu_fault_iova, iova);
+	if (!__ratelimit(&decon->iommu_rs))
+		return 0;
+
+	dev_err(decon->dev, "SysMMU-Seitenfehler %u bei 0x%lx (%s), DECON %s\n",
+		decon->iommu_faults, iova,
+		flags & IOMMU_FAULT_WRITE ? "Schreiben" : "Lesen",
+		gs101_decon_state_name[st]);
+	if (st != GS101_DECON_ADOPTED && st != GS101_DECON_ON)
+		return 0;
+	if (gs101_pd_active(&decon->pd)) {
+		gs101_decon_log(decon, "SysMMU-Seitenfehler", 0);
+		gs101_pd_idle(&decon->pd);
+	}
+	gs101_dpp_fault_dump(decon->crtc.primary, iova);
+	return 0;
+}
+
+static void gs101_decon_iommu_init(struct gs101_decon *decon)
+{
+	int ret;
+
+	ret = samsung_iommu_register_fault_handler(decon->dev, gs101_decon_iommu_fault,
+						   decon);
+	decon->iommu_handler = !ret;
+	/* -ENODEV: der DECON hängt an keiner SysMMU */
+	if (ret && ret != -ENODEV)
+		dev_warn(decon->dev, "Fehler-Handler der SysMMU nicht angemeldet: %d\n", ret);
+	dev_info(decon->dev, "DMA-Gerät der Anzeige, SysMMU: %s\n",
+		 gs101_decon_iommu_mode(decon));
 }
 
 /*
@@ -821,6 +901,19 @@ static int gs101_decon_bind(struct device *dev, struct device *master,
 	drm_crtc_helper_add(&decon->crtc, &gs101_decon_helper_funcs);
 	primary->possible_crtcs = drm_crtc_mask(&decon->crtc);
 	decon->hiber.crtc = &decon->crtc;
+
+	/*
+	 * 5e.3 Schritt 3: GEM-Puffer gegen den DECON anlegen und abbilden, wie
+	 * Androids priv->iommu_client (decon_bind) – der DECON ist der Kunde
+	 * der SysMMU, nicht die DPP. Ohne IOMMU wie bisher am DPP: 32-Bit-Maske
+	 * (Probe), Puffer aus dem globalen CMA-Bereich (cma=…, keine
+	 * memory-region am Gerät).
+	 */
+	drm_dev_set_dma_dev(drm, dev);
+	ret = gs101_dpp_link_decon(primary, dev);
+	if (ret)
+		return ret;
+	gs101_decon_iommu_init(decon);
 	return 0;
 }
 
@@ -841,6 +934,10 @@ static void gs101_decon_unbind(struct device *dev, struct device *master,
 		synchronize_irq(decon->irqs[i]);
 	cancel_delayed_work_sync(&decon->watchdog);
 	decon->event = NULL;
+	samsung_iommu_unregister_fault_handler(dev);
+	decon->iommu_handler = false;
+	if (decon->crtc.primary)
+		gs101_dpp_unlink_decon(decon->crtc.primary);
 }
 
 static const struct component_ops gs101_decon_component_ops = {
@@ -884,7 +981,23 @@ static int gs101_decon_probe(struct platform_device *pdev)
 	decon->dev = dev;
 	spin_lock_init(&decon->reg_lock);
 	INIT_DELAYED_WORK(&decon->watchdog, gs101_decon_watchdog);
+	/* SysMMU-Seitenfehler: höchstens zwei Ausgaben je 10 s */
+	ratelimit_state_init(&decon->iommu_rs, 10 * HZ, 2);
 	platform_set_drvdata(pdev, decon);
+
+	/*
+	 * 5e.3 Schritt 3: Der DECON ist das DMA-Gerät der Karte. Wie Androids
+	 * decon_probe 32 Bit – RDMA_BASEADDR_Y8 hat 32 Bit, mit SysMMU liegen
+	 * damit auch die IOVA unter 4 GiB. Abweichungen: Android setzt nur
+	 * dma_set_mask(); hier auch die kohärente Maske, weil die GEM-Puffer
+	 * über dma_alloc_wc() kommen (Android: dma-buf-Heaps), und die
+	 * Segmentgröße (Vorgabe 64 KiB), damit ein importierter Puffer hinter
+	 * der SysMMU in einem Stück abgebildet werden kann (Plan 5e.3, 5.3).
+	 */
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return dev_err_probe(dev, ret, "keine 32-Bit-DMA-Maske\n");
+	dma_set_max_seg_size(dev, UINT_MAX);
 
 	decon->main = gs101_map(pdev, "main", &decon->main_phys);
 	if (IS_ERR(decon->main))

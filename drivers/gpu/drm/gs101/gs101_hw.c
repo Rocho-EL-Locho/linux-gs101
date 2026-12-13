@@ -239,6 +239,20 @@ int gs101_dpp_check_addr(u64 addr, u64 size)
 	return 0;
 }
 
+/*
+ * 5e.3 Schritt 3 (Fehler-Handler der SysMMU): Liegt @addr in dem Bild, das
+ * der DMA gerade liest? @base = RDMA_BASEADDR_Y8, @src_size = RDMA_SRC_SIZE
+ * (Höhe in Bit 31:16, Breite in Bit 15:0, 4 Byte je Pixel). Ein Fehler
+ * innerhalb heißt „Abbildung fehlt oder schon gelöst“, außerhalb „der DMA
+ * liest über das Bild hinaus“ (Vorabruf) oder die Adresse stimmt nicht.
+ */
+bool gs101_dpp_addr_in_frame(u64 addr, u32 base, u32 src_size)
+{
+	u64 len = (u64)(src_size & 0xffff) * (src_size >> 16) * 4;
+
+	return base && len && addr >= base && addr - base < len;
+}
+
 int gs101_decon_check_boot(const struct gs101_decon_boot *b, const char **why)
 {
 	const u32 need = GLOBAL_CON_DECON_EN | GLOBAL_CON_DECON_EN_F |

@@ -309,6 +309,20 @@ static int max17042_get_property_ohne_sperre(struct power_supply *psy,
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		/*
+		 * MAX77759 mit Akkumodell: ganze Zyklen wie Android
+		 * (Register / 100, plus 655 je Überlauf) statt des rohen
+		 * Registers in Hundertstel-Zyklen. Bis das Modell gestartet
+		 * ist, gibt es keinen Wert.
+		 */
+		if (chip->android) {
+			ret = max77759_fg_model_zyklen(chip->modell);
+			if (ret < 0)
+				return -EAGAIN;
+			val->intval = ret;
+			break;
+		}
+
 		ret = regmap_read(map, MAX17042_Cycles, &data);
 		if (ret < 0)
 			return ret;

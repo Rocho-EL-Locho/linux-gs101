@@ -25,6 +25,21 @@
 &hsi2c_12 {
 	fuel-gauge@36 {
 		monitored-battery = <&oriole_battery>;
+
+		/*
+		 * Akkumodell wie Android (lokal): max77759_fg in
+		 * gs101-raviole-battery.dtsi und gs101-oriole-battery.dtsi.
+		 * Akku-ID aus dem Pack-EEPROM, genaue Übereinstimmung.
+		 */
+		maxim,batt-id-range-pct = <0>;
+		maxim,filtercfg-temp = <100>;
+		maxim,filtercfg-temp-hysteresis = <30>;
+		maxim,filtercfg-default = /bits/ 16 <0xc623>;
+		maxim,filtercfg-adjust = /bits/ 16 <0xc615>;
+
+		maxim,fg-data {
+			#include "gs101-oriole-battery-data.dtsi"
+		};
 	};
 };
 

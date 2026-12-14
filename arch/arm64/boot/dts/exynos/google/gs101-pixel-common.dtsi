@@ -721,6 +721,30 @@
 	eeprom: eeprom@50 {
 		compatible = "atmel,24c08";
 		reg = <0x50>;
+		/* Pack-EEPROM: bis Schritt 6 des Akkumodells nur lesen (lokal) */
+		read-only;
+
+		/*
+		 * Zellen wie Androids google_eeprom.c (lokal): Akku-ID,
+		 * gesicherte Lernwerte des Messchips, halber Zyklenzähler.
+		 */
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			pack_brid: brid@17 {
+				reg = <0x17 0x1>;
+			};
+
+			pack_gmsr: gmsr@42 {
+				reg = <0x42 0x17>;
+			};
+
+			pack_cnhs: cnhs@5a {
+				reg = <0x5a 0x2>;
+			};
+		};
 	};
 
 	/*
@@ -870,6 +894,14 @@
 		interrupts-extended = <&gpa9 3 IRQ_TYPE_LEVEL_LOW>;
 
 		shunt-resistor-micro-ohms = <5000>;
+
+		/*
+		 * Pack-EEPROM für das Akkumodell (lokal). Bewusst das Gerät
+		 * ("nvmem"), nicht "nvmem-cells": sonst hält fw_devlink den
+		 * Messchip auf, wenn das EEPROM nicht antwortet.
+		 */
+		nvmem = <&eeprom>;
+		nvmem-names = "pack";
 	};
 
 	pmic@66 {

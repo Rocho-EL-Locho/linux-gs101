@@ -133,6 +133,23 @@ struct gs101_frame_stat {
 	unsigned int cls[GS101_FRAME_CLS];
 };
 
+/*
+ * 5e.1 Schritte 3 und 5: Modi 60/90 Hz, nahtloser Wechsel und
+ * Leerlauf-Absenkung (Plan Abschnitte 4.1, 4.4, 4.5). Die Bildraten selbst
+ * sind GS101_HZ_60/GS101_HZ_90 (gs101_dsim_seq.h).
+ */
+#define GS101_RATE_PANEL	0x1	/* Panel-Befehl nötig (s6e3fc3_set_refresh) */
+#define GS101_RATE_DSIM		0x2	/* DSIM-Rate umstellen (gs101_dsim_set_rate) */
+
+unsigned int gs101_mode_hz(int vrefresh);
+bool gs101_mode_rate_ok(int vrefresh, bool nur_60hz);
+bool gs101_mode_seamless(bool allowed, bool mode_changed, bool connectors_changed,
+			 bool old_active, bool new_active, bool same_timings);
+unsigned int gs101_rate_act(unsigned int soll, unsigned int panel_soll,
+			    unsigned int panel_sent, unsigned int dsim_hz);
+unsigned int gs101_rate_dsim_after_panel(unsigned int soll, int panel_ret);
+bool gs101_idle_wanted(bool panel_idle, unsigned int modus_hz, unsigned int fest_hz);
+
 enum gs101_frame_cls gs101_frame_cls(u32 us);
 void gs101_frame_stat(u32 *us, unsigned int n, struct gs101_frame_stat *st);
 u32 gs101_rdma_size(u32 width, u32 height);

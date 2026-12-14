@@ -71,6 +71,80 @@ bool gs101_done_stops_watchdog(bool event_pending)
 }
 
 /*
+ * 5e.1 Schritt 3: Bildrate eines DRM-Modus. Der Connector bietet wie Android
+ * genau 60 und 90 Hz (s6e3fc3_modes); mode_valid lässt nichts anderes durch.
+ */
+unsigned int gs101_mode_hz(int vrefresh)
+{
+	return vrefresh == 90 ? 90 : 60;
+}
+
+/* mode_valid des CRTC: nur 60 und 90 Hz, mit dem Notschalter nur_60hz nur 60 */
+bool gs101_mode_rate_ok(int vrefresh, bool nur_60hz)
+{
+	return vrefresh == 60 || (vrefresh == 90 && !nur_60hz);
+}
+
+/*
+ * Nahtloser Moduswechsel wie Androids decon_check_modeset zusammen mit
+ * exynos_panel_atomic_check (seamless_possible) und s6e3fc3_is_mode_seamless:
+ * Der alte Zustand ist effektiv aktiv (an oder Self-Refresh), der neue aktiv,
+ * der Connector bleibt und die Modi unterscheiden sich nur im Takt
+ * (@same_timings = drm_mode_equal_no_clocks). Dann nimmt der Check
+ * mode_changed zurück: kein Aus/An, die Bildrate stellt der Flush um.
+ * @allowed: Schalter gs101_drm.seamless.
+ */
+bool gs101_mode_seamless(bool allowed, bool mode_changed, bool connectors_changed,
+			 bool old_active, bool new_active, bool same_timings)
+{
+	return allowed && mode_changed && !connectors_changed && old_active &&
+	       new_active && same_timings;
+}
+
+/*
+ * Was der Flush vor dem Bild umstellen muss (Androids
+ * decon_seamless_mode_set: erst Panel, dann DSIM). @soll: Bildrate des Modus
+ * (bzw. die von Hand festgelegte), @panel_soll/@panel_sent: was das Panel
+ * sich gemerkt hat und was es zuletzt bekam (0 = unbekannt oder aus),
+ * @dsim_hz: DSIM-Rate. Nach dem Einschalten stimmt alles (Init mit der
+ * Bildrate des Modus): Dann darf kein Befehl gehen, der DSIM sperrt Befehle
+ * zwischen TE-an und erstem Bild. Während der Leerlauf-Absenkung steht das
+ * Panel auf 60, der DSIM auf 90: nur der Panel-Befehl.
+ */
+unsigned int gs101_rate_act(unsigned int soll, unsigned int panel_soll,
+			    unsigned int panel_sent, unsigned int dsim_hz)
+{
+	unsigned int act = 0;
+
+	if (panel_soll != soll || panel_sent != soll)
+		act |= GS101_RATE_PANEL;
+	if (dsim_hz != soll)
+		act |= GS101_RATE_DSIM;
+	return act;
+}
+
+/*
+ * DSIM-Rate nach dem Panel-Befehl (@panel_ret wie s6e3fc3_set_refresh):
+ * Scheiterte er, ist die Bildrate des Panels unbekannt – dann 90 Hz, nie
+ * unter die Panel-Rate (TE-Schutz 15,8 ms verdeckte jedes zweite TE eines
+ * 90-Hz-Panels, Plan 4.1).
+ */
+unsigned int gs101_rate_dsim_after_panel(unsigned int soll, int panel_ret)
+{
+	return panel_ret < 0 ? 90 : soll;
+}
+
+/*
+ * 5e.1 Schritt 5: Leerlauf-Absenkung nur, wenn der Schalter panel_idle
+ * gesetzt ist, der Modus 90 Hz hat und niemand die Bildrate von Hand
+ * festgelegt hat (debugfs „hz“). Bei 60 Hz gibt es nichts abzusenken.
+ */
+bool gs101_idle_wanted(bool panel_idle, unsigned int modus_hz, unsigned int fest_hz)
+{
+	return panel_idle && !fest_hz && modus_hz == 90;
+}
+
+/*
  * Zustand nach Display aus (CAL decon_reg_stop): erst per-frame stoppen,
  * scheitert das, sofort. Zurückgesetzt wird nur nach einem gelungenen
  * Stopp. @perframe, @instant, @reset sind die Ergebnisse der Abläufe;

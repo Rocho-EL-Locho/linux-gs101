@@ -26,7 +26,7 @@
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
 #include <drm/panel-samsung-s6e3fc3.h>
-#include <drm/drm_probe_helper.h>
+#include <drm/drm_connector.h>
 #include <video/mipi_display.h>
 
 #define S6E3FC3_BL_MAX		2047	/* Normalbereich; HBM (bis 4095) gesperrt */
@@ -49,24 +49,39 @@ struct s6e3fc3 {
 	unsigned int hz_sent;	/* was das Panel zuletzt bekam (Register 0x60); 0 = unbekannt/aus */
 	unsigned int hz_cmds;	/* Bildraten-Befehle im Betrieb (ohne Init) */
 	unsigned int hz_errors;
+	unsigned int idle_lowers;	/* davon Leerlauf-Absenkungen auf 60 Hz */
 	u8 id[3];		/* zuletzt gelesene Panel-ID */
 	u8 power_mode;		/* zuletzt gelesener Power-Mode */
 	const char *state_when;	/* wann gelesen („Übernahme“, „an“, „aus“) */
 };
 
-static const struct drm_display_mode s6e3fc3_mode = {
-	.clock = 168498,
-	.hdisplay = 1080,
-	.hsync_start = 1080 + 32,
-	.hsync_end = 1080 + 32 + 12,
-	.htotal = 1080 + 32 + 12 + 26,
-	.vdisplay = 2400,
-	.vsync_start = 2400 + 12,
-	.vsync_end = 2400 + 12 + 4,
-	.vtotal = 2400 + 12 + 4 + 26,
-	.width_mm = 67,
-	.height_mm = 148,
-	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+/*
+ * Androids s6e3fc3_modes: 60 und 90 Hz mit gleichen Timings, nur der
+ * Pixeltakt unterscheidet sich; Namen wie dort. Bevorzugt ist wie bei
+ * Android der erste (exynos_panel_get_modes), also 60 Hz. Der Wechsel
+ * zwischen beiden ist nahtlos (s6e3fc3_is_mode_seamless =
+ * drm_mode_equal_no_clocks): ein Panel-Befehl, s6e3fc3_set_refresh().
+ */
+#define S6E3FC3_MODE(hz, khz, extra)				\
+	{							\
+		.name = "1080x2400x" #hz,			\
+		.clock = (khz),					\
+		.hdisplay = 1080,				\
+		.hsync_start = 1080 + 32,			\
+		.hsync_end = 1080 + 32 + 12,			\
+		.htotal = 1080 + 32 + 12 + 26,			\
+		.vdisplay = 2400,				\
+		.vsync_start = 2400 + 12,			\
+		.vsync_end = 2400 + 12 + 4,			\
+		.vtotal = 2400 + 12 + 4 + 26,			\
+		.width_mm = 67,					\
+		.height_mm = 148,				\
+		.type = DRM_MODE_TYPE_DRIVER | (extra),		\
+	}
+
+static const struct drm_display_mode s6e3fc3_modes[] = {
+	S6E3FC3_MODE(60, 168498, DRM_MODE_TYPE_PREFERRED),
+	S6E3FC3_MODE(90, 252747, 0),
 };
 
 /*
@@ -314,8 +329,8 @@ static int s6e3fc3_status_show(struct seq_file *s, void *data)
 		   ctx->state_when ?: "-");
 	seq_printf(s, "Helligkeit  %d gesendet, %d eingestellt\n", ctx->bl_sent,
 		   ctx->bl->props.brightness);
-	seq_printf(s, "Bildrate    %u Hz gesendet, %u Hz eingestellt (Befehle %u, Fehler %u)\n",
-		   ctx->hz_sent, ctx->hz, ctx->hz_cmds, ctx->hz_errors);
+	seq_printf(s, "Bildrate    %u Hz gesendet, %u Hz eingestellt (Befehle %u, davon Leerlauf-Absenkungen %u, Fehler %u)\n",
+		   ctx->hz_sent, ctx->hz, ctx->hz_cmds, ctx->idle_lowers, ctx->hz_errors);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(s6e3fc3_status);
@@ -327,10 +342,25 @@ static void s6e3fc3_debugfs_init(struct drm_panel *panel, struct dentry *root)
 			    &s6e3fc3_status_fops);
 }
 
+/*
+ * Beide Modi melden. Den 90-Hz-Modus nimmt gs101-drm mit
+ * gs101_drm.nur_60hz=1 wieder heraus (mode_valid des CRTC).
+ */
 static int s6e3fc3_get_modes(struct drm_panel *panel,
 			     struct drm_connector *connector)
 {
-	return drm_connector_helper_get_modes_fixed(connector, &s6e3fc3_mode);
+	struct drm_display_mode *mode;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(s6e3fc3_modes); i++) {
+		mode = drm_mode_duplicate(connector->dev, &s6e3fc3_modes[i]);
+		if (!mode)
+			break;
+		drm_mode_probed_add(connector, mode);
+	}
+	connector->display_info.width_mm = s6e3fc3_modes[0].width_mm;
+	connector->display_info.height_mm = s6e3fc3_modes[0].height_mm;
+	return i;
 }
 
 static const struct drm_panel_funcs s6e3fc3_panel_funcs = {
@@ -351,6 +381,8 @@ static const struct drm_panel_funcs s6e3fc3_panel_funcs = {
  * danach die DSIM-Register um (Androids Reihenfolge: erst Panel, dann DSIM).
  * Scheitert das Senden, ist die Bildrate des Panels unbekannt (hz_sent 0);
  * die eingestellte gilt weiter für die nächste Init.
+ *
+ * Rückgabe: 1 = gesendet, 0 = nur gemerkt, < 0 = Fehler beim Senden.
  */
 int s6e3fc3_set_refresh(struct drm_panel *panel, unsigned int hz)
 {
@@ -376,9 +408,75 @@ int s6e3fc3_set_refresh(struct drm_panel *panel, unsigned int hz)
 		return dsi.accum_err;
 	}
 	ctx->hz_sent = hz;
-	return 0;
+	return 1;
 }
 EXPORT_SYMBOL_GPL(s6e3fc3_set_refresh);
+
+/*
+ * Bildrate nur merken, nie senden: vor dem Einschalten (Encoder-enable von
+ * gs101-drm, Androids exynos_panel_bridge_mode_set bei nicht aktivem Panel).
+ * Die folgende Init sendet sie. Läuft das Panel doch schon, bleibt hz_sent
+ * stehen und der nächste Commit schaltet nahtlos um.
+ */
+int s6e3fc3_note_refresh(struct drm_panel *panel, unsigned int hz)
+{
+	struct s6e3fc3 *ctx;
+
+	if (!panel || panel->funcs != &s6e3fc3_panel_funcs)
+		return -ENODEV;
+	if (hz != 60 && hz != 90)
+		return -EINVAL;
+	ctx = to_s6e3fc3(panel);
+	guard(mutex)(&ctx->lock);
+	ctx->hz = hz;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(s6e3fc3_note_refresh);
+
+/*
+ * Leerlauf-Absenkung (5e.1 Schritt 5): das Panel bei stehendem Bild von 90
+ * auf 60 Hz, ohne die eingestellte Bildrate zu ändern – Form von Androids
+ * panel_idle (exynos_panel: set_self_refresh senkt die Panel-Rate, der DRM-
+ * Modus bleibt), Befehl wie s6e3fc3_change_frequency. Nur wenn das Panel an
+ * ist und mit der eingestellten Bildrate 90 Hz läuft. In der unteren
+ * Helligkeitszone (zuletzt gesendete Helligkeit ≤ @min_dbv) wird wie bei
+ * Android nicht umgeschaltet (Flimmern beim Wechsel); *@dark meldet das.
+ * Zurück geht es mit s6e3fc3_set_refresh(90) vor dem nächsten Bild; nach
+ * Display aus/an sendet die Init ohnehin die eingestellte Bildrate.
+ *
+ * Rückgabe: 1 = abgesenkt, 0 = nichts zu tun, < 0 = Fehler beim Senden
+ * (Bildrate des Panels dann unbekannt, hz_sent 0).
+ */
+int s6e3fc3_idle_lower(struct drm_panel *panel, int min_dbv, bool *dark)
+{
+	struct mipi_dsi_multi_context dsi = { };
+	struct s6e3fc3 *ctx;
+
+	*dark = false;
+	if (!panel || panel->funcs != &s6e3fc3_panel_funcs)
+		return -ENODEV;
+	ctx = to_s6e3fc3(panel);
+	dsi.dsi = ctx->dsi;
+
+	guard(mutex)(&ctx->lock);
+	if (!ctx->on || ctx->hz != 90 || ctx->hz_sent != 90)
+		return 0;
+	if (!s6e3fc3_idle_dbv_ok(ctx->bl_sent, min_dbv)) {
+		*dark = true;
+		return 0;
+	}
+	s6e3fc3_send_refresh(&dsi, 60);
+	ctx->hz_cmds++;
+	if (dsi.accum_err) {
+		ctx->hz_errors++;
+		ctx->hz_sent = 0;
+		return dsi.accum_err;
+	}
+	ctx->hz_sent = 60;
+	ctx->idle_lowers++;
+	return 1;
+}
+EXPORT_SYMBOL_GPL(s6e3fc3_idle_lower);
 
 /* eingestellte und zuletzt gesendete Bildrate (0 = unbekannt bzw. Panel aus) */
 int s6e3fc3_get_refresh(struct drm_panel *panel, unsigned int *hz,

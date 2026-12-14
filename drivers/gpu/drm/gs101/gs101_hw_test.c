@@ -9,6 +9,7 @@
 #include <kunit/test.h>
 #include <linux/errno.h>
 #include <drm/drm_fourcc.h>
+#include <drm/panel-samsung-s6e3fc3.h>
 
 #include "gs101_hw.h"
 
@@ -112,6 +113,91 @@ static void gs101_test_flip_now(struct kunit *test)
 	/* Bildende räumt den Wächter nur ohne ausstehendes Ereignis ab */
 	KUNIT_EXPECT_TRUE(test, gs101_done_stops_watchdog(false));
 	KUNIT_EXPECT_FALSE(test, gs101_done_stops_watchdog(true));
+}
+
+/* 5e.1 Schritt 3: Modi 60/90 Hz und nahtloser Wechsel wie decon_check_modeset */
+static void gs101_test_mode_seamless(struct kunit *test)
+{
+	/* Bildrate des Modus; Takte 168498 und 252747 kHz ergeben genau 60 und 90 */
+	KUNIT_EXPECT_EQ(test, gs101_mode_hz(60), 60U);
+	KUNIT_EXPECT_EQ(test, gs101_mode_hz(90), 90U);
+	KUNIT_EXPECT_EQ(test, gs101_mode_hz(0), 60U);
+
+	/* mode_valid: nur Androids zwei Bildraten, Notschalter nimmt 90 heraus */
+	KUNIT_EXPECT_TRUE(test, gs101_mode_rate_ok(60, false));
+	KUNIT_EXPECT_TRUE(test, gs101_mode_rate_ok(90, false));
+	KUNIT_EXPECT_TRUE(test, gs101_mode_rate_ok(60, true));
+	KUNIT_EXPECT_FALSE(test, gs101_mode_rate_ok(90, true));
+	KUNIT_EXPECT_FALSE(test, gs101_mode_rate_ok(75, false));
+	KUNIT_EXPECT_FALSE(test, gs101_mode_rate_ok(120, false));
+	KUNIT_EXPECT_FALSE(test, gs101_mode_rate_ok(30, false));
+
+	/* Wechsel 60 <-> 90 bei laufender Anzeige: nahtlos */
+	KUNIT_EXPECT_TRUE(test, gs101_mode_seamless(true, true, false, true, true, true));
+	/* Schalter seamless=0: voller Modeset */
+	KUNIT_EXPECT_FALSE(test, gs101_mode_seamless(false, true, false, true, true, true));
+	/* kein Moduswechsel: nichts zurückzunehmen */
+	KUNIT_EXPECT_FALSE(test, gs101_mode_seamless(true, false, false, true, true, true));
+	/* Connector wechselt */
+	KUNIT_EXPECT_FALSE(test, gs101_mode_seamless(true, true, true, true, true, true));
+	/* Einschalten aus „aus“ (auch nach dem Systemschlaf): volle Init */
+	KUNIT_EXPECT_FALSE(test, gs101_mode_seamless(true, true, false, false, true, true));
+	/* Moduswechsel zusammen mit Display aus */
+	KUNIT_EXPECT_FALSE(test, gs101_mode_seamless(true, true, false, true, false, true));
+	/* andere Timings (nicht nur der Takt) */
+	KUNIT_EXPECT_FALSE(test, gs101_mode_seamless(true, true, false, true, true, false));
+}
+
+/* 5e.1 Schritte 3 und 5: was der Flush vor dem Bild umstellt */
+static void gs101_test_rate_act(struct kunit *test)
+{
+	/* alles stimmt (auch direkt nach dem Einschalten): kein Befehl */
+	KUNIT_EXPECT_EQ(test, gs101_rate_act(60, 60, 60, 60), 0U);
+	KUNIT_EXPECT_EQ(test, gs101_rate_act(90, 90, 90, 90), 0U);
+	/* Moduswechsel 60 -> 90 und zurück: Panel und DSIM */
+	KUNIT_EXPECT_EQ(test, gs101_rate_act(90, 60, 60, 60),
+			(unsigned int)(GS101_RATE_PANEL | GS101_RATE_DSIM));
+	KUNIT_EXPECT_EQ(test, gs101_rate_act(60, 90, 90, 90),
+			(unsigned int)(GS101_RATE_PANEL | GS101_RATE_DSIM));
+	/* Leerlauf-Absenkung: Panel 60, DSIM blieb 90 -> nur der Panel-Befehl */
+	KUNIT_EXPECT_EQ(test, gs101_rate_act(90, 90, 60, 90), (unsigned int)GS101_RATE_PANEL);
+	/* Wechsel auf 60 während der Absenkung: Panel merkt sich 60, DSIM folgt */
+	KUNIT_EXPECT_EQ(test, gs101_rate_act(60, 90, 60, 90),
+			(unsigned int)(GS101_RATE_PANEL | GS101_RATE_DSIM));
+	/* Panel-Befehl gescheitert (unbekannt): erneut senden */
+	KUNIT_EXPECT_EQ(test, gs101_rate_act(90, 90, 0, 90), (unsigned int)GS101_RATE_PANEL);
+	/* DSIM nach einem Panel-Fehler auf 90, Panel inzwischen sicher 60 */
+	KUNIT_EXPECT_EQ(test, gs101_rate_act(60, 60, 60, 90), (unsigned int)GS101_RATE_DSIM);
+
+	/* nie unter die Panel-Rate: nach einem Fehler 90 Hz */
+	KUNIT_EXPECT_EQ(test, gs101_rate_dsim_after_panel(60, 1), 60U);
+	KUNIT_EXPECT_EQ(test, gs101_rate_dsim_after_panel(60, 0), 60U);
+	KUNIT_EXPECT_EQ(test, gs101_rate_dsim_after_panel(90, 1), 90U);
+	KUNIT_EXPECT_EQ(test, gs101_rate_dsim_after_panel(60, -ETIMEDOUT), 90U);
+	KUNIT_EXPECT_EQ(test, gs101_rate_dsim_after_panel(90, -ETIMEDOUT), 90U);
+}
+
+/* 5e.1 Schritt 5: Leerlauf-Absenkung, Sperre in der unteren Helligkeitszone */
+static void gs101_test_idle(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, gs101_idle_wanted(true, 90, 0));
+	/* Schalter aus, Modus 60 Hz, Bildrate von Hand festgelegt */
+	KUNIT_EXPECT_FALSE(test, gs101_idle_wanted(false, 90, 0));
+	KUNIT_EXPECT_FALSE(test, gs101_idle_wanted(true, 60, 0));
+	KUNIT_EXPECT_FALSE(test, gs101_idle_wanted(true, 90, 90));
+	KUNIT_EXPECT_FALSE(test, gs101_idle_wanted(true, 90, 60));
+
+	/* Androids untere Zone: 11/255 = 37 nit = DBV 146; bis dahin bleibt es bei 90 Hz */
+	KUNIT_EXPECT_EQ(test, S6E3FC3_IDLE_MIN_DBV, 146);
+	KUNIT_EXPECT_FALSE(test, s6e3fc3_idle_dbv_ok(4, S6E3FC3_IDLE_MIN_DBV));
+	KUNIT_EXPECT_FALSE(test, s6e3fc3_idle_dbv_ok(146, S6E3FC3_IDLE_MIN_DBV));
+	KUNIT_EXPECT_TRUE(test, s6e3fc3_idle_dbv_ok(147, S6E3FC3_IDLE_MIN_DBV));
+	KUNIT_EXPECT_TRUE(test, s6e3fc3_idle_dbv_ok(2047, S6E3FC3_IDLE_MIN_DBV));
+	/* Helligkeit unbekannt (Panel noch nie selbst gesetzt): nicht umschalten */
+	KUNIT_EXPECT_FALSE(test, s6e3fc3_idle_dbv_ok(-1, S6E3FC3_IDLE_MIN_DBV));
+	KUNIT_EXPECT_FALSE(test, s6e3fc3_idle_dbv_ok(-1, -5));
+	/* Schwelle 0 (Messhilfe): jede bekannte Helligkeit über 0 */
+	KUNIT_EXPECT_TRUE(test, s6e3fc3_idle_dbv_ok(4, 0));
 }
 
 static const struct gs101_layout gs101_full = {
@@ -438,6 +524,9 @@ static struct kunit_case gs101_hw_cases[] = {
 	KUNIT_CASE(gs101_test_dpp_addr_in_frame),
 	KUNIT_CASE(gs101_test_watchdog),
 	KUNIT_CASE(gs101_test_flip_now),
+	KUNIT_CASE(gs101_test_mode_seamless),
+	KUNIT_CASE(gs101_test_rate_act),
+	KUNIT_CASE(gs101_test_idle),
 	KUNIT_CASE(gs101_test_decon_stop_state),
 	KUNIT_CASE(gs101_test_decon_decisions),
 	KUNIT_CASE(gs101_test_pd_decisions),

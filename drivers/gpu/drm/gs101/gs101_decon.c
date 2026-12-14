@@ -67,6 +67,16 @@ static bool gs101_flip_bei_start = true;
 module_param_named(flip_bei_start, gs101_flip_bei_start, bool, 0644);
 MODULE_PARM_DESC(flip_bei_start, "Flip-Ereignis beim Bildstart wie Android (5e.1 Schritt 6); 0 = beim Bildende wie bis r294 (Notschalter, gilt ab dem nächsten Commit)");
 
+/*
+ * 5e.1 Schritt 3: Wechsel zwischen den Modi 60 und 90 Hz ohne Aus/An wie
+ * Androids decon_check_modeset (seamless_mode_changed); mit 0 läuft er als
+ * voller Modeset (Panel-Reset, etwa 0,3 s dunkel) – außer aus der
+ * Hibernation, siehe gs101_decon_atomic_check.
+ */
+static bool gs101_seamless = true;
+module_param_named(seamless, gs101_seamless, bool, 0644);
+MODULE_PARM_DESC(seamless, "Moduswechsel 60/90 Hz nahtlos wie Android (5e.1 Schritt 3); 0 = voller Modeset mit Aus/An (Notschalter; aus der Hibernation immer nahtlos)");
+
 /* wer das Flip-Ereignis geschickt hat (Zähler in debugfs) */
 enum gs101_flip_src {
 	GS101_FLIP_START,	/* IRQ Bildstart (Android) */
@@ -574,6 +584,13 @@ static enum drm_mode_status gs101_decon_mode_valid(struct drm_crtc *crtc,
 {
 	if (mode->hdisplay != GS101_MODE_W || mode->vdisplay != GS101_MODE_H)
 		return MODE_BAD;
+	/*
+	 * 5e.1 Schritt 3: wie Android nur 60 und 90 Hz; mit dem Notschalter
+	 * gs101_drm.nur_60hz fällt der 90-Hz-Modus schon aus der Liste des
+	 * Connectors (drm_mode_validate_pipeline) und aus jedem Modeset.
+	 */
+	if (!gs101_mode_rate_ok(drm_mode_vrefresh(mode), READ_ONCE(gs101_nur_60hz)))
+		return MODE_VSYNC;
 	return MODE_OK;
 }
 
@@ -581,12 +598,35 @@ static int gs101_decon_atomic_check(struct drm_crtc *crtc,
 				    struct drm_atomic_commit *state)
 {
 	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+	struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(state, crtc);
 	struct gs101_decon *decon = to_decon(crtc);
 	int ret = 0;
 
 	/* ohne Ebene würde DECON einen womöglich schon freigegebenen Puffer lesen */
 	if (cs->active && !(cs->plane_mask & drm_plane_mask(crtc->primary)))
 		ret = -EINVAL;
+	/*
+	 * 5e.1 Schritt 3, wie Androids decon_check_modeset: Unterscheiden sich
+	 * alter und neuer Modus nur im Takt (60 <-> 90 Hz) und läuft die Anzeige
+	 * (auch im Self-Refresh), ist es kein Modeset – mode_changed fällt weg,
+	 * die Ausgänge werden nicht ab- und eingeschaltet. Die Bildrate stellt
+	 * der Flush vor dem Bild um (gs101_dsim_flush_begin, Androids
+	 * decon_seamless_mode_set). Aus dem Self-Refresh bleibt active_changed:
+	 * Erst läuft der Austritt, dann der Wechsel.
+	 *
+	 * Der Notschalter seamless=0 wirkt nur bei laufendem DECON. Aus dem
+	 * Self-Refresh kennt der DRM-Kern keinen Abschaltzweig
+	 * (crtc_needs_disable, die Panel-Bridge überspringt ihr Einschalten):
+	 * Mit mode_changed liefe dort nur der Austritt – ohne Panel-Reset und
+	 * mit der Warnung aus gs101_decon_atomic_enable –, die Bildrate stellte
+	 * trotzdem der Flush um. Darum dort immer nahtlos; wer den vollen
+	 * Modeset erzwingen will, schaltet dazu die Hibernation aus.
+	 */
+	if (gs101_mode_seamless(READ_ONCE(gs101_seamless) || old->self_refresh_active,
+				cs->mode_changed, cs->connectors_changed,
+				drm_atomic_crtc_effectively_active(old), cs->active,
+				drm_mode_equal_no_clocks(&old->mode, &cs->mode)))
+		cs->mode_changed = false;
 	/*
 	 * Hibernation wie Androids decon_atomic_check: bei jedem Check mit
 	 * aktivem CRTC den Zeitgeber vor den Commit schieben (sperren und
@@ -947,6 +987,7 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 				     struct drm_atomic_commit *state)
 {
 	struct gs101_decon *decon = to_decon(crtc);
+	struct gs101_dsim *dsim;
 	unsigned long flags;
 	bool ready;
 
@@ -979,6 +1020,16 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 		spin_unlock_irqrestore(&decon->reg_lock, flags);
 		return;
 	}
+	/*
+	 * 5e.1 Schritte 3 und 5, wie Androids decon_atomic_flush →
+	 * decon_seamless_mode_set vor decon_reg_start: Weicht die Bildrate von
+	 * Panel oder DSIM von der des Modus ab (nahtloser Moduswechsel, oder
+	 * das Panel ist im Leerlauf auf 60 Hz abgesenkt), erst der Panel-Befehl,
+	 * dann die DSIM-Register. Die Sperre der Bildrate bleibt bis nach dem
+	 * Auslösen gehalten: Umschalten von Hand (debugfs „hz“) und die
+	 * Leerlauf-Absenkung kommen nie zwischen Bildrate und Bild.
+	 */
+	dsim = gs101_dsim_flush_begin(crtc, gs101_mode_hz(drm_mode_vrefresh(&crtc->state->mode)));
 	/* decon_reg_start(): EN|EN_F, Shadow-Update, RUN_STATUS; im Betrieb ohne Wirkung */
 	if (gs101_decon_run(decon, &decon->start_seq, "DECON-Start")) {
 		decon->start_errors++;
@@ -1008,6 +1059,7 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 	spin_unlock_irqrestore(&decon->reg_lock, flags);
 	mod_delayed_work(system_percpu_wq, &decon->watchdog,
 			 msecs_to_jiffies(GS101_FRAME_TIMEOUT_MS));
+	gs101_dsim_flush_end(dsim);
 }
 
 static const struct drm_crtc_helper_funcs gs101_decon_helper_funcs = {

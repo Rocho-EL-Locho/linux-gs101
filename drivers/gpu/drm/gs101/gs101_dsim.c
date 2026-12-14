@@ -69,13 +69,37 @@ module_param_named(dsim_keep, gs101_dsim_keep, bool, 0644);
 MODULE_PARM_DESC(dsim_keep, "DSIM bei Display aus nie stoppen (Verhalten 5a, Notschalter Spec 5b 4.8)");
 
 /*
- * 5e.1 Schritt 2: Notschalter. Gesetzt lehnt debugfs „hz“ jede Bildrate
- * außer 60 Hz ab; eine schon eingestellte ändert er nicht (dafür
- * „echo 60 > hz“). Ab Schritt 3 bietet der Connector damit nur 60 Hz.
+ * 5e.1, Notschalter: Gesetzt bietet der Connector nur den 60-Hz-Modus
+ * (mode_valid des CRTC, gs101_decon.c; wirkt beim nächsten Abfragen der
+ * Modi und in jedem Modeset), und debugfs „hz“ lehnt 90 Hz ab. Einen schon
+ * laufenden 90-Hz-Modus ändert er nicht.
  */
-static bool gs101_nur_60hz;
+bool gs101_nur_60hz;
 module_param_named(nur_60hz, gs101_nur_60hz, bool, 0644);
-MODULE_PARM_DESC(nur_60hz, "Bildrate fest 60 Hz: Umschalten auf 90 Hz gesperrt (Notschalter, Plan 5e.1)");
+MODULE_PARM_DESC(nur_60hz, "Nur der 60-Hz-Modus: Connector meldet 90 Hz nicht, Umschalten auf 90 Hz gesperrt (Notschalter, Plan 5e.1)");
+
+/*
+ * 5e.1 Schritt 5: Leerlauf-Absenkung. Form von Androids panel_idle
+ * (exynos_panel: bei stehendem Bild senkt der Kernel die Panel-Rate, der
+ * DRM-Modus bleibt, der nächste Commit hebt sie wieder), Zahlen von
+ * SurfaceFlinger (ro.surface_flinger.set_idle_timer_ms=1500), weil am
+ * S6E3FC3 allein SurfaceFlinger nach dem Leerlauf auf 60 Hz geht und phoc
+ * keine solche Regel hat. Namen der Schalter wie Androids sysfs-Knoten.
+ */
+static bool gs101_panel_idle = true;
+module_param_named(panel_idle, gs101_panel_idle, bool, 0644);
+MODULE_PARM_DESC(panel_idle, "Leerlauf-Absenkung: Panel im 90-Hz-Modus nach idle_delay_ms ohne Bild auf 60 Hz, beim nächsten Bild zurück (5e.1 Schritt 5; 0 = aus)");
+
+static unsigned int gs101_idle_delay_ms = 1500;
+module_param_named(idle_delay_ms, gs101_idle_delay_ms, uint, 0644);
+MODULE_PARM_DESC(idle_delay_ms, "Leerlauf-Absenkung: Wartezeit nach dem letzten Bild in ms (Vorgabe 1500 wie Androids set_idle_timer_ms, mindestens 100)");
+
+static int gs101_idle_min_dbv = S6E3FC3_IDLE_MIN_DBV;
+module_param_named(idle_min_dbv, gs101_idle_min_dbv, int, 0644);
+MODULE_PARM_DESC(idle_min_dbv, "Leerlauf-Absenkung nur über dieser Panel-Helligkeit (DBV, Vorgabe 146 = Androids untere Zone 11/255; darunter bleibt es bei 90 Hz)");
+
+/* kürzeste Wartezeit: nicht in das gerade ausgelöste Bild hinein absenken */
+#define GS101_IDLE_MIN_MS	100
 
 enum gs101_dsim_state {
 	GS101_DSIM_ADOPTED,	/* Bootloader-Zustand übernommen (Boot) */
@@ -139,18 +163,37 @@ struct gs101_dsim {
 	int n_ulps_out;
 	/*
 	 * 5e.1 Bildrate (Plan Abschnitt 4.1), unter cmd_lock:
-	 * @hz_soll: eingestellte Bildrate (debugfs „hz“; ab Schritt 3 die des
-	 *	DRM-Modus). Gilt für die nächste volle Init.
+	 * @hz_soll: eingestellte Bildrate = die des DRM-Modus bzw. die von Hand
+	 *	festgelegte (@hz_fest). Gilt für die nächste volle Init.
 	 * @hz: DSIM-Rate – wofür UNDERRUN_CTRL/CMD_TE_CTRL1 zuletzt geschrieben
 	 *	wurden bzw. die nächste Init/der nächste ULPS-Austritt schreibt.
 	 *	Nie unter der Bildrate des Panels (sonst 45 Bilder/s).
 	 */
 	unsigned int hz_soll;
 	unsigned int hz;
-	unsigned int hz_wechsel;	/* Umschaltungen über debugfs „hz“ */
-	unsigned int hz_fehler;		/* davon mit Fehler (Panel-Befehl) */
 	unsigned int hz_reg_writes;	/* Register im Betrieb umgestellt (sonst nur gemerkt) */
-	struct mutex hz_lock;		/* eine Umschaltung zur Zeit; vor Panel-Sperre und cmd_lock */
+	/*
+	 * Sperre der Bildrate: eine Umschaltung zur Zeit. Der Flush des DECON
+	 * hält sie von der Entscheidung bis nach dem Auslösen des Bildes
+	 * (gs101_dsim_flush_begin/_end), debugfs „hz“ und die
+	 * Leerlauf-Absenkung nehmen sie ebenfalls. Reihenfolge: hz_lock, dann
+	 * die Sperre des Panels, dann cmd_lock. Die Felder darunter stehen
+	 * unter hz_lock; debugfs liest die Zähler ohne Sperre.
+	 */
+	struct mutex hz_lock;
+	unsigned int hz_modus;		/* Bildrate des DRM-Modus (Commit bzw. Einschalten) */
+	unsigned int hz_fest;		/* debugfs „hz“: 60/90 = von Hand, 0 = Modus */
+	unsigned int hz_wechsel;	/* Panel-Befehle zum Umschalten (Modus, debugfs „hz“) */
+	unsigned int hz_fehler;		/* gescheiterte Panel-Befehle (Umschalten und Anheben) */
+	unsigned int modus_nahtlos;	/* Moduswechsel im Flush (ohne Aus/An) */
+	unsigned int modus_voll;	/* Moduswechsel mit voller Init (Aus/An, Einschalten) */
+	/* 5e.1 Schritt 5: Leerlauf-Absenkung */
+	struct delayed_work idle_work;
+	unsigned long last_flush;	/* jiffies des letzten ausgelösten Bildes */
+	unsigned int idle_ab;		/* Panel auf 60 Hz abgesenkt */
+	unsigned int idle_auf;		/* vor dem nächsten Bild wieder auf 90 Hz */
+	unsigned int idle_dunkel;	/* nicht abgesenkt: untere Helligkeitszone */
+	unsigned int idle_fehler;	/* Befehl zum Absenken gescheitert */
 	struct dentry *hz_file;
 	struct dentry *ulps_file;
 	unsigned int ulps_ok, ulps_fehler;
@@ -259,8 +302,9 @@ static int gs101_dsim_show(struct seq_file *s, void *data)
 	seq_printf(s, "Rettungen    %u (in Folge %u)\n", dsim->recoveries, dsim->recover_streak);
 	seq_printf(s, "Abläufe      Init %d, Stopp %d, ULPS-Eintritt %d, ULPS-Austritt %d Schritte\n",
 		   dsim->n_init, dsim->n_stop, dsim->n_ulps_in, dsim->n_ulps_out);
-	seq_printf(s, "Bildrate     eingestellt %u Hz, DSIM %u Hz (Wechsel %u, Fehler %u, Register im Betrieb umgestellt %u)\n",
-		   dsim->hz_soll, dsim->hz, dsim->hz_wechsel, dsim->hz_fehler,
+	seq_printf(s, "Bildrate     eingestellt %u Hz, DSIM %u Hz (Modus %u, von Hand %u, Wechsel %u, Fehler %u, Register im Betrieb umgestellt %u)\n",
+		   dsim->hz_soll, dsim->hz, READ_ONCE(dsim->hz_modus), READ_ONCE(dsim->hz_fest),
+		   READ_ONCE(dsim->hz_wechsel), READ_ONCE(dsim->hz_fehler),
 		   dsim->hz_reg_writes);
 	if (dsim->ulps_ok || dsim->ulps_fehler)
 		seq_printf(s, "ULPS-Probe   ok %u, Fehler %u; zuletzt DPHY_STATUS vor 0x%08x, im ULPS 0x%08x, nach 0x%08x, LINK_STATUS1 nach Austritt 0x%08x, nach Befehl 0x%08x, Eintritt %d (%lld µs), Austritt %d (%lld µs), NOP %d, Lesen %d (Power-Mode 0x%02x)\n",
@@ -928,6 +972,8 @@ static void gs101_dsim_log_stop(struct gs101_dsim *dsim, int ret)
 			ret, pll, stat, mc);
 }
 
+static void gs101_dsim_enable_rate(struct gs101_dsim *dsim, unsigned int hz);
+
 /*
  * Encoder an: läuft nach Panel-prepare (nur Versorgung) und vor
  * Panel-enable (Reset + Befehle), wie Androids dsim_encoder_enable.
@@ -938,6 +984,7 @@ static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
 	struct gs101_dsim *dsim = encoder_to_dsim(encoder);
 	struct drm_crtc *crtc = drm_atomic_get_new_crtc_for_encoder(state, encoder);
 	struct drm_crtc_state *old = crtc ? drm_atomic_get_old_crtc_state(state, crtc) : NULL;
+	struct drm_crtc_state *new;
 	int ret;
 
 	/*
@@ -966,6 +1013,15 @@ static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
 	scoped_guard(mutex, &dsim->cmd_lock)
 		if (dsim->state == GS101_DSIM_ADOPTED || dsim->state == GS101_DSIM_ON)
 			return;
+	/*
+	 * 5e.1 Schritt 3: Bildrate des neuen Modus übernehmen, bevor DSIM und
+	 * Panel eingerichtet werden (Android: Encoder-atomic_mode_set und
+	 * exynos_panel_bridge_mode_set laufen vor dem Einschalten und merken
+	 * nur). Ohne cmd_lock: Sperrenfolge hz_lock, Panel, cmd_lock.
+	 */
+	new = crtc ? drm_atomic_get_new_crtc_state(state, crtc) : NULL;
+	if (new)
+		gs101_dsim_enable_rate(dsim, gs101_mode_hz(drm_mode_vrefresh(&new->mode)));
 	/* Android _dsim_enable: beschäftigt (sperrt SICD), auch wenn die Init scheitert */
 	exynos_update_ip_idle_status(dsim->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 	/*
@@ -987,10 +1043,13 @@ static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
 	if (!ret) {
 		dsim->phy_isolated = false;
 		/*
-		 * 5e.1: Volle Init mit der eingestellten Bildrate, wie Androids
-		 * Encoder-atomic_mode_set vor dem Einschalten (dsim->config trägt
-		 * die Bildrate des Modus in dsim_reg_init). Das Panel bekommt
-		 * dieselbe gleich danach in seiner Init (s6e3fc3_init).
+		 * 5e.1: Volle Init mit der eingestellten Bildrate (oben aus dem
+		 * Modus übernommen), wie Androids Encoder-atomic_mode_set vor dem
+		 * Einschalten (dsim->config trägt die Bildrate des Modus in
+		 * dsim_reg_init). Das Panel bekommt dieselbe gleich danach in
+		 * seiner Init (s6e3fc3_init) – der erste Flush findet dann nichts
+		 * umzustellen und sendet keinen Befehl in die Sperre zwischen
+		 * TE-an und erstem Bild.
 		 */
 		dsim->hz = dsim->hz_soll;
 		ret = gs101_dsim_run(dsim, gs101_dsim_init_ops(dsim), dsim->n_init, "Init",
@@ -1146,16 +1205,180 @@ static int gs101_dsim_set_rate(struct gs101_dsim *dsim, unsigned int hz)
 }
 
 /*
- * Bildrate von Hand umschalten (debugfs „hz“). Ablauf wie Androids
- * decon_seamless_mode_set(): erst der Panel-Befehl, dann die DSIM-Register;
- * kein Aus/An, kein PLL-Wechsel. Vorher wie der Schalter „hibernation“
- * sperren und austreten: Der Austritts-Commit überträgt ein Bild, danach
- * nimmt der DSIM Befehle an. Bei Display aus merken sich Panel und DSIM die
- * Bildrate nur; das nächste Einschalten sendet bzw. schreibt sie.
+ * 5e.1 Schritte 3 und 5: die eingestellte Bildrate herstellen, Ablauf wie
+ * Androids decon_seamless_mode_set(): erst der Panel-Befehl
+ * (drm_bridge_chain_mode_set → s6e3fc3_change_frequency), dann die
+ * DSIM-Register (atomic_mode_set → dsim_reg_set_vrr_config); kein Aus/An,
+ * kein PLL-Wechsel. Eingestellt ist die Bildrate des DRM-Modus oder die von
+ * Hand festgelegte. Verglichen wird mit dem Stand der Hardware
+ * (gs101_rate_act): Derselbe Weg hebt die Leerlauf-Absenkung auf (Panel 60,
+ * DSIM 90 – nur der Panel-Befehl) und holt einen gescheiterten Befehl nach.
+ * Ist das Panel nicht an, merken sich Panel und DSIM die Bildrate nur.
  *
  * Scheitert der Panel-Befehl, ist die Bildrate des Panels unbekannt: Der
- * DSIM geht dann auf 90 Hz (nie unter die Panel-Rate, Plan 4.1) und folgt
- * bei der nächsten vollen Init wieder der eingestellten.
+ * DSIM geht dann auf 90 Hz (nie unter die Panel-Rate, Plan 4.1); der
+ * nächste Commit sendet erneut.
+ */
+static int gs101_dsim_apply_rate(struct gs101_dsim *dsim)
+{
+	unsigned int soll = dsim->hz_fest ?: dsim->hz_modus;
+	unsigned int p_soll = 0, p_sent = 0, hz, ziel, act;
+	int ret = 0, ret2 = 0;
+
+	lockdep_assert_held(&dsim->hz_lock);
+	scoped_guard(mutex, &dsim->cmd_lock) {
+		dsim->hz_soll = soll;
+		hz = dsim->hz;
+	}
+	if (s6e3fc3_get_refresh(dsim->panel, &p_soll, &p_sent))
+		return -ENODEV;
+	act = gs101_rate_act(soll, p_soll, p_sent, hz);
+	if (!act)
+		return 0;
+	if (act & GS101_RATE_PANEL) {
+		ret = s6e3fc3_set_refresh(dsim->panel, soll);
+		if (ret < 0) {
+			dsim->hz_fehler++;
+			dev_warn_ratelimited(dsim->dev,
+					     "Bildrate %u Hz: Panel-Befehl gescheitert (%d), DSIM auf 90 Hz\n",
+					     soll, ret);
+		} else if (ret > 0) {
+			/* Panel lief abgesenkt (merkt 90, bekam 60) und geht zurück auf 90 */
+			if (soll == GS101_HZ_90 && p_soll == GS101_HZ_90 &&
+			    p_sent == GS101_HZ_60)
+				dsim->idle_auf++;
+			else
+				dsim->hz_wechsel++;
+		}
+	}
+	ziel = gs101_rate_dsim_after_panel(soll, ret);
+	if (ziel != hz)
+		ret2 = gs101_dsim_set_rate(dsim, ziel);
+	return ret < 0 ? ret : ret2;
+}
+
+/*
+ * Encoder-enable vor der vollen Init: Bildrate des neuen Modus merken –
+ * Panel (für seine Init) und DSIM (hz_soll). Gesendet wird hier nichts.
+ */
+static void gs101_dsim_enable_rate(struct gs101_dsim *dsim, unsigned int hz)
+{
+	unsigned int soll;
+
+	guard(mutex)(&dsim->hz_lock);
+	if (dsim->hz_modus != hz) {
+		dsim->hz_modus = hz;
+		dsim->modus_voll++;
+	}
+	soll = dsim->hz_fest ?: dsim->hz_modus;
+	s6e3fc3_note_refresh(dsim->panel, soll);
+	scoped_guard(mutex, &dsim->cmd_lock)
+		dsim->hz_soll = soll;
+}
+
+/* der DSIM der Karte (es gibt genau einen Encoder dieses Treibers) */
+static struct gs101_dsim *gs101_dsim_find(struct drm_device *drm)
+{
+	struct drm_encoder *encoder;
+
+	drm_for_each_encoder(encoder, drm)
+		if (encoder->helper_private == &gs101_dsim_encoder_helpers)
+			return encoder_to_dsim(encoder);
+	return NULL;
+}
+
+static unsigned long gs101_dsim_idle_delay(void)
+{
+	return msecs_to_jiffies(max_t(unsigned int, READ_ONCE(gs101_idle_delay_ms),
+				      GS101_IDLE_MIN_MS));
+}
+
+/*
+ * Flush des DECON, vor decon_reg_start (Androids decon_atomic_flush →
+ * decon_seamless_mode_set): Bildrate des Modus @hz herstellen und den
+ * Zeitgeber der Leerlauf-Absenkung auf „jetzt + idle_delay_ms“ stellen.
+ * Kommt mit gehaltener hz_lock zurück; gs101_dsim_flush_end() gibt sie
+ * frei, wenn das Bild ausgelöst ist. Der DSIM läuft hier (Encoder-enable
+ * bzw. Hibernation-Austritt sind durch) und nimmt Befehle an, außer direkt
+ * nach dem Einschalten – dann gibt es nichts umzustellen (siehe
+ * gs101_dsim_encoder_enable).
+ */
+struct gs101_dsim *gs101_dsim_flush_begin(struct drm_crtc *crtc, unsigned int hz)
+{
+	struct gs101_dsim *dsim = gs101_dsim_find(crtc->dev);
+
+	if (!dsim || !dsim->panel)
+		return NULL;
+	mutex_lock(&dsim->hz_lock);
+	if (dsim->hz_modus != hz) {
+		dsim->hz_modus = hz;
+		dsim->modus_nahtlos++;
+	}
+	gs101_dsim_apply_rate(dsim);
+	dsim->last_flush = jiffies;
+	if (gs101_idle_wanted(READ_ONCE(gs101_panel_idle), dsim->hz_modus, dsim->hz_fest))
+		mod_delayed_work(system_dfl_wq, &dsim->idle_work, gs101_dsim_idle_delay());
+	return dsim;
+}
+
+void gs101_dsim_flush_end(struct gs101_dsim *dsim)
+{
+	if (dsim)
+		mutex_unlock(&dsim->hz_lock);
+}
+
+/*
+ * 5e.1 Schritt 5: Leerlauf-Absenkung. idle_delay_ms nach dem letzten
+ * ausgelösten Bild geht das Panel von 90 auf 60 Hz; Modus und DSIM-Rate
+ * bleiben 90 (DSIM-Rate ≥ Panel-Rate ist unschädlich). Der nächste Flush
+ * sieht Panel ≠ Modus und sendet vor dem Bild wieder 90 Hz.
+ *
+ * Hibernation: Die Arbeit läuft lange nach dem Eintritt (50 ms). Der Befehl
+ * geht wie die Helligkeit über gs101_dsim_transfer: Runtime-Resume weckt
+ * nur den DSIM (über den Gerätelink Domänen und Takte), der DECON bleibt
+ * gestoppt, es gibt kein Bild und keinen Commit; 20 ms später geht der DSIM
+ * wieder in ULPS. Je Stillstand also genau ein zusätzliches Wecken der
+ * Domänen, kein Bild. Bewusst nicht beim Eintritt in die Hibernation
+ * gesendet: Das wäre 50 ms statt Androids 1500 ms nach dem letzten Bild,
+ * jede kurze Pause begänne mit einem Bildratenwechsel.
+ *
+ * Nicht abgesenkt wird bei Display aus, bei von Hand festgelegter Bildrate
+ * und in der unteren Helligkeitszone (s6e3fc3_idle_lower).
+ */
+static void gs101_dsim_idle_work(struct work_struct *work)
+{
+	struct gs101_dsim *dsim = container_of(to_delayed_work(work), struct gs101_dsim,
+					       idle_work);
+	unsigned long due;
+	bool dunkel;
+	int ret;
+
+	guard(mutex)(&dsim->hz_lock);
+	if (!dsim->panel ||
+	    !gs101_idle_wanted(READ_ONCE(gs101_panel_idle), dsim->hz_modus, dsim->hz_fest))
+		return;
+	/* inzwischen kam ein Bild (der Flush hielt die Sperre): später erneut */
+	due = dsim->last_flush + gs101_dsim_idle_delay();
+	if (time_before(jiffies, due)) {
+		mod_delayed_work(system_dfl_wq, &dsim->idle_work, due - jiffies);
+		return;
+	}
+	ret = s6e3fc3_idle_lower(dsim->panel, READ_ONCE(gs101_idle_min_dbv), &dunkel);
+	if (ret > 0)
+		dsim->idle_ab++;
+	else if (ret < 0)
+		dsim->idle_fehler++;
+	else if (dunkel)
+		dsim->idle_dunkel++;
+}
+
+/*
+ * Bildrate von Hand festlegen (debugfs „hz“, Diagnose): 60 oder 90 gilt
+ * statt der Bildrate des Modus, 0 folgt wieder dem Modus. Vorher wie der
+ * Schalter „hibernation“ sperren und austreten: Der Austritts-Commit
+ * überträgt ein Bild, danach nimmt der DSIM Befehle sicher an. Umgestellt
+ * wird auf demselben Weg wie im Commit (gs101_dsim_apply_rate). Eine
+ * festgelegte Bildrate schaltet die Leerlauf-Absenkung ab.
  *
  * Nie unter Modeset-Sperren oder aus einem Commit (gs101_hiber_block_exit).
  */
@@ -1163,30 +1386,23 @@ static int gs101_dsim_switch_rate(struct gs101_dsim *dsim, unsigned int hz)
 {
 	struct drm_device *drm = dsim->encoder.dev;
 	struct gs101_hiber *hiber;
-	int ret, ret2;
+	unsigned int soll;
+	int ret;
 
 	if (!drm || !dsim->panel)
 		return -ENODEV;
 	hiber = gs101_decon_hiber(drm_crtc_from_index(drm, 0));
 	gs101_hiber_block_exit(hiber);
 	scoped_guard(mutex, &dsim->hz_lock) {
-		scoped_guard(mutex, &dsim->cmd_lock)
-			dsim->hz_soll = hz;
-		ret = s6e3fc3_set_refresh(dsim->panel, hz);
-		ret2 = gs101_dsim_set_rate(dsim, ret ? GS101_HZ_90 : hz);
-		scoped_guard(mutex, &dsim->cmd_lock) {
-			dsim->hz_wechsel++;
-			if (ret || ret2)
-				dsim->hz_fehler++;
-		}
+		dsim->hz_fest = hz;
+		soll = dsim->hz_fest ?: dsim->hz_modus;
+		ret = gs101_dsim_apply_rate(dsim);
 	}
 	gs101_hiber_unblock_enter(hiber);
-	if (ret)
-		dev_warn(dsim->dev, "Bildrate %u Hz: Panel-Befehl gescheitert (%d), DSIM auf 90 Hz\n",
-			 hz, ret);
-	else
-		dev_info(dsim->dev, "Bildrate %u Hz eingestellt\n", hz);
-	return ret ?: ret2;
+	if (!ret)
+		dev_info(dsim->dev, "Bildrate %u Hz eingestellt (%s)\n", soll,
+			 hz ? "von Hand" : "Modus");
+	return ret;
 }
 
 static ssize_t gs101_dsim_hz_write(struct file *file, const char __user *ubuf,
@@ -1199,45 +1415,49 @@ static ssize_t gs101_dsim_hz_write(struct file *file, const char __user *ubuf,
 	ret = kstrtouint_from_user(ubuf, len, 0, &hz);
 	if (ret)
 		return ret;
-	if (gs101_dsim_rate_idx(hz) < 0)
+	/* 0 = wieder dem Modus folgen */
+	if (hz && gs101_dsim_rate_idx(hz) < 0)
 		return -EINVAL;
-	if (hz != GS101_HZ_60 && READ_ONCE(gs101_nur_60hz))
+	if (hz == GS101_HZ_90 && READ_ONCE(gs101_nur_60hz))
 		return -EPERM;
 	ret = gs101_dsim_switch_rate(dsim, hz);
 	return ret ?: len;
 }
 
-/* eingestellt/Panel/DSIM; Panel 0 = unbekannt oder aus. Ohne cmd_lock aufrufen. */
+/*
+ * eingestellt/DSIM und was das Panel sich gemerkt hat bzw. zuletzt bekam
+ * (0 = unbekannt oder aus). Ohne cmd_lock aufrufen.
+ */
 static void gs101_dsim_rates(struct gs101_dsim *dsim, unsigned int *soll,
-			     unsigned int *panel, unsigned int *hz)
+			     unsigned int *panel_soll, unsigned int *panel,
+			     unsigned int *hz)
 {
-	unsigned int panel_soll;
-
 	scoped_guard(mutex, &dsim->cmd_lock) {
 		*soll = dsim->hz_soll;
 		*hz = dsim->hz;
 	}
 	/* Panel-Sperre nie unter cmd_lock: Das Panel sendet unter seiner Sperre */
-	if (s6e3fc3_get_refresh(dsim->panel, &panel_soll, panel))
+	if (s6e3fc3_get_refresh(dsim->panel, panel_soll, panel)) {
+		*panel_soll = 0;
 		*panel = 0;
+	}
 }
 
 static ssize_t gs101_dsim_hz_read(struct file *file, char __user *ubuf, size_t len,
 				  loff_t *ppos)
 {
 	struct gs101_dsim *dsim = file->private_data;
-	unsigned int soll, panel, hz, wechsel, fehler;
-	char buf[128];
+	unsigned int soll, panel_soll, panel, hz;
+	char buf[256];
 	int n;
 
-	gs101_dsim_rates(dsim, &soll, &panel, &hz);
-	scoped_guard(mutex, &dsim->cmd_lock) {
-		wechsel = dsim->hz_wechsel;
-		fehler = dsim->hz_fehler;
-	}
+	gs101_dsim_rates(dsim, &soll, &panel_soll, &panel, &hz);
 	n = scnprintf(buf, sizeof(buf),
-		      "eingestellt %u, Panel %u, DSIM %u Hz (nur_60hz %d, Wechsel %u, Fehler %u)\n",
-		      soll, panel, hz, READ_ONCE(gs101_nur_60hz), wechsel, fehler);
+		      "eingestellt %u, Panel %u, DSIM %u Hz (Modus %u, von Hand %u, nur_60hz %d, Wechsel %u, Fehler %u, Leerlauf ab %u/auf %u)\n",
+		      soll, panel, hz, READ_ONCE(dsim->hz_modus), READ_ONCE(dsim->hz_fest),
+		      READ_ONCE(gs101_nur_60hz), READ_ONCE(dsim->hz_wechsel),
+		      READ_ONCE(dsim->hz_fehler), READ_ONCE(dsim->idle_ab),
+		      READ_ONCE(dsim->idle_auf));
 	return simple_read_from_buffer(ubuf, len, ppos, buf, n);
 }
 
@@ -1249,20 +1469,27 @@ static const struct file_operations gs101_dsim_hz_fops = {
 	.llseek = default_llseek,
 };
 
-/* Zeile „Bildrate“ für debugfs „decon“ (5e.1 Schritt 1) */
+/* Zeilen zu Bildrate, Moduswechsel und Leerlauf-Absenkung für debugfs „decon“ */
 void gs101_dsim_rate_show(struct drm_device *drm, struct seq_file *s)
 {
-	unsigned int soll, panel, hz;
-	struct drm_encoder *encoder;
+	struct gs101_dsim *dsim = gs101_dsim_find(drm);
+	unsigned int soll, panel_soll, panel, hz;
 
-	drm_for_each_encoder(encoder, drm) {
-		if (encoder->helper_private != &gs101_dsim_encoder_helpers)
-			continue;
-		gs101_dsim_rates(encoder_to_dsim(encoder), &soll, &panel, &hz);
-		seq_printf(s, "Bildrate       eingestellt %u, Panel %u, DSIM %u Hz\n",
-			   soll, panel, hz);
+	if (!dsim)
 		return;
-	}
+	gs101_dsim_rates(dsim, &soll, &panel_soll, &panel, &hz);
+	seq_printf(s, "Bildrate       eingestellt %u, Panel %u, DSIM %u Hz (Modus %u, von Hand %u)\n",
+		   soll, panel, hz, READ_ONCE(dsim->hz_modus), READ_ONCE(dsim->hz_fest));
+	seq_printf(s, "Moduswechsel   nahtlos %u, mit voller Init %u; Panel-Befehle %u, Fehler %u\n",
+		   READ_ONCE(dsim->modus_nahtlos), READ_ONCE(dsim->modus_voll),
+		   READ_ONCE(dsim->hz_wechsel), READ_ONCE(dsim->hz_fehler));
+	seq_printf(s, "Leerlauf       %s: abgesenkt %u, angehoben %u, gesperrt (Helligkeit) %u, Fehler %u (panel_idle %d, %u ms, über DBV %d)\n",
+		   panel_soll == GS101_HZ_90 && panel == GS101_HZ_60 ?
+		   "Panel abgesenkt auf 60 Hz" : "nicht abgesenkt",
+		   READ_ONCE(dsim->idle_ab), READ_ONCE(dsim->idle_auf),
+		   READ_ONCE(dsim->idle_dunkel), READ_ONCE(dsim->idle_fehler),
+		   READ_ONCE(gs101_panel_idle), READ_ONCE(gs101_idle_delay_ms),
+		   READ_ONCE(gs101_idle_min_dbv));
 }
 
 /*
@@ -1382,6 +1609,7 @@ static void gs101_dsim_cleanup(void *data)
 	debugfs_remove(dsim->hz_file);
 	debugfs_remove(dsim->ulps_file);
 	debugfs_remove(dsim->recover_file);
+	cancel_delayed_work_sync(&dsim->idle_work);
 	cancel_work_sync(&dsim->recover_work);
 }
 
@@ -1432,6 +1660,7 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 	dsim->idle_ip = -1;
 	platform_set_drvdata(pdev, dsim);
 	INIT_WORK(&dsim->recover_work, gs101_dsim_recover_work);
+	INIT_DELAYED_WORK(&dsim->idle_work, gs101_dsim_idle_work);
 	dsim->next_recover = jiffies;
 	ret = devm_mutex_init(dev, &dsim->cmd_lock);
 	if (ret)
@@ -1442,6 +1671,7 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 	/* Übernahme: Der Bootloader hinterlässt DSIM und Panel in 60 Hz */
 	dsim->hz_soll = GS101_HZ_60;
 	dsim->hz = GS101_HZ_60;
+	dsim->hz_modus = GS101_HZ_60;
 
 	ret = gs101_dsim_map(pdev, "dsi", &dsim->regs, &dsim->regs_phys);
 	if (!ret)

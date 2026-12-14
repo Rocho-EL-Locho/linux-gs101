@@ -81,6 +81,13 @@ struct sysmmu_drvdata {
 	unsigned int n_ctrl_abweichend;
 	u32 ctrl_resume;	/* zuletzt im Resume gelesen */
 	u32 ctrl_abweichend;	/* zuletzt abweichend gelesen */
+	/* Diagnose (vor Schritt 5): unerwartetes CTRL näher bestimmen */
+	unsigned int n_ctrl_unerwartet;
+	unsigned int resume_unerwartet;	/* Nummer des Resume dazu */
+	u32 ctrl_zweit;		/* zweites Lesen von CTRL im selben Resume */
+	u32 version_unerwartet;	/* VERSION (roh) im selben Resume */
+	/* Einschaltfolgen, die fehlende Reset-Bits in CTRL ergänzt haben */
+	unsigned int n_ctrl_ergaenzt;
 
 	/* debugfs „lesen“ (Schritt 1) */
 	struct mutex lesen_lock;	/* ein Lesebefehl zur Zeit */
@@ -244,8 +251,12 @@ static inline sysmmu_pte_t *section_entry(sysmmu_pte_t *pgtable,
 /*
  * Im Port: MMU_CTRL nach Reset bzw. nach jedem Einschalten der
  * Energiedomäne, am Gerät gelesen (DPU0–2, Schritt 1). An-Bit 0 = Durchlass.
+ * Im Zustand, den der Bootloader hinterlässt (Domäne noch nie von Linux
+ * aus- und eingeschaltet), liest CTRL dagegen 0 (r292).
  */
 #define MMU_CTRL_RESET			0x24
+/* MMU_VERSION (roh) der DPU-SysMMUs, am Gerät gelesen: Block erreichbar */
+#define MMU_VERSION_DPU			0x80200001
 
 #define CFG_MASK_GLOBAL			0x00000F80 /* Bit 11, 10-7 */
 #define CFG_MASK_VM			0xB00F1004 /* Bit 31, 29, 28, 19-16, 12, 2 */

@@ -118,6 +118,15 @@ module_param(lesen, bool, 0644);
 MODULE_PARM_DESC(lesen,
 		 "Registerlesen über debugfs und CTRL-Diagnose im Resume erlauben (Vorgabe 1)");
 
+/*
+ * Nur im Port: Die Einschaltfolge ergänzt in MMU_CTRL die Bits des
+ * Reset-Werts (0x24), wenn sie fehlen. 0 = wörtlich Android (CTRL | An).
+ */
+static bool ctrl_reset = true;
+module_param(ctrl_reset, bool, 0444);
+MODULE_PARM_DESC(ctrl_reset,
+		 "Einschaltfolge ergänzt fehlende Reset-Bits 0x24 in MMU_CTRL (Vorgabe 1; 0 = wie Android)");
+
 static const unsigned int sysmmu_reg_set[MAX_SET_IDX][MAX_REG_IDX] = {
 	/* Default without VM */
 	{
@@ -283,6 +292,23 @@ static inline void __sysmmu_enable(struct sysmmu_drvdata *data)
 {
 	unsigned int vid;
 	u32 ctrl_val = readl_relaxed(data->sfrbase + REG_MMU_CTRL);
+
+	/*
+	 * Nur im Port. Android schreibt am Ende „gelesener Wert | An“ und
+	 * verlässt sich darauf, dass CTRL auf dem Reset-Wert 0x24 steht (so
+	 * nach jedem Einschalten der Energiedomäne, am Gerät 311× gelesen).
+	 * Solange die Domäne noch im Zustand des Bootloaders ist – das erste
+	 * Resume beim Probe von gs101-drm, bei laufendem Bootbild –, liest
+	 * CTRL aber 0 (r292), und die wörtliche Folge schriebe 0x01 statt
+	 * 0x25: Übersetzung an ohne Bit 2 (CTRL_INT_ENABLE, der Seitenfehler
+	 * bliebe im Stall-Modus stumm) und ohne Bit 5. Deshalb die Bits des
+	 * Reset-Werts ergänzen; so steht CTRL in der ersten Sitzung wie in
+	 * jeder späteren. Schalter samsung_iommu.ctrl_reset=0 = wie Android.
+	 */
+	if (ctrl_reset && (ctrl_val & MMU_CTRL_RESET) != MMU_CTRL_RESET) {
+		ctrl_val |= MMU_CTRL_RESET;
+		data->n_ctrl_ergaenzt++;
+	}
 
 	if (!data->no_block_mode)
 		writel_relaxed(ctrl_val | CTRL_MMU_BLOCK, data->sfrbase + REG_MMU_CTRL);
@@ -1380,6 +1406,16 @@ static int sysmmu_status_show(struct seq_file *s, void *unused)
 	if (data->n_ctrl_abweichend)
 		seq_printf(s, ", zuletzt abweichend 0x%08x", data->ctrl_abweichend);
 	seq_puts(s, ")\n");
+	seq_printf(s, "CTRL unerwartet: %u", data->n_ctrl_unerwartet);
+	if (data->n_ctrl_unerwartet)
+		seq_printf(s, " (zuletzt Resume Nr. %u: zweites Lesen 0x%08x, VERSION 0x%08x = %s)",
+			   data->resume_unerwartet, data->ctrl_zweit,
+			   data->version_unerwartet,
+			   data->version_unerwartet == MMU_VERSION_DPU ?
+			   "erreichbar" : "nicht erreichbar");
+	seq_putc(s, '\n');
+	seq_printf(s, "CTRL-Reset-Bits ergänzt: %u (Schalter ctrl_reset=%d)\n",
+		   data->n_ctrl_ergaenzt, ctrl_reset);
 	seq_printf(s, "Fehler: %u\n", data->n_fehler);
 	seq_printf(s, "unerwartete Interrupts: %u%s\n", data->n_irq_unerwartet,
 		   data->irq_gesperrt ? " (Leitung gesperrt)" : "");
@@ -1538,8 +1574,13 @@ static int __maybe_unused samsung_sysmmu_runtime_suspend(struct device *sysmmu)
  * einem Suspend ohne Aus der Domäne der erwartete Wert, weil Androids
  * Abschaltfolge ohne Blockmodus das An-Bit stehen lässt. Gelesen wird vor
  * der Einschaltfolge; __sysmmu_enable() liest CTRL danach selbst.
- * Rückgabe: true, wenn im Durchlass ein anderer Wert als der Reset-Wert
- * gelesen wurde.
+ *
+ * Jeder andere Wert ist unerwartet (r292: 0 in den beiden Resumes beim
+ * Start). Dann zusätzlich CTRL ein zweites Mal und MMU_VERSION lesen –
+ * beides Register, die Android im selben Zustand auch liest: Liefert
+ * VERSION 0x80200001, ist der Block erreichbar und getaktet, und der Wert
+ * ist der Inhalt von CTRL; lesen alle drei 0, antwortet der Block nicht.
+ * Rückgabe: true bei einem unerwarteten Wert.
  */
 static bool sysmmu_pruefe_ctrl(struct sysmmu_drvdata *drvdata)
 {
@@ -1557,14 +1598,24 @@ static bool sysmmu_pruefe_ctrl(struct sysmmu_drvdata *drvdata)
 	drvdata->n_ctrl_abweichend++;
 	drvdata->ctrl_abweichend = ctrl;
 
-	return drvdata->attached_count[0] == 0;
+	if (drvdata->attached_count[0] > 0 &&
+	    ctrl == (MMU_CTRL_RESET | CTRL_MMU_ENABLE))
+		return false;
+
+	drvdata->n_ctrl_unerwartet++;
+	drvdata->resume_unerwartet = drvdata->n_resume;
+	drvdata->ctrl_zweit = readl_relaxed(drvdata->sfrbase + REG_MMU_CTRL);
+	drvdata->version_unerwartet = readl_relaxed(drvdata->sfrbase +
+						    REG_MMU_VERSION);
+
+	return true;
 }
 
 static int __maybe_unused samsung_sysmmu_runtime_resume(struct device *sysmmu)
 {
 	unsigned long flags;
 	struct sysmmu_drvdata *drvdata = dev_get_drvdata(sysmmu);
-	bool abweichend;
+	bool abweichend, kunde;
 	int ret;
 
 	/* Nur im Port: Takt „gate“, siehe Probe */
@@ -1578,7 +1629,8 @@ static int __maybe_unused samsung_sysmmu_runtime_resume(struct device *sysmmu)
 	drvdata->rpm_resume = true;
 	drvdata->n_resume++;
 	abweichend = sysmmu_pruefe_ctrl(drvdata);
-	if (drvdata->attached_count[0] > 0) {
+	kunde = drvdata->attached_count[0] > 0;
+	if (kunde) {
 		__sysmmu_enable(drvdata);
 		drvdata->n_enable++;
 	}
@@ -1586,8 +1638,14 @@ static int __maybe_unused samsung_sysmmu_runtime_resume(struct device *sysmmu)
 
 	if (abweichend)
 		dev_warn_ratelimited(sysmmu,
-				     "Durchlass, aber CTRL 0x%08x statt 0x%02x nach dem Resume\n",
-				     drvdata->ctrl_abweichend, MMU_CTRL_RESET);
+				     "%s, aber CTRL 0x%08x statt 0x%02x nach dem Resume Nr. %u (zweites Lesen 0x%08x, VERSION 0x%08x: Block %s)\n",
+				     kunde ? "Übersetzung" : "Durchlass",
+				     drvdata->ctrl_abweichend, MMU_CTRL_RESET,
+				     drvdata->resume_unerwartet,
+				     drvdata->ctrl_zweit,
+				     drvdata->version_unerwartet,
+				     drvdata->version_unerwartet == MMU_VERSION_DPU ?
+				     "erreichbar" : "nicht erreichbar");
 
 	return 0;
 }

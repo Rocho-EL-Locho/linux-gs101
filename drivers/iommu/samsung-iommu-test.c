@@ -674,8 +674,136 @@ static void sysmmu_test_rpm_mit_kunde(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_resume(t->dev));
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_suspend(t->dev));
 	KUNIT_EXPECT_EQ(test, modell.n_schreiben, 0);
-	/* nur die CTRL-Diagnose des Resume */
-	KUNIT_EXPECT_EQ(test, modell.n_lesen, 1);
+	/*
+	 * nur die CTRL-Diagnose des Resume: CTRL steht noch auf 0x25, ohne
+	 * Kunden unerwartet, also CTRL zweimal und VERSION
+	 */
+	KUNIT_EXPECT_EQ(test, modell.n_lesen, 3);
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_unerwartet, 1);
+	/* 0x25 nach dem Suspend ohne Aus der Domäne war mit Kunde erwartet */
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_ergaenzt, 0);
+}
+
+/*
+ * Zustand des Bootloaders (r292): CTRL liest 0 statt 0x24. Die
+ * Einschaltfolge ergänzt die Reset-Bits und schreibt zuletzt 0x25 wie in
+ * jeder späteren Sitzung; mit samsung_iommu.ctrl_reset=0 wörtlich Android
+ * (0 | An = 0x01). Alle übrigen Schreibzugriffe sind dieselben.
+ */
+static void sysmmu_test_einschalten_ctrl_null(struct kunit *test)
+{
+	struct sysmmu_test *t = test->priv;
+	struct sysmmu_drvdata *data = t->data;
+
+	sysmmu_test_hw(test, DPU_CAPA1, dpu01_tlb, ARRAY_SIZE(dpu01_tlb));
+	modell.reg[REG_MMU_CTRL / 4] = 0;
+
+	KUNIT_ASSERT_TRUE(test, ctrl_reset);
+	KUNIT_ASSERT_EQ(test, 0,
+			samsung_sysmmu_attach_client(t->domain, &t->client, t->dev));
+	KUNIT_EXPECT_EQ(test, modell.n_schreiben, DPU01_N_EIN);
+	sysmmu_erwarte_einschaltfolge(test, 0);
+	KUNIT_EXPECT_EQ(test, modell.reg[REG_MMU_CTRL / 4], 0x25U);
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_ergaenzt, 1);
+	samsung_sysmmu_detach_client(&t->client, t->dev);
+
+	/* Nur ein Bit fehlt (0x20): ebenfalls auf 0x25 */
+	modell.reg[REG_MMU_CTRL / 4] = 0x20;
+	modell_log_leeren();
+	KUNIT_ASSERT_EQ(test, 0,
+			samsung_sysmmu_attach_client(t->domain, &t->client, t->dev));
+	ERWARTE_SCHREIBEN(test, DPU01_N_EIN - 1, REG_MMU_CTRL, 0x25);
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_ergaenzt, 2);
+	samsung_sysmmu_detach_client(&t->client, t->dev);
+
+	/* Fremde Bits bleiben, wie bei Android */
+	modell.reg[REG_MMU_CTRL / 4] = 0x124;
+	modell_log_leeren();
+	KUNIT_ASSERT_EQ(test, 0,
+			samsung_sysmmu_attach_client(t->domain, &t->client, t->dev));
+	ERWARTE_SCHREIBEN(test, DPU01_N_EIN - 1, REG_MMU_CTRL, 0x125);
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_ergaenzt, 2);
+	samsung_sysmmu_detach_client(&t->client, t->dev);
+
+	/* Schalter aus: wörtlich Android */
+	modell.reg[REG_MMU_CTRL / 4] = 0;
+	modell_log_leeren();
+	ctrl_reset = false;
+	KUNIT_EXPECT_EQ(test, 0,
+			samsung_sysmmu_attach_client(t->domain, &t->client, t->dev));
+	ctrl_reset = true;
+	KUNIT_ASSERT_EQ(test, modell.n_schreiben, DPU01_N_EIN);
+	ERWARTE_SCHREIBEN(test, DPU01_N_EIN - 1, REG_MMU_CTRL, 0x01);
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_ergaenzt, 2);
+	samsung_sysmmu_detach_client(&t->client, t->dev);
+}
+
+/*
+ * Diagnose im Resume: Ein unerwartetes CTRL (hier 0 wie in r292) wird
+ * gezählt und mit einem zweiten Lesen und MMU_VERSION näher bestimmt; im
+ * Durchlass bleibt es beim Lesen. Mit Kunde ist 0x25 erwartet (kein
+ * Zusatzlesen), 0 nicht – dann meldet die Diagnose, und die Einschaltfolge
+ * ergänzt die Reset-Bits.
+ */
+static void sysmmu_test_diagnose_ctrl_null(struct kunit *test)
+{
+	struct sysmmu_test *t = test->priv;
+	struct sysmmu_drvdata *data = t->data;
+
+	sysmmu_test_hw(test, DPU_CAPA1, dpu01_tlb, ARRAY_SIZE(dpu01_tlb));
+	modell.reg[REG_MMU_CTRL / 4] = 0;
+
+	/* Durchlass, Block erreichbar: drei Lesezugriffe, kein Schreiben */
+	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_resume(t->dev));
+	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_suspend(t->dev));
+	KUNIT_EXPECT_EQ(test, modell.n_schreiben, 0);
+	KUNIT_EXPECT_EQ(test, modell.n_lesen, 3);
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_abweichend, 1);
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_unerwartet, 1);
+	KUNIT_EXPECT_EQ(test, data->resume_unerwartet, 1);
+	KUNIT_EXPECT_EQ(test, data->ctrl_abweichend, 0U);
+	KUNIT_EXPECT_EQ(test, data->ctrl_zweit, 0U);
+	KUNIT_EXPECT_EQ(test, data->version_unerwartet, (u32)MMU_VERSION_DPU);
+	KUNIT_EXPECT_EQ(test, modell.reg[REG_MMU_CTRL / 4], 0U);
+
+	/* Block antwortet nicht: auch VERSION liest 0 */
+	modell.reg[REG_MMU_VERSION / 4] = 0;
+	modell_log_leeren();
+	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_resume(t->dev));
+	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_suspend(t->dev));
+	KUNIT_EXPECT_EQ(test, modell.n_schreiben, 0);
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_unerwartet, 2);
+	KUNIT_EXPECT_EQ(test, data->resume_unerwartet, 2);
+	KUNIT_EXPECT_EQ(test, data->version_unerwartet, 0U);
+	modell.reg[REG_MMU_VERSION / 4] = DPU_VERSION;
+
+	/* Mit Kunde (Runtime-PM an, ruhend): Anbinden merkt nur die Tabelle */
+	pm_runtime_enable(t->dev);
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, sysmmu_test_rpm_aus, t->dev));
+	KUNIT_ASSERT_EQ(test, 0,
+			samsung_sysmmu_attach_client(t->domain, &t->client, t->dev));
+
+	/* erstes Resume im Bootloader-Zustand: gemeldet, 0x25 geschrieben */
+	modell_log_leeren();
+	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_resume(t->dev));
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_unerwartet, 3);
+	KUNIT_EXPECT_EQ(test, data->resume_unerwartet, 3);
+	KUNIT_EXPECT_EQ(test, modell.n_schreiben, DPU01_N_EIN);
+	sysmmu_erwarte_einschaltfolge(test, 0);
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_ergaenzt, 1);
+
+	/* Suspend/Resume ohne Aus der Domäne: 0x25 ist erwartet, ein Lesen mehr */
+	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_suspend(t->dev));
+	modell_log_leeren();
+	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_resume(t->dev));
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_abweichend, 4);
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_unerwartet, 3);
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_ergaenzt, 1);
+	sysmmu_erwarte_einschaltfolge(test, 0);
+	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_suspend(t->dev));
+
+	samsung_sysmmu_detach_client(&t->client, t->dev);
 }
 
 /* Zwei Kunden derselben Domäne zählen; eine fremde Tabelle wird abgewiesen */
@@ -898,10 +1026,14 @@ static void sysmmu_test_durchlass_mit_kunde(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_resume(t->dev));
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_suspend(t->dev));
 	KUNIT_EXPECT_EQ(test, modell.n_schreiben, 0);
-	KUNIT_EXPECT_EQ(test, modell.n_lesen, 1);
+	/* unerwartet: CTRL zweimal und VERSION gelesen */
+	KUNIT_EXPECT_EQ(test, modell.n_lesen, 3);
 	KUNIT_EXPECT_EQ(test, data->n_ctrl_gleich, 50);
 	KUNIT_EXPECT_EQ(test, data->n_ctrl_abweichend, 1);
+	KUNIT_EXPECT_EQ(test, data->n_ctrl_unerwartet, 1);
 	KUNIT_EXPECT_EQ(test, data->ctrl_abweichend, 0x25U);
+	KUNIT_EXPECT_EQ(test, data->ctrl_zweit, 0x25U);
+	KUNIT_EXPECT_EQ(test, data->version_unerwartet, (u32)MMU_VERSION_DPU);
 	KUNIT_EXPECT_EQ(test, modell.reg[REG_MMU_CTRL / 4], 0x25U);
 
 	/* Erneutes Anbinden der Identitätsdomäne (Kern nach Fehlern): weiter nichts */
@@ -969,6 +1101,8 @@ static struct kunit_case sysmmu_test_cases[] = {
 	KUNIT_CASE(sysmmu_test_abschnitt_ueber_leerer_tabelle),
 	KUNIT_CASE(sysmmu_test_einschalten_dpu),
 	KUNIT_CASE(sysmmu_test_einschalten_block),
+	KUNIT_CASE(sysmmu_test_einschalten_ctrl_null),
+	KUNIT_CASE(sysmmu_test_diagnose_ctrl_null),
 	KUNIT_CASE(sysmmu_test_cfg_bitweise),
 	KUNIT_CASE(sysmmu_test_ohne_kunden_kein_zugriff),
 	KUNIT_CASE(sysmmu_test_rpm_mit_kunde),

@@ -23,6 +23,8 @@
 #include <linux/of.h>
 #include <linux/regmap.h>
 
+#include "max77759_fg_model.h"
+
 /* Status register bits */
 #define STATUS_POR_BIT         (1 << 1)
 #define STATUS_BST_BIT         (1 << 3)
@@ -1497,6 +1499,31 @@ static void max17042_apply_battery_capacity(struct max17042_chip *chip,
 		 design, raw, vfsoc / 256);
 }
 
+/*
+ * Lokal (Pixel 6): Akkumodell des MAX77759-Messchips wie Android
+ * (max77759_fg_model.c). gs101_modell: 0 = aus (wie r296), 1 = Erkennung und
+ * debugfs, nur lesend, 2 = selbsttätig laden (ab Schritt 4, bis dahin wie 1).
+ * gs101_batt_id >= 0 erzwingt die Akku-ID (Androids maxim,force-batt-id).
+ *
+ * Offen für Schritt 3 (Laden): Das Modell stellt TaskPeriod von 0x1680 auf
+ * 0x2D00, ein Kapazitätsschritt zählt dann doppelt. chip->task_period wird
+ * nur im Probe gelesen und muss nach dem Laden neu gelesen werden, sonst
+ * sind alle charge_*-Werte um den Faktor 2 falsch. Und
+ * max17042_apply_battery_capacity (DesignCap 4524 aus monitored-battery)
+ * darf nicht mehr vor dem Laden schreiben: Das Modell bringt DesignCap
+ * 0x08D6 mit (bei 0x2D00 ebenfalls 4524 mAh), RepCap/MixCap bildet der Chip
+ * nach LdMdl selbst.
+ */
+static int gs101_modell = MAX77759_FG_MODELL_LESEN;
+module_param(gs101_modell, int, 0444);
+MODULE_PARM_DESC(gs101_modell,
+		 "MAX77759-Akkumodell: 0 aus, 1 nur lesen (Vorgabe), 2 laden (ab Schritt 4)");
+
+static int gs101_batt_id = -1;
+module_param(gs101_batt_id, int, 0444);
+MODULE_PARM_DESC(gs101_batt_id,
+		 "MAX77759-Akkumodell: Akku-ID erzwingen (-1 = aus dem Pack-EEPROM)");
+
 static int max17042_probe(struct i2c_client *client, struct device *dev, int irq,
 			  enum max170xx_chip_type chip_type)
 {
@@ -1626,6 +1653,14 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 		schedule_delayed_work(&chip->work, 0);
 	} else {
 		WRITE_ONCE(chip->init_complete, true);
+	}
+
+	if (chip->chip_type == MAXIM_DEVICE_TYPE_MAX77759) {
+		ret = max77759_fg_model_probe(dev, chip->regmap, chip->r_sns,
+					      gs101_modell, gs101_batt_id);
+		if (ret)
+			dev_warn(dev, "Akkumodell nicht eingerichtet (%d)\n",
+				 ret);
 	}
 
 	return 0;

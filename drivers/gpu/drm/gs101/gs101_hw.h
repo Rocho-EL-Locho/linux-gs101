@@ -104,6 +104,35 @@ enum gs101_dsim_disable_act gs101_dsim_disable_act(bool was_self_refresh,
 						   bool self_refresh);
 enum gs101_hiber_try gs101_hiber_try(bool enabled, int block_cnt,
 				     enum gs101_decon_state s);
+
+/*
+ * 5e.1 Schritt 1, Messmittel: Kennwerte der letzten Bilder (Abstand der
+ * Bildstarts bzw. Dauer Bildstart → Bildende, in µs). Die Klassen ordnen
+ * einen Abstand einer Bildfolge zu: TE alle 11,1 ms (90 Hz), 16,7 ms
+ * (60 Hz), 22,2 ms (45 Bilder/s = jedes zweite TE bei 90 Hz).
+ */
+#define GS101_FRAME_RING	64
+
+enum gs101_frame_cls {
+	GS101_FRAME_LT9,	/* < 9 ms */
+	GS101_FRAME_90,		/* 9 bis < 14 ms */
+	GS101_FRAME_60,		/* 14 bis < 20 ms */
+	GS101_FRAME_45,		/* 20 bis < 28 ms */
+	GS101_FRAME_GE28,	/* ≥ 28 ms: Pause oder ausgelassene Bilder */
+	GS101_FRAME_CLS,
+};
+
+struct gs101_frame_stat {
+	unsigned int n;
+	u32 min;
+	u32 max;
+	u32 mean;
+	u32 median;		/* bei gerader Anzahl der untere der beiden mittleren */
+	unsigned int cls[GS101_FRAME_CLS];
+};
+
+enum gs101_frame_cls gs101_frame_cls(u32 us);
+void gs101_frame_stat(u32 *us, unsigned int n, struct gs101_frame_stat *st);
 u32 gs101_rdma_size(u32 width, u32 height);
 u32 gs101_trig_con(u32 cur, bool unmask);
 u32 gs101_shd_up_req(void);

@@ -29,6 +29,10 @@ unsigned int gs101_decon_frames(struct drm_crtc *crtc);
 /* Ebene L0 eingerichtet (nicht im Reset-Zustand): der DECON darf starten */
 bool gs101_dpp_ready(struct drm_plane *plane);
 
+/* 5e.1: Zeile „Bildrate eingestellt/Panel/DSIM“ (gs101_dsim.c) für debugfs „decon“ */
+struct drm_device;
+void gs101_dsim_rate_show(struct drm_device *drm, struct seq_file *s);
+
 /* DECON-Gerät (Gerätelink DSIM → DECON, Hibernation Schritt 4) */
 struct device *gs101_decon_device(struct drm_crtc *crtc);
 

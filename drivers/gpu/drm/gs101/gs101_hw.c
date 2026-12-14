@@ -5,7 +5,10 @@
  * Lokal für das Pixel 6, nicht für upstream.
  */
 #include <linux/errno.h>
+#include <linux/math64.h>
 #include <linux/minmax.h>
+#include <linux/sort.h>
+#include <linux/string.h>
 #include <drm/drm_fourcc.h>
 #include <video/mipi_display.h>
 
@@ -357,4 +360,45 @@ void gs101_dsi_rx_unpack(u32 word, u8 *buf, size_t n)
 
 	for (i = 0; i < n && i < 4; i++)
 		buf[i] = (word >> (8 * i)) & 0xff;
+}
+
+enum gs101_frame_cls gs101_frame_cls(u32 us)
+{
+	if (us < 9000)
+		return GS101_FRAME_LT9;
+	if (us < 14000)
+		return GS101_FRAME_90;
+	if (us < 20000)
+		return GS101_FRAME_60;
+	if (us < 28000)
+		return GS101_FRAME_45;
+	return GS101_FRAME_GE28;
+}
+
+static int gs101_cmp_u32(const void *a, const void *b)
+{
+	u32 x = *(const u32 *)a, y = *(const u32 *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+/* @us wird dabei sortiert (Kopie übergeben); @n = 0 liefert lauter Nullen */
+void gs101_frame_stat(u32 *us, unsigned int n, struct gs101_frame_stat *st)
+{
+	unsigned int i;
+	u64 sum = 0;
+
+	memset(st, 0, sizeof(*st));
+	if (!n)
+		return;
+	sort(us, n, sizeof(*us), gs101_cmp_u32, NULL);
+	for (i = 0; i < n; i++) {
+		sum += us[i];
+		st->cls[gs101_frame_cls(us[i])]++;
+	}
+	st->n = n;
+	st->min = us[0];
+	st->max = us[n - 1];
+	st->median = us[(n - 1) / 2];
+	st->mean = div_u64(sum, n);
 }

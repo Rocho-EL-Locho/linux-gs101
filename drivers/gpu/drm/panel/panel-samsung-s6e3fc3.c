@@ -25,6 +25,7 @@
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
+#include <drm/panel-samsung-s6e3fc3.h>
 #include <drm/drm_probe_helper.h>
 #include <video/mipi_display.h>
 
@@ -44,6 +45,10 @@ struct s6e3fc3 {
 	bool on;		/* Panel zeigt Bild: Befehle wie Helligkeit erlaubt */
 	bool adopted;		/* vom Bootloader eingeschaltet übernommen */
 	int bl_sent;		/* zuletzt gesendete Helligkeit, -1 = unbekannt */
+	unsigned int hz;	/* eingestellte Bildrate (60/90), gilt auch für die nächste Init */
+	unsigned int hz_sent;	/* was das Panel zuletzt bekam (Register 0x60); 0 = unbekannt/aus */
+	unsigned int hz_cmds;	/* Bildraten-Befehle im Betrieb (ohne Init) */
+	unsigned int hz_errors;
 	u8 id[3];		/* zuletzt gelesene Panel-ID */
 	u8 power_mode;		/* zuletzt gelesener Power-Mode */
 	const char *state_when;	/* wann gelesen („Übernahme“, „an“, „aus“) */
@@ -126,6 +131,21 @@ static void s6e3fc3_log_state(struct s6e3fc3 *ctx, const char *when)
 		 when, id[0], id[1], id[2], r1, mode, r2);
 }
 
+/*
+ * Bildrate wie Androids s6e3fc3_change_frequency(), Byte für Byte:
+ * Testschlüssel an, 60 08 (90 Hz) bzw. 60 00 (60 Hz), LTPS-Update,
+ * Testschlüssel aus. Kein Gamma-Nachladen, das Panel wählt seine Sätze
+ * selbst über Register 0x60. TE2 (s6e3fc3_update_te2) entfällt: kein
+ * Abnehmer im Port.
+ */
+static void s6e3fc3_send_refresh(struct mipi_dsi_multi_context *dsi, unsigned int hz)
+{
+	mipi_dsi_dcs_write_seq_multi(dsi, 0xf0, 0x5a, 0x5a);
+	mipi_dsi_dcs_write_var_seq_multi(dsi, 0x60, hz == 90 ? 0x08 : 0x00);
+	mipi_dsi_dcs_write_seq_multi(dsi, 0xf7, 0x0f);
+	mipi_dsi_dcs_write_seq_multi(dsi, 0xf0, 0xa5, 0xa5);
+}
+
 /* Einschaltfolge nach s6e3fc3_init_cmds + s6e3fc3_enable (Android) */
 static int s6e3fc3_init(struct s6e3fc3 *ctx)
 {
@@ -144,11 +164,12 @@ static int s6e3fc3_init(struct s6e3fc3 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi, 0xf2, 0x00);
 	mipi_dsi_dcs_write_seq_multi(&dsi, 0xf7, 0x0f);
 	mipi_dsi_dcs_write_seq_multi(&dsi, 0xf0, 0xa5, 0xa5);
-	/* 60 Hz (s6e3fc3_change_frequency) */
-	mipi_dsi_dcs_write_seq_multi(&dsi, 0xf0, 0x5a, 0x5a);
-	mipi_dsi_dcs_write_seq_multi(&dsi, 0x60, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi, 0xf7, 0x0f);
-	mipi_dsi_dcs_write_seq_multi(&dsi, 0xf0, 0xa5, 0xa5);
+	/*
+	 * Bildrate wie Androids s6e3fc3_enable(): die des laufenden Modus –
+	 * im Port die eingestellte (60 Hz, solange niemand umschaltet). So
+	 * hält das Panel seine Bildrate über Display aus/an, Schlaf und Rettung.
+	 */
+	s6e3fc3_send_refresh(&dsi, ctx->hz);
 	/* DSC */
 	mipi_dsi_compression_mode_multi(&dsi, true);
 	mipi_dsi_picture_parameter_set_multi(&dsi, &s6e3fc3_pps.pps);
@@ -162,6 +183,7 @@ static int s6e3fc3_init(struct s6e3fc3 *ctx)
 	if (dsi.accum_err)
 		return dsi.accum_err;
 	ctx->bl_sent = level;
+	ctx->hz_sent = ctx->hz;
 	s6e3fc3_log_state(ctx, "an");
 
 	/*
@@ -248,6 +270,8 @@ static int s6e3fc3_disable(struct drm_panel *panel)
 		return 0;
 	}
 	ctx->on = false;
+	/* nach dem Aus folgt immer Reset + Init; die Init sendet die Bildrate neu */
+	ctx->hz_sent = 0;
 	mipi_dsi_dcs_set_display_off_multi(&dsi);
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi);
 	mutex_unlock(&ctx->lock);
@@ -290,6 +314,8 @@ static int s6e3fc3_status_show(struct seq_file *s, void *data)
 		   ctx->state_when ?: "-");
 	seq_printf(s, "Helligkeit  %d gesendet, %d eingestellt\n", ctx->bl_sent,
 		   ctx->bl->props.brightness);
+	seq_printf(s, "Bildrate    %u Hz gesendet, %u Hz eingestellt (Befehle %u, Fehler %u)\n",
+		   ctx->hz_sent, ctx->hz, ctx->hz_cmds, ctx->hz_errors);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(s6e3fc3_status);
@@ -315,6 +341,60 @@ static const struct drm_panel_funcs s6e3fc3_panel_funcs = {
 	.get_modes = s6e3fc3_get_modes,
 	.debugfs_init = s6e3fc3_debugfs_init,
 };
+
+/*
+ * Bildrate setzen, für gs101-drm (Android: exynos_panel_bridge_mode_set →
+ * s6e3fc3_mode_set → s6e3fc3_change_frequency). Wie dort: Ist das Panel
+ * nicht an, wird die Bildrate nur gemerkt und beim Einschalten gesendet
+ * (s6e3fc3_init). Der Aufrufer sorgt dafür, dass der DSIM Befehle annimmt
+ * (nicht zwischen TE-an und erstem Bild, siehe s6e3fc3_init) und stellt
+ * danach die DSIM-Register um (Androids Reihenfolge: erst Panel, dann DSIM).
+ * Scheitert das Senden, ist die Bildrate des Panels unbekannt (hz_sent 0);
+ * die eingestellte gilt weiter für die nächste Init.
+ */
+int s6e3fc3_set_refresh(struct drm_panel *panel, unsigned int hz)
+{
+	struct mipi_dsi_multi_context dsi = { };
+	struct s6e3fc3 *ctx;
+
+	if (!panel || panel->funcs != &s6e3fc3_panel_funcs)
+		return -ENODEV;
+	if (hz != 60 && hz != 90)
+		return -EINVAL;
+	ctx = to_s6e3fc3(panel);
+	dsi.dsi = ctx->dsi;
+
+	guard(mutex)(&ctx->lock);
+	ctx->hz = hz;
+	if (!ctx->on)
+		return 0;
+	s6e3fc3_send_refresh(&dsi, hz);
+	ctx->hz_cmds++;
+	if (dsi.accum_err) {
+		ctx->hz_errors++;
+		ctx->hz_sent = 0;
+		return dsi.accum_err;
+	}
+	ctx->hz_sent = hz;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(s6e3fc3_set_refresh);
+
+/* eingestellte und zuletzt gesendete Bildrate (0 = unbekannt bzw. Panel aus) */
+int s6e3fc3_get_refresh(struct drm_panel *panel, unsigned int *hz,
+			unsigned int *hz_sent)
+{
+	struct s6e3fc3 *ctx;
+
+	if (!panel || panel->funcs != &s6e3fc3_panel_funcs)
+		return -ENODEV;
+	ctx = to_s6e3fc3(panel);
+	guard(mutex)(&ctx->lock);
+	*hz = ctx->hz;
+	*hz_sent = ctx->hz_sent;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(s6e3fc3_get_refresh);
 
 static int s6e3fc3_bl_update_status(struct backlight_device *bl)
 {
@@ -391,6 +471,13 @@ static int s6e3fc3_probe(struct mipi_dsi_device *dsi)
 	ctx->on = true;
 	ctx->adopted = true;
 	ctx->bl_sent = -1;
+	/*
+	 * Übernahme: Android nimmt den ersten Modus (60 Hz) als den laufenden
+	 * (exynos_panel_get_modes), der Bootloader schreibt die 60-Hz-Werte in
+	 * den DSIM.
+	 */
+	ctx->hz = 60;
+	ctx->hz_sent = 60;
 
 	ctx->bl = devm_backlight_device_register(dev, "s6e3fc3", dev, ctx,
 						 &s6e3fc3_bl_ops, &props);

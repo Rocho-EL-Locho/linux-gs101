@@ -12,7 +12,10 @@
 #include <linux/bitfield.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
+#include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/minmax.h>
+#include <linux/time64.h>
 
 #include "gs101_dsim_seq.h"
 #include "gs101_regs.h"
@@ -33,10 +36,19 @@
 #define GS101_DSIM_LANES	4
 #define GS101_DSIM_PIXFMT_RGB24	0x3E
 
-/* Bootloader-Werte, wo die CAL-Formel abweicht (Spec 5b, Abschnitt 3) */
+/*
+ * Bootloader-Werte, wo die CAL-Formel abweicht (Spec 5b, Abschnitt 3).
+ * UNDERRUN und TE_CTRL1 gelten für 60 Hz; für 90 Hz gibt es keinen
+ * Bootloader-Wert, dort rechnet gs101_dsim_rate_regs() nach der CAL.
+ */
 #define GS101_DSIM_UNDERRUN	0x00001DA7	/* CAL dsim_calc_underrun(): 0x1E79 */
 #define GS101_DSIM_TE_CTRL0	0x00000040	/* CAL: 1080 × 2 / 100 = 0x15 */
 #define GS101_DSIM_TE_CTRL1	0x2B343138	/* CAL dsim_reg_get_cmd_timer(): 0x2B4B3221 */
+/* Androids Panel-Treiber: s6e3fc3_underrun_param (te_idle_us 700, te_var 1) */
+#define GS101_TE_IDLE_US	700
+#define GS101_TE_VAR		1
+#define GS101_TE_MARGIN		5	/* CAL TE_MARGIN, Prozent */
+#define GS101_LINK_BPP		24
 #define GS101_DSIM_INTMSK	0xFFFFE447	/* CAL entmaskt IRQs; der Treiber pollt */
 #define GS101_DSIM_SLICE23	0x00180018	/* CAL schreibt es bei 2 Slices nicht */
 /* 0x04887CFF: CAL-Felder plus Bit 26/23 (Video-Mode-Bits, im Command-Mode ohne Wirkung) */
@@ -62,6 +74,86 @@ static const struct gs101_dphy_timing gs101_timing_1120 = {
 	.clk_prepare = 44, .clk_zero = 18, .clk_post = 4, .clk_trail = 64,
 	.hs_prepare = 44, .hs_zero = 7, .hs_trail = 57, .lpx = 33, .hs_exit = 6,
 };
+
+int gs101_dsim_rate_idx(u32 fps)
+{
+	switch (fps) {
+	case GS101_HZ_60:
+		return 0;
+	case GS101_HZ_90:
+		return 1;
+	default:
+		return -EINVAL;
+	}
+}
+
+/*
+ * CAL dsim_reg_get_cmd_timer() + dsim_reg_set_cmd_te_ctrl1(): TE-Schutz
+ * (Bits 31:16) = 95 %, TE-Timeout (Bits 15:0) = 110 % der Bildperiode, in
+ * Einheiten von 100 Worttakten (Worttakt = HS-Takt / 16). Der TE-Schutz
+ * verdeckt TE-Flanken: Mit den 60-Hz-Werten (15,8 ms) an einem Panel in
+ * 90 Hz (TE alle 11,1 ms) löst nur jedes zweite TE aus.
+ */
+u32 gs101_dsim_te_ctrl1(u32 hs_mbps, u32 fps)
+{
+	u32 protect, tout;
+
+	if (!fps)
+		return 0;
+	protect = hs_mbps * (100 - GS101_TE_MARGIN) * 100 / fps / 16;
+	tout = hs_mbps * (100 + GS101_TE_MARGIN * 2) * 100 / fps / 16;
+	return (protect & 0xffff) << 16 | (tout & 0xffff);
+}
+
+/*
+ * Android dsim_calc_underrun() (exynos_drm_dsim.c): längste LP-Zeit
+ * zwischen zwei Bildern = längste Bildzeit (Periode mit te_var Prozent
+ * Toleranz, minus te_idle_us) minus kürzeste Übertragungszeit eines Bildes,
+ * in Einheiten von 100 Worttakten, aufgerundet. 0, wenn die Übertragung
+ * nicht in die Periode passt (Android: Fehler, Wert bleibt).
+ */
+u32 gs101_dsim_underrun(u32 hs_mbps, u32 fps)
+{
+	u64 wclk = (u64)hs_mbps * 1000000 / 16;
+	u64 max_frame, frame_data, header, min_transfer;
+
+	if (!fps || !wclk)
+		return 0;
+	max_frame = div_u64((u64)NSEC_PER_SEC * 100, fps * (100 + GS101_TE_VAR));
+	if (max_frame < (u64)NSEC_PER_USEC * GS101_TE_IDLE_US)
+		return 0;
+	max_frame -= (u64)NSEC_PER_USEC * GS101_TE_IDLE_US;
+	frame_data = (u64)GS101_LINK_LINES * GS101_LINK_WIDTH * GS101_LINK_BPP / 8;
+	header = (u64)GS101_LINK_LINES * 7;
+	min_transfer = div64_u64((frame_data + header) * NSEC_PER_SEC,
+				 2 * GS101_DSIM_LANES * wclk);
+	if (max_frame < min_transfer)
+		return 0;
+	return DIV_ROUND_UP_ULL(div_u64((max_frame - min_transfer) * wclk, NSEC_PER_SEC),
+				100);
+}
+
+/*
+ * Registerwerte je Bildrate. 60 Hz: die Bootloader-Werte wie seit 5b
+ * (bestehende Abweichung von der CAL, Spec 5b Abschnitt 3); 90 Hz: CAL.
+ * TE_CTRL0 (stablevfp) hängt nicht von der Bildrate ab.
+ */
+int gs101_dsim_rate_regs(u32 fps, struct gs101_dsim_rate *r)
+{
+	r->te_ctrl0 = GS101_DSIM_TE_CTRL0;
+	switch (fps) {
+	case GS101_HZ_60:
+		r->underrun = GS101_DSIM_UNDERRUN;
+		r->te_ctrl1 = GS101_DSIM_TE_CTRL1;
+		return 0;
+	case GS101_HZ_90:
+		r->underrun = gs101_dsim_underrun(GS101_DSI_HS_MBPS, fps);
+		r->te_ctrl1 = gs101_dsim_te_ctrl1(GS101_DSI_HS_MBPS, fps);
+		return r->underrun ? 0 : -EINVAL;
+	default:
+		return -EINVAL;
+	}
+}
 
 /* Escape-Teiler wie dsim_reg_set_clocks(): einmal aufrunden, wenn zu schnell */
 u32 gs101_dsim_esc_div(u32 hs_mbps, u32 esc_mhz)
@@ -176,8 +268,8 @@ static void seq_lanes(struct gs101_seq *s, bool on)
 		seq_poll(s, GS101_RG_DPHY, DPHY_MD_GNR_CON0(l), GNR_CON0_PHY_READY, ready);
 }
 
-/* dsim_reg_set_config() für Command-Mode mit DSC */
-static void seq_config(struct gs101_seq *s)
+/* dsim_reg_set_config() für Command-Mode mit DSC; @r: Werte der Bildrate */
+static void seq_config(struct gs101_seq *s, const struct gs101_dsim_rate *r)
 {
 	seq_rmw(s, GS101_RG_DSIM, DSIM_SFR_CTRL, SFR_CTRL_SHADOW_REG_READ_EN,
 		SFR_CTRL_SHADOW_REG_READ_EN);
@@ -188,7 +280,7 @@ static void seq_config(struct gs101_seq *s)
 	seq_rmw(s, GS101_RG_DSIM, DSIM_ESCMODE, ESCMODE_CMD_LPDT, 0);
 	seq_rmw(s, GS101_RG_DSIM, DSIM_ESCMODE, ESCMODE_STOP_STATE_CNT,
 		FIELD_PREP(ESCMODE_STOP_STATE_CNT, 0xa));
-	seq_w(s, GS101_RG_DSIM, DSIM_UNDERRUN_CTRL, GS101_DSIM_UNDERRUN);
+	seq_w(s, GS101_RG_DSIM, DSIM_UNDERRUN_CTRL, r->underrun);
 	seq_w(s, GS101_RG_DSIM, DSIM_THRESHOLD, GS101_LINK_WIDTH);
 	seq_w(s, GS101_RG_DSIM, DSIM_RESOL, (GS101_LINK_LINES << 16) | GS101_LINK_WIDTH);
 	/* DSC: genau eine Zeile je Übertragung */
@@ -207,19 +299,23 @@ static void seq_config(struct gs101_seq *s)
 	seq_w(s, GS101_RG_DSIM, DSIM_SLICE01, (GS101_SLICE_W << 16) | GS101_SLICE_W);
 	seq_w(s, GS101_RG_DSIM, DSIM_SLICE23, GS101_DSIM_SLICE23);
 	seq_rmw(s, GS101_RG_DSIM, DSIM_CMD_CONFIG, CMD_CONFIG_PKT_GO_EN, 0);
-	seq_w(s, GS101_RG_DSIM, DSIM_CMD_TE_CTRL0, GS101_DSIM_TE_CTRL0);
-	seq_w(s, GS101_RG_DSIM, DSIM_CMD_TE_CTRL1, GS101_DSIM_TE_CTRL1);
+	seq_w(s, GS101_RG_DSIM, DSIM_CMD_TE_CTRL0, r->te_ctrl0);
+	seq_w(s, GS101_RG_DSIM, DSIM_CMD_TE_CTRL1, r->te_ctrl1);
 }
 
 /* dsim_reg_init(): bis einschließlich dsim_reg_set_config() */
-static int seq_init(struct gs101_seq *s, bool sysreg)
+static int seq_init(struct gs101_seq *s, bool sysreg, u32 fps)
 {
 	u32 esc_div = gs101_dsim_esc_div(GS101_DSI_HS_MBPS, GS101_DSI_ESC_MHZ);
 	struct gs101_dphy_timing t;
+	struct gs101_dsim_rate r;
 	int b;
 
 	if (!esc_div || gs101_dphy_timing(GS101_DSI_HS_MBPS, &t))
 		return -EINVAL;
+	b = gs101_dsim_rate_regs(fps, &r);
+	if (b)
+		return b;
 	b = gs101_dphy_b_dphyctl(GS101_DSI_HS_MBPS / 16 / esc_div);
 	if (b < 0)
 		return b;
@@ -244,7 +340,7 @@ static int seq_init(struct gs101_seq *s, bool sysreg)
 		seq_rmw(s, GS101_RG_SYSREG, SYSREG_DISP_MIPI_PHY_CON,
 			MIPI_PHY_CON_M_RESETN_M0, MIPI_PHY_CON_M_RESETN_M0);
 	seq_rmw(s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_CLOCK_SEL, CLK_CTRL_CLOCK_SEL);
-	seq_config(s);
+	seq_config(s, &r);
 	return 0;
 }
 
@@ -259,12 +355,14 @@ static void seq_start(struct gs101_seq *s)
 
 /*
  * dsim_reg_init() + dsim_reg_start(). Die PMU-Isolation schaltet der
- * Treiber vorher selbst aus (phy_power_on, gs101_dsim.c).
+ * Treiber vorher selbst aus (phy_power_on, gs101_dsim.c). @fps: Bildrate,
+ * für die UNDERRUN_CTRL und CMD_TE_CTRL1 gelten (bei Android trägt sie
+ * dsim->config.p_timing.vrefresh in dieselbe Folge).
  */
-int gs101_dsim_init_seq(bool sysreg, struct gs101_seq_op *ops, size_t max)
+int gs101_dsim_init_seq(bool sysreg, u32 fps, struct gs101_seq_op *ops, size_t max)
 {
 	struct gs101_seq s = { .ops = ops, .max = max };
-	int ret = seq_init(&s, sysreg);
+	int ret = seq_init(&s, sysreg, fps);
 
 	if (ret)
 		return ret;
@@ -335,12 +433,16 @@ int gs101_dsim_ulps_enter_seq(struct gs101_seq_op *ops, size_t max)
  * dann dsim_reg_exit_ulps_and_start() für eine Samsung-DDI: ULPS anfordern
  * und abwarten, verlassen und abwarten, 100 µs (Kommentar der CAL: 1 ms
  * Twakeup, Code 100 µs), beide Anforderungen löschen, dsim_reg_start().
- * Die PMU-Isolation schaltet der Treiber vorher selbst aus.
+ * Die PMU-Isolation schaltet der Treiber vorher selbst aus. @fps wie bei
+ * gs101_dsim_init_seq(): Jeder Austritt aus der Hibernation richtet den
+ * DSIM neu ein und muss die laufende Bildrate schreiben – mit den
+ * 60-Hz-Werten an einem Panel in 90 Hz kämen nur 45 Bilder/s (Plan 5e.1,
+ * Abschnitt 1.4 und 6).
  */
-int gs101_dsim_ulps_exit_seq(bool sysreg, struct gs101_seq_op *ops, size_t max)
+int gs101_dsim_ulps_exit_seq(bool sysreg, u32 fps, struct gs101_seq_op *ops, size_t max)
 {
 	struct gs101_seq s = { .ops = ops, .max = max };
-	int ret = seq_init(&s, sysreg);
+	int ret = seq_init(&s, sysreg, fps);
 
 	if (ret)
 		return ret;

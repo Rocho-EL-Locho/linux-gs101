@@ -208,21 +208,43 @@ static const struct { u16 off; u32 val; } gs101_dump_md[] = {
 	{ 0x340, 0x000001A9 },
 };
 
-static void expect_dump(struct kunit *test, const struct gs101_model *m)
+/* CAL-Werte für 90 Hz (Plan 5e.1, Abschnitt 1.4), von Hand nachgerechnet */
+#define TEST_UNDERRUN_90	0x00000F6EU
+#define TEST_TE_CTRL1_90	0x1CDC216BU
+
+/*
+ * @fps 60: jedes Register wie im Bootloader-Dump. @fps 90: ebenso, nur
+ * UNDERRUN_CTRL und CMD_TE_CTRL1 tragen die 90-Hz-Werte.
+ */
+static void expect_dump_fps(struct kunit *test, const struct gs101_model *m, u32 fps)
 {
 	unsigned int i, l;
 
-	for (i = 0; i < ARRAY_SIZE(gs101_dump); i++)
+	for (i = 0; i < ARRAY_SIZE(gs101_dump); i++) {
+		u32 want = gs101_dump[i].val;
+
+		if (fps == 90 && gs101_dump[i].region == GS101_RG_DSIM) {
+			if (gs101_dump[i].off == DSIM_UNDERRUN_CTRL)
+				want = TEST_UNDERRUN_90;
+			else if (gs101_dump[i].off == DSIM_CMD_TE_CTRL1)
+				want = TEST_TE_CTRL1_90;
+		}
 		KUNIT_EXPECT_EQ_MSG(test,
 			m->rg[gs101_dump[i].region][gs101_dump[i].off / 4],
-			gs101_dump[i].val, "Bereich %u +0x%03x",
-			gs101_dump[i].region, gs101_dump[i].off);
+			want, "Bereich %u +0x%03x bei %u Hz",
+			gs101_dump[i].region, gs101_dump[i].off, fps);
+	}
 	for (l = 0; l < DPHY_LANES; l++)
 		for (i = 0; i < ARRAY_SIZE(gs101_dump_md); i++)
 			KUNIT_EXPECT_EQ_MSG(test,
 				m->rg[GS101_RG_DPHY][(gs101_dump_md[i].off + 0x100 * l) / 4],
 				gs101_dump_md[i].val, "Datenlane %u +0x%03x",
 				l, gs101_dump_md[i].off);
+}
+
+static void expect_dump(struct kunit *test, const struct gs101_model *m)
+{
+	expect_dump_fps(test, m, 60);
 }
 
 static struct gs101_model *model_new(struct kunit *test)
@@ -233,17 +255,23 @@ static struct gs101_model *model_new(struct kunit *test)
 	return m;
 }
 
-static int seq_build(struct kunit *test, bool init, bool sysreg,
-		     struct gs101_seq_op **ops)
+static int seq_build_fps(struct kunit *test, bool init, bool sysreg, u32 fps,
+			 struct gs101_seq_op **ops)
 {
 	int n;
 
 	*ops = kunit_kcalloc(test, GS101_SEQ_MAX_OPS, sizeof(**ops), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, *ops);
-	n = init ? gs101_dsim_init_seq(sysreg, *ops, GS101_SEQ_MAX_OPS) :
+	n = init ? gs101_dsim_init_seq(sysreg, fps, *ops, GS101_SEQ_MAX_OPS) :
 		   gs101_dsim_stop_seq(sysreg, *ops, GS101_SEQ_MAX_OPS);
 	KUNIT_ASSERT_GT(test, n, 0);
 	return n;
+}
+
+static int seq_build(struct kunit *test, bool init, bool sysreg,
+		     struct gs101_seq_op **ops)
+{
+	return seq_build_fps(test, init, sysreg, 60, ops);
 }
 
 /* erster Schritt mit Bereich/Art/Offset, dessen Maske @mask abdeckt und unter @mask @val schreibt bzw. erwartet */
@@ -420,16 +448,22 @@ static void gs101_test_reinit(struct kunit *test)
 }
 
 /* Hibernation-Abläufe bauen */
-static int ulps_build(struct kunit *test, bool enter, bool sysreg, struct gs101_seq_op **ops)
+static int ulps_build_fps(struct kunit *test, bool enter, bool sysreg, u32 fps,
+			  struct gs101_seq_op **ops)
 {
 	int n;
 
 	*ops = kunit_kcalloc(test, GS101_SEQ_MAX_OPS, sizeof(**ops), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, *ops);
 	n = enter ? gs101_dsim_ulps_enter_seq(*ops, GS101_SEQ_MAX_OPS) :
-		    gs101_dsim_ulps_exit_seq(sysreg, *ops, GS101_SEQ_MAX_OPS);
+		    gs101_dsim_ulps_exit_seq(sysreg, fps, *ops, GS101_SEQ_MAX_OPS);
 	KUNIT_ASSERT_GT(test, n, 0);
 	return n;
+}
+
+static int ulps_build(struct kunit *test, bool enter, bool sysreg, struct gs101_seq_op **ops)
+{
+	return ulps_build_fps(test, enter, sysreg, 60, ops);
 }
 
 /*
@@ -564,12 +598,126 @@ static void gs101_test_overflow(struct kunit *test)
 	struct gs101_seq_op ops[11];
 
 	memset(ops, 0xa5, sizeof(ops));
-	KUNIT_EXPECT_EQ(test, gs101_dsim_init_seq(false, ops, 10), -E2BIG);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_init_seq(false, 60, ops, 10), -E2BIG);
 	KUNIT_EXPECT_EQ(test, gs101_dsim_stop_seq(true, ops, 10), -E2BIG);
 	KUNIT_EXPECT_EQ(test, gs101_dsim_ulps_enter_seq(ops, 10), -E2BIG);
-	KUNIT_EXPECT_EQ(test, gs101_dsim_ulps_exit_seq(true, ops, 10), -E2BIG);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_ulps_exit_seq(true, 90, ops, 10), -E2BIG);
 	KUNIT_EXPECT_EQ(test, ops[10].region, (u8)0xa5);
 	KUNIT_EXPECT_EQ(test, ops[10].off, (u16)0xa5a5);
+}
+
+/*
+ * 5e.1: Formeln der CAL je Bildrate (dsim_reg_get_cmd_timer,
+ * dsim_calc_underrun) gegen die von Hand gerechneten Werte des Plans.
+ */
+static void gs101_test_rate_formulas(struct kunit *test)
+{
+	u32 te60 = gs101_dsim_te_ctrl1(GS101_DSI_HS_MBPS, 60);
+	u32 te90 = gs101_dsim_te_ctrl1(GS101_DSI_HS_MBPS, 90);
+	/* Einheit 100 Worttakte: µs = Zähler × 100 × 16 / HS-Takt in Mbit/s */
+	u32 schutz60 = (te60 >> 16) * 1600 / GS101_DSI_HS_MBPS;
+	u32 schutz90 = (te90 >> 16) * 1600 / GS101_DSI_HS_MBPS;
+	u32 tout90 = (te90 & 0xffff) * 1600 / GS101_DSI_HS_MBPS;
+
+	KUNIT_EXPECT_EQ(test, te60, 0x2B4B3221U);
+	KUNIT_EXPECT_EQ(test, te90, TEST_TE_CTRL1_90);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_underrun(GS101_DSI_HS_MBPS, 60), 0x1E79U);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_underrun(GS101_DSI_HS_MBPS, 90), TEST_UNDERRUN_90);
+
+	/* TE-Schutz 95 % der Periode: 15,8 ms bei 60 Hz, 10,6 ms bei 90 Hz */
+	KUNIT_EXPECT_EQ(test, schutz60, 15832U);
+	KUNIT_EXPECT_EQ(test, schutz90, 10554U);
+	/* der Kern des Plans: der 60-Hz-Schutz verdeckt das nächste TE eines 90-Hz-Panels */
+	KUNIT_EXPECT_GT(test, schutz60, 1000000U / 90);
+	/* der 90-Hz-Schutz endet vor dem nächsten TE, das Timeout liegt dahinter */
+	KUNIT_EXPECT_LT(test, schutz90, 1000000U / 90);
+	KUNIT_EXPECT_GT(test, tout90, 1000000U / 90);
+
+	/* Grenzfälle: keine Division durch 0; bei 240 Hz passt das Bild nicht in die Periode */
+	KUNIT_EXPECT_EQ(test, gs101_dsim_te_ctrl1(GS101_DSI_HS_MBPS, 0), 0U);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_underrun(GS101_DSI_HS_MBPS, 0), 0U);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_underrun(0, 60), 0U);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_underrun(GS101_DSI_HS_MBPS, 240), 0U);
+}
+
+/* Registerwerte je Bildrate: 60 Hz Bootloader (wie seit 5b), 90 Hz CAL, sonst Fehler */
+static void gs101_test_rate_regs(struct kunit *test)
+{
+	struct gs101_dsim_rate r;
+	struct gs101_seq_op ops[4];
+
+	KUNIT_EXPECT_EQ(test, gs101_dsim_rate_regs(60, &r), 0);
+	KUNIT_EXPECT_EQ(test, r.underrun, 0x1DA7U);
+	KUNIT_EXPECT_EQ(test, r.te_ctrl0, 0x40U);
+	KUNIT_EXPECT_EQ(test, r.te_ctrl1, 0x2B343138U);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_rate_regs(90, &r), 0);
+	KUNIT_EXPECT_EQ(test, r.underrun, TEST_UNDERRUN_90);
+	KUNIT_EXPECT_EQ(test, r.te_ctrl0, 0x40U);
+	KUNIT_EXPECT_EQ(test, r.te_ctrl1, TEST_TE_CTRL1_90);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_rate_regs(30, &r), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_rate_regs(120, &r), -EINVAL);
+
+	KUNIT_EXPECT_EQ(test, gs101_dsim_rate_idx(60), 0);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_rate_idx(90), 1);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_rate_idx(0), -EINVAL);
+	KUNIT_EXPECT_LT(test, gs101_dsim_rate_idx(90), GS101_RATES);
+
+	/* unbekannte Bildrate: kein Ablauf, nichts geschrieben */
+	memset(ops, 0xa5, sizeof(ops));
+	KUNIT_EXPECT_EQ(test, gs101_dsim_init_seq(true, 75, ops, ARRAY_SIZE(ops)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_ulps_exit_seq(true, 0, ops, ARRAY_SIZE(ops)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ops[0].region, (u8)0xa5);
+}
+
+/*
+ * 90-Hz-Folgen: Init und ULPS-Austritt (Hibernation) schreiben die
+ * 90-Hz-Werte, alles andere wie im Dump; gegenüber 60 Hz ändern sich genau
+ * die zwei Schreibschritte UNDERRUN_CTRL und CMD_TE_CTRL1.
+ */
+static void gs101_test_rate_seqs(struct kunit *test)
+{
+	unsigned int sysreg;
+
+	for (sysreg = 0; sysreg < 2; sysreg++) {
+		struct gs101_model *m = model_new(test);
+		struct gs101_seq_op *i60, *i90, *x60, *x90, *enter;
+		int n60 = seq_build_fps(test, true, sysreg, 60, &i60);
+		int n90 = seq_build_fps(test, true, sysreg, 90, &i90);
+		int nx60 = ulps_build_fps(test, false, sysreg, 60, &x60);
+		int nx90 = ulps_build_fps(test, false, sysreg, 90, &x90);
+		int nen = ulps_build(test, true, sysreg, &enter);
+		int i, diff;
+
+		/* Init bei 90 Hz */
+		model_run(test, m, i90, n90);
+		expect_dump_fps(test, m, 90);
+		/* Hibernation: Eintritt, Austritt bei 90 Hz – die Werte bleiben 90 Hz */
+		model_run(test, m, enter, nen);
+		model_run(test, m, x90, nx90);
+		expect_dump_fps(test, m, 90);
+		/* zurück auf 60 Hz über den Austritt: wieder der Dump */
+		model_run(test, m, enter, nen);
+		model_run(test, m, x60, nx60);
+		expect_dump_fps(test, m, 60);
+
+		KUNIT_ASSERT_EQ(test, n60, n90);
+		for (i = 0, diff = 0; i < n60; i++) {
+			if (!memcmp(&i60[i], &i90[i], sizeof(*i60)))
+				continue;
+			diff++;
+			KUNIT_EXPECT_EQ(test, i90[i].region, (u8)GS101_RG_DSIM);
+			KUNIT_EXPECT_EQ(test, i90[i].kind, (u8)GS101_OP_WRITE);
+			KUNIT_EXPECT_TRUE(test, i90[i].off == DSIM_UNDERRUN_CTRL ||
+					  i90[i].off == DSIM_CMD_TE_CTRL1);
+			KUNIT_EXPECT_EQ(test, i60[i].off, i90[i].off);
+		}
+		KUNIT_EXPECT_EQ(test, diff, 2);
+		KUNIT_ASSERT_EQ(test, nx60, nx90);
+		for (i = 0, diff = 0; i < nx60; i++)
+			if (memcmp(&x60[i], &x90[i], sizeof(*x60)))
+				diff++;
+		KUNIT_EXPECT_EQ(test, diff, 2);
+	}
 }
 
 static struct kunit_case gs101_dsim_seq_cases[] = {
@@ -584,6 +732,9 @@ static struct kunit_case gs101_dsim_seq_cases[] = {
 	KUNIT_CASE(gs101_test_ulps_exit),
 	KUNIT_CASE(gs101_test_ulps_exit_is_init),
 	KUNIT_CASE(gs101_test_overflow),
+	KUNIT_CASE(gs101_test_rate_formulas),
+	KUNIT_CASE(gs101_test_rate_regs),
+	KUNIT_CASE(gs101_test_rate_seqs),
 	{ }
 };
 

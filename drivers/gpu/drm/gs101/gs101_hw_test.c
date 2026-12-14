@@ -362,6 +362,47 @@ static void gs101_test_dsi_rx(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, buf[2], 0xC3);
 }
 
+/* 5e.1 Schritt 1: Kennwerte der Bildabstände */
+static void gs101_test_frame_stat(struct kunit *test)
+{
+	/* 90 Hz mit einem ausgelassenen TE und einer Pause davor */
+	u32 v[] = { 250000, 11112, 11098, 22240, 11120, 11105 };
+	struct gs101_frame_stat st;
+	u32 one = 16667;
+
+	KUNIT_EXPECT_EQ(test, gs101_frame_cls(8999), GS101_FRAME_LT9);
+	KUNIT_EXPECT_EQ(test, gs101_frame_cls(11111), GS101_FRAME_90);
+	KUNIT_EXPECT_EQ(test, gs101_frame_cls(13999), GS101_FRAME_90);
+	KUNIT_EXPECT_EQ(test, gs101_frame_cls(16667), GS101_FRAME_60);
+	KUNIT_EXPECT_EQ(test, gs101_frame_cls(22222), GS101_FRAME_45);
+	KUNIT_EXPECT_EQ(test, gs101_frame_cls(33333), GS101_FRAME_GE28);
+
+	gs101_frame_stat(v, ARRAY_SIZE(v), &st);
+	KUNIT_EXPECT_EQ(test, st.n, 6U);
+	KUNIT_EXPECT_EQ(test, st.min, 11098U);
+	KUNIT_EXPECT_EQ(test, st.max, 250000U);
+	/* sortiert: 11098 11105 11112 11120 22240 250000 → unterer mittlerer */
+	KUNIT_EXPECT_EQ(test, st.median, 11112U);
+	KUNIT_EXPECT_EQ(test, st.mean, 316675U / 6);
+	KUNIT_EXPECT_EQ(test, st.cls[GS101_FRAME_LT9], 0U);
+	KUNIT_EXPECT_EQ(test, st.cls[GS101_FRAME_90], 4U);
+	KUNIT_EXPECT_EQ(test, st.cls[GS101_FRAME_60], 0U);
+	KUNIT_EXPECT_EQ(test, st.cls[GS101_FRAME_45], 1U);
+	KUNIT_EXPECT_EQ(test, st.cls[GS101_FRAME_GE28], 1U);
+
+	gs101_frame_stat(&one, 1, &st);
+	KUNIT_EXPECT_EQ(test, st.n, 1U);
+	KUNIT_EXPECT_EQ(test, st.min, 16667U);
+	KUNIT_EXPECT_EQ(test, st.median, 16667U);
+	KUNIT_EXPECT_EQ(test, st.mean, 16667U);
+	KUNIT_EXPECT_EQ(test, st.cls[GS101_FRAME_60], 1U);
+
+	/* ohne Messwert: alles 0, kein Zugriff auf das Feld */
+	gs101_frame_stat(NULL, 0, &st);
+	KUNIT_EXPECT_EQ(test, st.n, 0U);
+	KUNIT_EXPECT_EQ(test, st.max, 0U);
+}
+
 static struct kunit_case gs101_hw_cases[] = {
 	KUNIT_CASE(gs101_test_rdma_size),
 	KUNIT_CASE(gs101_test_trig_con),
@@ -383,6 +424,7 @@ static struct kunit_case gs101_hw_cases[] = {
 	KUNIT_CASE(gs101_test_dsi_hdr),
 	KUNIT_CASE(gs101_test_dsi_payload),
 	KUNIT_CASE(gs101_test_dsi_rx),
+	KUNIT_CASE(gs101_test_frame_stat),
 	{ }
 };
 

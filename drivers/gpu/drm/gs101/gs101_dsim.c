@@ -41,6 +41,7 @@
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_panel.h>
+#include <drm/panel-samsung-s6e3fc3.h>
 #include <video/mipi_display.h>
 
 #include "gs101_drm.h"
@@ -66,6 +67,15 @@ MODULE_PARM_DESC(lp_cmds, "DSI-Befehle im LP- statt HS-Modus senden (Notschalter
 bool gs101_dsim_keep;
 module_param_named(dsim_keep, gs101_dsim_keep, bool, 0644);
 MODULE_PARM_DESC(dsim_keep, "DSIM bei Display aus nie stoppen (Verhalten 5a, Notschalter Spec 5b 4.8)");
+
+/*
+ * 5e.1 Schritt 2: Notschalter. Gesetzt lehnt debugfs „hz“ jede Bildrate
+ * außer 60 Hz ab; eine schon eingestellte ändert er nicht (dafür
+ * „echo 60 > hz“). Ab Schritt 3 bietet der Connector damit nur 60 Hz.
+ */
+static bool gs101_nur_60hz;
+module_param_named(nur_60hz, gs101_nur_60hz, bool, 0644);
+MODULE_PARM_DESC(nur_60hz, "Bildrate fest 60 Hz: Umschalten auf 90 Hz gesperrt (Notschalter, Plan 5e.1)");
 
 enum gs101_dsim_state {
 	GS101_DSIM_ADOPTED,	/* Bootloader-Zustand übernommen (Boot) */
@@ -112,15 +122,36 @@ struct gs101_dsim {
 	unsigned int recover_frames;	/* DECON-Bildende-Zähler bei der letzten Rettung */
 	unsigned int recover_streak;	/* Rettungen ohne Bild dazwischen */
 	unsigned int recoveries;
-	struct gs101_seq_op init_ops[GS101_SEQ_MAX_OPS];
+	/*
+	 * 5e.1: Init und ULPS-Austritt je Bildrate (Index
+	 * gs101_dsim_rate_idx()), gleich lang. Abgespielt wird die Folge der
+	 * DSIM-Rate @hz – bei Display an, bei jedem Hibernation-Austritt, in
+	 * der Rettung.
+	 */
+	struct gs101_seq_op init_ops[GS101_RATES][GS101_SEQ_MAX_OPS];
 	struct gs101_seq_op stop_ops[GS101_SEQ_MAX_OPS];
 	int n_init;
 	int n_stop;
 	/* Hibernation Schritt 2 (Messhilfe): ULPS-Folgen und Ergebnis der letzten Probe */
 	struct gs101_seq_op ulps_in_ops[GS101_SEQ_MAX_OPS];
-	struct gs101_seq_op ulps_out_ops[GS101_SEQ_MAX_OPS];
+	struct gs101_seq_op ulps_out_ops[GS101_RATES][GS101_SEQ_MAX_OPS];
 	int n_ulps_in;
 	int n_ulps_out;
+	/*
+	 * 5e.1 Bildrate (Plan Abschnitt 4.1), unter cmd_lock:
+	 * @hz_soll: eingestellte Bildrate (debugfs „hz“; ab Schritt 3 die des
+	 *	DRM-Modus). Gilt für die nächste volle Init.
+	 * @hz: DSIM-Rate – wofür UNDERRUN_CTRL/CMD_TE_CTRL1 zuletzt geschrieben
+	 *	wurden bzw. die nächste Init/der nächste ULPS-Austritt schreibt.
+	 *	Nie unter der Bildrate des Panels (sonst 45 Bilder/s).
+	 */
+	unsigned int hz_soll;
+	unsigned int hz;
+	unsigned int hz_wechsel;	/* Umschaltungen über debugfs „hz“ */
+	unsigned int hz_fehler;		/* davon mit Fehler (Panel-Befehl) */
+	unsigned int hz_reg_writes;	/* Register im Betrieb umgestellt (sonst nur gemerkt) */
+	struct mutex hz_lock;		/* eine Umschaltung zur Zeit; vor Panel-Sperre und cmd_lock */
+	struct dentry *hz_file;
 	struct dentry *ulps_file;
 	unsigned int ulps_ok, ulps_fehler;
 	/* Hibernation Schritt 3: Runtime-PM (ULPS) wie Androids dsim_runtime_suspend/_resume */
@@ -152,6 +183,19 @@ static int gs101_dsim_run(struct gs101_dsim *dsim, const struct gs101_seq_op *op
 {
 	lockdep_assert_held(&dsim->cmd_lock);
 	return gs101_seq_run(&dsim->seq, ops, n, what, best_effort);
+}
+
+/* Folgen der DSIM-Rate; cmd_lock gehalten */
+static const struct gs101_seq_op *gs101_dsim_init_ops(struct gs101_dsim *dsim)
+{
+	lockdep_assert_held(&dsim->cmd_lock);
+	return dsim->init_ops[max(gs101_dsim_rate_idx(dsim->hz), 0)];
+}
+
+static const struct gs101_seq_op *gs101_dsim_ulps_out_ops(struct gs101_dsim *dsim)
+{
+	lockdep_assert_held(&dsim->cmd_lock);
+	return dsim->ulps_out_ops[max(gs101_dsim_rate_idx(dsim->hz), 0)];
 }
 
 static void gs101_dsim_te_pins(struct gs101_dsim *dsim, bool on)
@@ -215,6 +259,9 @@ static int gs101_dsim_show(struct seq_file *s, void *data)
 	seq_printf(s, "Rettungen    %u (in Folge %u)\n", dsim->recoveries, dsim->recover_streak);
 	seq_printf(s, "Abläufe      Init %d, Stopp %d, ULPS-Eintritt %d, ULPS-Austritt %d Schritte\n",
 		   dsim->n_init, dsim->n_stop, dsim->n_ulps_in, dsim->n_ulps_out);
+	seq_printf(s, "Bildrate     eingestellt %u Hz, DSIM %u Hz (Wechsel %u, Fehler %u, Register im Betrieb umgestellt %u)\n",
+		   dsim->hz_soll, dsim->hz, dsim->hz_wechsel, dsim->hz_fehler,
+		   dsim->hz_reg_writes);
 	if (dsim->ulps_ok || dsim->ulps_fehler)
 		seq_printf(s, "ULPS-Probe   ok %u, Fehler %u; zuletzt DPHY_STATUS vor 0x%08x, im ULPS 0x%08x, nach 0x%08x, LINK_STATUS1 nach Austritt 0x%08x, nach Befehl 0x%08x, Eintritt %d (%lld µs), Austritt %d (%lld µs), NOP %d, Lesen %d (Power-Mode 0x%02x)\n",
 			   dsim->ulps_ok, dsim->ulps_fehler, dsim->ulps.dphy_vor, dsim->ulps.dphy_ulps,
@@ -694,8 +741,9 @@ static int gs101_dsim_runtime_resume(struct device *dev)
 		ret = 0;		/* ohne PMU: nie isoliert */
 	if (!ret) {
 		dsim->phy_isolated = false;
-		ret = gs101_dsim_run(dsim, dsim->ulps_out_ops, dsim->n_ulps_out,
-				     "ULPS-Austritt", false);
+		/* 5e.1: die Folge der laufenden Bildrate (TE-Schutz, Underrun) */
+		ret = gs101_dsim_run(dsim, gs101_dsim_ulps_out_ops(dsim),
+				     dsim->n_ulps_out, "ULPS-Austritt", false);
 	}
 	dsim->rpm_ulps_out++;
 	/* nach dem Start stört TE nicht mehr; nach einem Fehler setzt die Rettung ihn ohnehin */
@@ -788,7 +836,7 @@ static int gs101_dsim_ulps_probe(struct gs101_dsim *dsim, unsigned int ms)
 		t0 = ktime_get();
 		/* isolierte D-PHY nicht anfassen (Review 5c) */
 		dsim->ulps.ret_aus = dsim->phy_isolated ? -EIO :
-			gs101_dsim_run(dsim, dsim->ulps_out_ops, dsim->n_ulps_out,
+			gs101_dsim_run(dsim, gs101_dsim_ulps_out_ops(dsim), dsim->n_ulps_out,
 				       "ULPS-Austritt", false);
 		dsim->ulps.us_aus = ktime_us_delta(ktime_get(), t0);
 		dsim->ulps.dphy_nach = readl(dsim->regs + DSIM_DPHY_STATUS);
@@ -938,7 +986,15 @@ static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
 		ret = 0;		/* ohne PMU: nie isoliert */
 	if (!ret) {
 		dsim->phy_isolated = false;
-		ret = gs101_dsim_run(dsim, dsim->init_ops, dsim->n_init, "Init", false);
+		/*
+		 * 5e.1: Volle Init mit der eingestellten Bildrate, wie Androids
+		 * Encoder-atomic_mode_set vor dem Einschalten (dsim->config trägt
+		 * die Bildrate des Modus in dsim_reg_init). Das Panel bekommt
+		 * dieselbe gleich danach in seiner Init (s6e3fc3_init).
+		 */
+		dsim->hz = dsim->hz_soll;
+		ret = gs101_dsim_run(dsim, gs101_dsim_init_ops(dsim), dsim->n_init, "Init",
+				     false);
 	}
 	dsim->inits++;
 	if (ret) {
@@ -1063,6 +1119,153 @@ static const struct drm_encoder_helper_funcs gs101_dsim_encoder_helpers = {
 };
 
 /*
+ * 5e.1 Schritt 2: DSIM-Rate setzen wie Androids dsim_set_display_mode():
+ * merken (für Init und ULPS-Austritt) und, nur wenn der DSIM läuft,
+ * dsim_reg_set_vrr_config() – im Command-Mode genau UNDERRUN_CTRL und
+ * CMD_TE_CTRL0/1. In ULPS, aus und fehler bleibt es beim Merken: Die
+ * nächste Folge schreibt die Werte. „an“/„übernommen“ unter cmd_lock heißt
+ * Runtime-aktiv (der Suspend-Rückruf setzt „ulps“ unter cmd_lock), über den
+ * Gerätelink also Domäne und cmu_dpu-Takte an.
+ */
+static int gs101_dsim_set_rate(struct gs101_dsim *dsim, unsigned int hz)
+{
+	struct gs101_dsim_rate r;
+	int ret = gs101_dsim_rate_regs(hz, &r);
+
+	if (ret)
+		return ret;
+	guard(mutex)(&dsim->cmd_lock);
+	dsim->hz = hz;
+	if (dsim->state != GS101_DSIM_ON && dsim->state != GS101_DSIM_ADOPTED)
+		return 0;
+	writel(r.underrun, dsim->regs + DSIM_UNDERRUN_CTRL);
+	writel(r.te_ctrl0, dsim->regs + DSIM_CMD_TE_CTRL0);
+	writel(r.te_ctrl1, dsim->regs + DSIM_CMD_TE_CTRL1);
+	dsim->hz_reg_writes++;
+	return 0;
+}
+
+/*
+ * Bildrate von Hand umschalten (debugfs „hz“). Ablauf wie Androids
+ * decon_seamless_mode_set(): erst der Panel-Befehl, dann die DSIM-Register;
+ * kein Aus/An, kein PLL-Wechsel. Vorher wie der Schalter „hibernation“
+ * sperren und austreten: Der Austritts-Commit überträgt ein Bild, danach
+ * nimmt der DSIM Befehle an. Bei Display aus merken sich Panel und DSIM die
+ * Bildrate nur; das nächste Einschalten sendet bzw. schreibt sie.
+ *
+ * Scheitert der Panel-Befehl, ist die Bildrate des Panels unbekannt: Der
+ * DSIM geht dann auf 90 Hz (nie unter die Panel-Rate, Plan 4.1) und folgt
+ * bei der nächsten vollen Init wieder der eingestellten.
+ *
+ * Nie unter Modeset-Sperren oder aus einem Commit (gs101_hiber_block_exit).
+ */
+static int gs101_dsim_switch_rate(struct gs101_dsim *dsim, unsigned int hz)
+{
+	struct drm_device *drm = dsim->encoder.dev;
+	struct gs101_hiber *hiber;
+	int ret, ret2;
+
+	if (!drm || !dsim->panel)
+		return -ENODEV;
+	hiber = gs101_decon_hiber(drm_crtc_from_index(drm, 0));
+	gs101_hiber_block_exit(hiber);
+	scoped_guard(mutex, &dsim->hz_lock) {
+		scoped_guard(mutex, &dsim->cmd_lock)
+			dsim->hz_soll = hz;
+		ret = s6e3fc3_set_refresh(dsim->panel, hz);
+		ret2 = gs101_dsim_set_rate(dsim, ret ? GS101_HZ_90 : hz);
+		scoped_guard(mutex, &dsim->cmd_lock) {
+			dsim->hz_wechsel++;
+			if (ret || ret2)
+				dsim->hz_fehler++;
+		}
+	}
+	gs101_hiber_unblock_enter(hiber);
+	if (ret)
+		dev_warn(dsim->dev, "Bildrate %u Hz: Panel-Befehl gescheitert (%d), DSIM auf 90 Hz\n",
+			 hz, ret);
+	else
+		dev_info(dsim->dev, "Bildrate %u Hz eingestellt\n", hz);
+	return ret ?: ret2;
+}
+
+static ssize_t gs101_dsim_hz_write(struct file *file, const char __user *ubuf,
+				   size_t len, loff_t *ppos)
+{
+	struct gs101_dsim *dsim = file->private_data;
+	unsigned int hz;
+	int ret;
+
+	ret = kstrtouint_from_user(ubuf, len, 0, &hz);
+	if (ret)
+		return ret;
+	if (gs101_dsim_rate_idx(hz) < 0)
+		return -EINVAL;
+	if (hz != GS101_HZ_60 && READ_ONCE(gs101_nur_60hz))
+		return -EPERM;
+	ret = gs101_dsim_switch_rate(dsim, hz);
+	return ret ?: len;
+}
+
+/* eingestellt/Panel/DSIM; Panel 0 = unbekannt oder aus. Ohne cmd_lock aufrufen. */
+static void gs101_dsim_rates(struct gs101_dsim *dsim, unsigned int *soll,
+			     unsigned int *panel, unsigned int *hz)
+{
+	unsigned int panel_soll;
+
+	scoped_guard(mutex, &dsim->cmd_lock) {
+		*soll = dsim->hz_soll;
+		*hz = dsim->hz;
+	}
+	/* Panel-Sperre nie unter cmd_lock: Das Panel sendet unter seiner Sperre */
+	if (s6e3fc3_get_refresh(dsim->panel, &panel_soll, panel))
+		*panel = 0;
+}
+
+static ssize_t gs101_dsim_hz_read(struct file *file, char __user *ubuf, size_t len,
+				  loff_t *ppos)
+{
+	struct gs101_dsim *dsim = file->private_data;
+	unsigned int soll, panel, hz, wechsel, fehler;
+	char buf[128];
+	int n;
+
+	gs101_dsim_rates(dsim, &soll, &panel, &hz);
+	scoped_guard(mutex, &dsim->cmd_lock) {
+		wechsel = dsim->hz_wechsel;
+		fehler = dsim->hz_fehler;
+	}
+	n = scnprintf(buf, sizeof(buf),
+		      "eingestellt %u, Panel %u, DSIM %u Hz (nur_60hz %d, Wechsel %u, Fehler %u)\n",
+		      soll, panel, hz, READ_ONCE(gs101_nur_60hz), wechsel, fehler);
+	return simple_read_from_buffer(ubuf, len, ppos, buf, n);
+}
+
+static const struct file_operations gs101_dsim_hz_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = gs101_dsim_hz_read,
+	.write = gs101_dsim_hz_write,
+	.llseek = default_llseek,
+};
+
+/* Zeile „Bildrate“ für debugfs „decon“ (5e.1 Schritt 1) */
+void gs101_dsim_rate_show(struct drm_device *drm, struct seq_file *s)
+{
+	unsigned int soll, panel, hz;
+	struct drm_encoder *encoder;
+
+	drm_for_each_encoder(encoder, drm) {
+		if (encoder->helper_private != &gs101_dsim_encoder_helpers)
+			continue;
+		gs101_dsim_rates(encoder_to_dsim(encoder), &soll, &panel, &hz);
+		seq_printf(s, "Bildrate       eingestellt %u, Panel %u, DSIM %u Hz\n",
+			   soll, panel, hz);
+		return;
+	}
+}
+
+/*
  * Hibernation Schritt 4: Gerätelink DSIM → DECON mit DL_FLAG_PM_RUNTIME wie
  * Androids dsim_encoder_enable. Ist der DSIM aktiv (Runtime-PM), ist es der
  * DECON auch – und mit ihm die cmu_dpu-Takte, die der DSIM für jeden
@@ -1176,9 +1379,42 @@ static void gs101_dsim_cleanup(void *data)
 {
 	struct gs101_dsim *dsim = data;
 
+	debugfs_remove(dsim->hz_file);
 	debugfs_remove(dsim->ulps_file);
 	debugfs_remove(dsim->recover_file);
 	cancel_work_sync(&dsim->recover_work);
+}
+
+/*
+ * 5e.1: Init und ULPS-Austritt für 60 und 90 Hz bauen. Beide Raten müssen
+ * gleich lange Folgen liefern (es unterscheiden sich nur zwei Werte).
+ */
+static int gs101_dsim_build_rates(struct gs101_dsim *dsim)
+{
+	static const unsigned int rates[] = { GS101_HZ_60, GS101_HZ_90 };
+	bool sysreg = dsim->sysreg != NULL;
+	unsigned int i;
+	int idx, ni, nu;
+
+	BUILD_BUG_ON(ARRAY_SIZE(rates) != GS101_RATES);
+	for (i = 0; i < ARRAY_SIZE(rates); i++) {
+		idx = gs101_dsim_rate_idx(rates[i]);
+		if (idx < 0)
+			return idx;
+		ni = gs101_dsim_init_seq(sysreg, rates[i], dsim->init_ops[idx],
+					 GS101_SEQ_MAX_OPS);
+		if (ni < 0)
+			return ni;
+		nu = gs101_dsim_ulps_exit_seq(sysreg, rates[i], dsim->ulps_out_ops[idx],
+					      GS101_SEQ_MAX_OPS);
+		if (nu < 0)
+			return nu;
+		if (i && (ni != dsim->n_init || nu != dsim->n_ulps_out))
+			return -EINVAL;
+		dsim->n_init = ni;
+		dsim->n_ulps_out = nu;
+	}
+	return 0;
 }
 
 static int gs101_dsim_probe(struct platform_device *pdev)
@@ -1200,6 +1436,12 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(dev, &dsim->cmd_lock);
 	if (ret)
 		return ret;
+	ret = devm_mutex_init(dev, &dsim->hz_lock);
+	if (ret)
+		return ret;
+	/* Übernahme: Der Bootloader hinterlässt DSIM und Panel in 60 Hz */
+	dsim->hz_soll = GS101_HZ_60;
+	dsim->hz = GS101_HZ_60;
 
 	ret = gs101_dsim_map(pdev, "dsi", &dsim->regs, &dsim->regs_phys);
 	if (!ret)
@@ -1239,11 +1481,9 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 		dsim->pins = NULL;
 	}
 
-	ret = gs101_dsim_init_seq(dsim->sysreg != NULL, dsim->init_ops,
-				  ARRAY_SIZE(dsim->init_ops));
+	ret = gs101_dsim_build_rates(dsim);
 	if (ret < 0)
-		return dev_err_probe(dev, ret, "Init-Ablauf\n");
-	dsim->n_init = ret;
+		return dev_err_probe(dev, ret, "Init-/ULPS-Austritt-Abläufe je Bildrate\n");
 	ret = gs101_dsim_stop_seq(dsim->sysreg != NULL, dsim->stop_ops,
 				  ARRAY_SIZE(dsim->stop_ops));
 	if (ret < 0)
@@ -1253,11 +1493,6 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "ULPS-Eintritt-Ablauf\n");
 	dsim->n_ulps_in = ret;
-	ret = gs101_dsim_ulps_exit_seq(dsim->sysreg != NULL, dsim->ulps_out_ops,
-				       ARRAY_SIZE(dsim->ulps_out_ops));
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "ULPS-Austritt-Ablauf\n");
-	dsim->n_ulps_out = ret;
 
 	/* Domänen an (Bootloader): Runtime-PM „aktiv“ mit Referenz (Phase 5d.2) */
 	ret = gs101_pd_init(&dsim->pd, dev, false);
@@ -1307,6 +1542,8 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 						 dsim, &gs101_dsim_recover_fops);
 	dsim->ulps_file = debugfs_create_file("ulps-probe", 0200, gs101_debugfs_root,
 					      dsim, &gs101_dsim_ulps_fops);
+	dsim->hz_file = debugfs_create_file("hz", 0600, gs101_debugfs_root, dsim,
+					    &gs101_dsim_hz_fops);
 	return 0;
 }
 

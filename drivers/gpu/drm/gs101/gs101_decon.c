@@ -20,6 +20,8 @@
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -29,6 +31,7 @@
 #include <linux/samsung-iommu.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/workqueue.h>
 
@@ -94,6 +97,21 @@ struct gs101_decon {
 	unsigned int frame_starts;
 	unsigned int frame_dones;
 	unsigned int timeouts;
+	/*
+	 * 5e.1 Schritt 1, Messmittel (unter stat_lock, IRQ): Abstand der
+	 * Bildstarts und Bilddauer (Bildstart → Bildende) der letzten
+	 * GS101_FRAME_RING Bilder, je in µs. Der Port überträgt nur bei
+	 * Änderung: Bei stehendem Bild kommt nichts dazu, Pausen stehen als
+	 * große Abstände im Ring.
+	 */
+	spinlock_t stat_lock;
+	ktime_t last_start;
+	bool start_seen;		/* last_start gültig */
+	bool start_open;		/* Bildstart ohne Bildende */
+	u32 gaps[GS101_FRAME_RING];
+	u32 durs[GS101_FRAME_RING];
+	unsigned int n_gaps;		/* je gezählt, Ringindex = n % GS101_FRAME_RING */
+	unsigned int n_durs;
 	unsigned int extra_irqs;	/* INT_PEND_EXTRA ≠ 0 (Review 5c: Dauerfeuer erkennen) */
 	u32 last_extra;
 	/*
@@ -164,6 +182,70 @@ static const char *gs101_decon_iommu_mode(struct gs101_decon *decon)
 	}
 }
 
+static u32 gs101_decon_us(ktime_t from, ktime_t to)
+{
+	return min_t(s64, max_t(s64, ktime_us_delta(to, from), 0), U32_MAX);
+}
+
+/* IRQ Bildstart */
+static void gs101_decon_note_start(struct gs101_decon *decon)
+{
+	ktime_t now = ktime_get();
+	unsigned long flags;
+
+	spin_lock_irqsave(&decon->stat_lock, flags);
+	if (decon->start_seen)
+		decon->gaps[decon->n_gaps++ % GS101_FRAME_RING] =
+			gs101_decon_us(decon->last_start, now);
+	decon->last_start = now;
+	decon->start_seen = true;
+	decon->start_open = true;
+	spin_unlock_irqrestore(&decon->stat_lock, flags);
+}
+
+/* IRQ Bildende */
+static void gs101_decon_note_done(struct gs101_decon *decon)
+{
+	ktime_t now = ktime_get();
+	unsigned long flags;
+
+	spin_lock_irqsave(&decon->stat_lock, flags);
+	if (decon->start_open)
+		decon->durs[decon->n_durs++ % GS101_FRAME_RING] =
+			gs101_decon_us(decon->last_start, now);
+	decon->start_open = false;
+	spin_unlock_irqrestore(&decon->stat_lock, flags);
+}
+
+/* Kennwerte eines Rings ausgeben; @n: bisher gezählte Werte */
+static void gs101_decon_stat_show(struct seq_file *s, struct gs101_decon *decon,
+				  const char *name, const u32 *ring, const unsigned int *n,
+				  bool classes)
+{
+	struct gs101_frame_stat st;
+	u32 v[GS101_FRAME_RING];
+	unsigned int have;
+	unsigned long flags;
+
+	spin_lock_irqsave(&decon->stat_lock, flags);
+	have = min_t(unsigned int, *n, GS101_FRAME_RING);
+	memcpy(v, ring, have * sizeof(*v));
+	spin_unlock_irqrestore(&decon->stat_lock, flags);
+
+	gs101_frame_stat(v, have, &st);
+	if (!st.n) {
+		seq_printf(s, "%s noch keine Messung\n", name);
+		return;
+	}
+	seq_printf(s, "%s letzte %u: min %u, Median %u, Mittel %u, max %u µs\n",
+		   name, st.n, st.min, st.median, st.mean, st.max);
+	if (classes)
+		seq_printf(s, "Abstandsklassen <9 ms: %u, 9–14 ms (90 Hz): %u, 14–20 ms (60 Hz): %u, 20–28 ms (45/s): %u, ≥28 ms: %u\n",
+			   st.cls[GS101_FRAME_LT9], st.cls[GS101_FRAME_90],
+			   st.cls[GS101_FRAME_60], st.cls[GS101_FRAME_45],
+			   st.cls[GS101_FRAME_GE28]);
+}
+
 static int gs101_decon_show(struct seq_file *s, void *data)
 {
 	struct gs101_decon *decon = dev_get_drvdata(s->private);
@@ -191,6 +273,11 @@ static int gs101_decon_show(struct seq_file *s, void *data)
 	seq_printf(s, "EXTRA-IRQs     %u (zuletzt 0x%08x)\n", READ_ONCE(decon->extra_irqs),
 		   READ_ONCE(decon->last_extra));
 	seq_printf(s, "frame_active   %d\n", READ_ONCE(decon->frame_active));
+	/* 5e.1 Schritt 1: Bildrate und Messwerte, ohne Registerzugriff */
+	if (decon->crtc.dev)
+		gs101_dsim_rate_show(decon->crtc.dev, s);
+	gs101_decon_stat_show(s, decon, "Bildabstand   ", decon->gaps, &decon->n_gaps, true);
+	gs101_decon_stat_show(s, decon, "Bilddauer     ", decon->durs, &decon->n_durs, false);
 	if (!gs101_pd_active(&decon->pd)) {
 		seq_puts(s, "# Domäne aus: Register nicht gelesen\n");
 		return 0;
@@ -322,9 +409,11 @@ static irqreturn_t gs101_decon_irq(int irq, void *data)
 		gs101_decon_set_trigger(decon, false);
 		WRITE_ONCE(decon->frame_active, true);
 		decon->frame_starts++;
+		gs101_decon_note_start(decon);
 	}
 	if (pend & INT_PEND_FRAME_DONE) {
 		decon->frame_dones++;
+		gs101_decon_note_done(decon);
 		WRITE_ONCE(decon->frame_active, false);
 		cancel_delayed_work(&decon->watchdog);
 		gs101_decon_finish(decon);
@@ -980,6 +1069,7 @@ static int gs101_decon_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	decon->dev = dev;
 	spin_lock_init(&decon->reg_lock);
+	spin_lock_init(&decon->stat_lock);
 	INIT_DELAYED_WORK(&decon->watchdog, gs101_decon_watchdog);
 	/* SysMMU-Seitenfehler: höchstens zwei Ausgaben je 10 s */
 	ratelimit_state_init(&decon->iommu_rs, 10 * HZ, 2);

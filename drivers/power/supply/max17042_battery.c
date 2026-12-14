@@ -12,6 +12,7 @@
 #include <linux/devm-helpers.h>
 #include <linux/init.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/i2c.h>
 #include <linux/delay.h>
@@ -88,6 +89,8 @@ struct max17042_chip {
 	bool   enable_por_init;
 	bool   enable_vchg_override;
 	bool   init_complete;
+	/* Androids model_lock: Leser und IRQ gegen das Laden des Akkumodells */
+	struct mutex model_lock;
 	bool   hib_restore_pending;
 	u16    hib_cfg;
 	unsigned int r_sns;
@@ -262,7 +265,7 @@ health_error:
 	return ret;
 }
 
-static int max17042_get_property(struct power_supply *psy,
+static int max17042_get_property_ohne_sperre(struct power_supply *psy,
 			    enum power_supply_property psp,
 			    union power_supply_propval *val)
 {
@@ -498,7 +501,25 @@ static int max17042_get_property(struct power_supply *psy,
 	return 0;
 }
 
-static int max17042_set_property(struct power_supply *psy,
+/*
+ * Wie Android (max1720x_get_property unter model_lock): Während das
+ * Akkumodell geladen wird, stehen Zwischenwerte im Chip (RepCap = 0).
+ */
+static int max17042_get_property(struct power_supply *psy,
+				 enum power_supply_property psp,
+				 union power_supply_propval *val)
+{
+	struct max17042_chip *chip = power_supply_get_drvdata(psy);
+	int ret;
+
+	mutex_lock(&chip->model_lock);
+	ret = max17042_get_property_ohne_sperre(psy, psp, val);
+	mutex_unlock(&chip->model_lock);
+
+	return ret;
+}
+
+static int max17042_set_property_ohne_sperre(struct power_supply *psy,
 			    enum power_supply_property psp,
 			    const union power_supply_propval *val)
 {
@@ -540,6 +561,20 @@ static int max17042_set_property(struct power_supply *psy,
 	default:
 		ret = -EINVAL;
 	}
+
+	return ret;
+}
+
+static int max17042_set_property(struct power_supply *psy,
+				 enum power_supply_property psp,
+				 const union power_supply_propval *val)
+{
+	struct max17042_chip *chip = power_supply_get_drvdata(psy);
+	int ret;
+
+	mutex_lock(&chip->model_lock);
+	ret = max17042_set_property_ohne_sperre(psy, psp, val);
+	mutex_unlock(&chip->model_lock);
 
 	return ret;
 }
@@ -1169,17 +1204,23 @@ static irqreturn_t max17042_thread_handler(int id, void *dev)
 	u32 val;
 	int ret;
 
+	/* nicht neben dem Laden des Akkumodells (STATUS, SALRT) */
+	mutex_lock(&chip->model_lock);
 	ret = regmap_read(chip->regmap, MAX17042_STATUS, &val);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&chip->model_lock);
 		return IRQ_HANDLED;
+	}
 
 	/*
 	 * Kein Alarm des Messchips: Die Leitung ist mit IRQF_SHARED
 	 * angefordert, also wie Android im geteilten Fall nicht bremsen und
 	 * den Interrupt nicht für sich beanspruchen.
 	 */
-	if (!val)
+	if (!val) {
+		mutex_unlock(&chip->model_lock);
 		return IRQ_NONE;
+	}
 
 	if ((val & STATUS_SMN_BIT) || (val & STATUS_SMX_BIT) ||
 	    (val & STATUS_DSOCI_BIT)) {
@@ -1190,6 +1231,7 @@ static irqreturn_t max17042_thread_handler(int id, void *dev)
 	/* we implicitly handle all alerts via power_supply_changed */
 	regmap_clear_bits(chip->regmap, MAX17042_STATUS,
 			  0xFFFF & ~(STATUS_POR_BIT | STATUS_BST_BIT));
+	mutex_unlock(&chip->model_lock);
 
 	power_supply_changed(chip->battery);
 
@@ -1467,6 +1509,16 @@ static void max17042_apply_battery_capacity(struct max17042_chip *chip,
 	unsigned int design, vfsoc, rep;
 	u64 raw;
 
+	/*
+	 * Steht Androids Akkumodell im Chip, gehören Kapazität und Ladestand
+	 * dem Modell (DesignCap 0x08D6 bei TaskPeriod 0x2D00 = 4524 mAh).
+	 */
+	if (chip->chip_type == MAXIM_DEVICE_TYPE_MAX77759 &&
+	    max77759_fg_model_im_chip(map)) {
+		dev_info(dev, "Akkumodell im Chip, Kapazität bleibt beim Modell\n");
+		return;
+	}
+
 	if (power_supply_get_battery_info(chip->battery, &info) ||
 	    info->charge_full_design_uah <= 0)
 		return;
@@ -1505,24 +1557,58 @@ static void max17042_apply_battery_capacity(struct max17042_chip *chip,
  * debugfs, nur lesend, 2 = selbsttätig laden (ab Schritt 4, bis dahin wie 1).
  * gs101_batt_id >= 0 erzwingt die Akku-ID (Androids maxim,force-batt-id).
  *
- * Offen für Schritt 3 (Laden): Das Modell stellt TaskPeriod von 0x1680 auf
- * 0x2D00, ein Kapazitätsschritt zählt dann doppelt. chip->task_period wird
- * nur im Probe gelesen und muss nach dem Laden neu gelesen werden, sonst
- * sind alle charge_*-Werte um den Faktor 2 falsch. Und
+ * Schritt 3: Ab Stufe 1 lädt debugfs max77759-fg/laden das Modell von Hand.
+ * Das Modell stellt TaskPeriod von 0x1680 auf 0x2D00, ein Kapazitätsschritt
+ * zählt dann doppelt: max17042_modell_chip_neu liest chip->task_period nach
+ * dem Laden (und nach dem Chip-Reset über max77759-fg/zuruecksetzen) neu.
  * max17042_apply_battery_capacity (DesignCap 4524 aus monitored-battery)
- * darf nicht mehr vor dem Laden schreiben: Das Modell bringt DesignCap
- * 0x08D6 mit (bei 0x2D00 ebenfalls 4524 mAh), RepCap/MixCap bildet der Chip
- * nach LdMdl selbst.
+ * schreibt nicht, solange das Modell im Chip steht; nach dem Reset richtet
+ * es die Kapazität wie beim Start wieder ein. Offen für Schritt 4: Beim
+ * selbsttätigen Laden darf es vor dem Laden nicht mehr schreiben.
  */
 static int gs101_modell = MAX77759_FG_MODELL_LESEN;
 module_param(gs101_modell, int, 0444);
 MODULE_PARM_DESC(gs101_modell,
-		 "MAX77759-Akkumodell: 0 aus, 1 nur lesen (Vorgabe), 2 laden (ab Schritt 4)");
+		 "MAX77759-Akkumodell: 0 aus, 1 lesen und von Hand laden (Vorgabe), 2 selbsttätig laden (ab Schritt 4)");
 
 static int gs101_batt_id = -1;
 module_param(gs101_batt_id, int, 0444);
 MODULE_PARM_DESC(gs101_batt_id,
 		 "MAX77759-Akkumodell: Akku-ID erzwingen (-1 = aus dem Pack-EEPROM)");
+
+/* Rückruf des Akkumodells, unter chip->model_lock */
+static void max17042_modell_chip_neu(void *ctx, bool modell)
+{
+	struct max17042_chip *chip = ctx;
+	int alt = chip->task_period;
+	u32 val;
+
+	if (!regmap_read(chip->regmap, MAX17042_TaskPeriod, &val) && val)
+		chip->task_period = val;
+	dev_info(chip->dev, "Akkumodell: TaskPeriod %#.4x -> %#.4x (%s)\n",
+		 alt, chip->task_period,
+		 modell ? "Modell geladen" : "Chip zurückgesetzt");
+
+	if (modell)
+		return;
+
+	/* Einschaltwerte im Chip: Kapazität und Alarme wie im Probe */
+	max17042_apply_battery_capacity(chip, chip->dev);
+	if (chip->irq) {
+		regmap_update_bits(chip->regmap, MAX17042_CONFIG,
+				   CFG_ALRT_BIT_ENBL, CFG_ALRT_BIT_ENBL);
+		max17042_enable_soc_alerts(chip);
+	} else {
+		regmap_write(chip->regmap, MAX17042_SALRT_Th, 0xff00);
+	}
+}
+
+static void max17042_modell_geaendert(void *ctx)
+{
+	struct max17042_chip *chip = ctx;
+
+	power_supply_changed(chip->battery);
+}
 
 static int max17042_probe(struct i2c_client *client, struct device *dev, int irq,
 			  enum max170xx_chip_type chip_type)
@@ -1545,6 +1631,9 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 
 	chip->dev = dev;
 	chip->chip_type = chip_type;
+	ret = devm_mutex_init(dev, &chip->model_lock);
+	if (ret)
+		return ret;
 
 	if (chip->chip_type == MAXIM_DEVICE_TYPE_MAX77759)
 		regmap_config = &max77759_fg_regmap_cfg;
@@ -1656,8 +1745,16 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 	}
 
 	if (chip->chip_type == MAXIM_DEVICE_TYPE_MAX77759) {
+		const struct max77759_fg_model_wirt wirt = {
+			.sperre = &chip->model_lock,
+			.chip_neu = max17042_modell_chip_neu,
+			.geaendert = max17042_modell_geaendert,
+			.ctx = chip,
+		};
+
 		ret = max77759_fg_model_probe(dev, chip->regmap, chip->r_sns,
-					      gs101_modell, gs101_batt_id);
+					      gs101_modell, gs101_batt_id,
+					      &wirt);
 		if (ret)
 			dev_warn(dev, "Akkumodell nicht eingerichtet (%d)\n",
 				 ret);

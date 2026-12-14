@@ -468,7 +468,9 @@ config BATTERY_MAX77759_FG_MODEL
 	  max_m5.c: Modelldaten je Zelle aus dem Gerätebaum
 	  (maxim,fg-data), Zellerkennung und gesicherte Lernwerte aus dem
 	  Pack-EEPROM, Vergleich mit dem Chip in debugfs (max77759-fg).
-	  Stand Schritt 2: nur lesend.
+	  Stand Schritt 3: Laden des Modells und Chip-Reset nur von Hand
+	  über debugfs (laden, zuruecksetzen); das EEPROM wird nicht
+	  beschrieben.
 
 config BATTERY_MAX77759_FG_MODEL_KUNIT_TEST
 	bool "KUnit für das MAX77759-Akkumodell" if !KUNIT_ALL_TESTS
@@ -478,7 +480,8 @@ config BATTERY_MAX77759_FG_MODEL_KUNIT_TEST
 	  KUnit-Tests für das MAX77759-Akkumodell: CRC8 gegen die GMSR des
 	  Handys, GMSR-Dekodierung und Androids Plausibilitätsprüfung,
 	  Zellwahl nach Akku-ID, Zuordnung der Parameter zu den Registern
-	  und die Umrechnungen (Kapazität, Zyklen, Modellversion).
+	  und die Umrechnungen (Kapazität, Zyklen, Modellversion); Ladeweg
+	  und Chip-Reset gegen eine Register-Attrappe.
 	  Nur für Entwicklerbauten.
 
 config BATTERY_MAX1720X

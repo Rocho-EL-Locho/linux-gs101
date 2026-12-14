@@ -66,6 +66,8 @@
  * which won't work on pure SMBus systems.
  */
 
+#define AT24_SCHREIBBEREICHE_MAX	4
+
 struct at24_data {
 	/*
 	 * Lock protects against activities from other Linux tasks,
@@ -80,6 +82,14 @@ struct at24_data {
 	u32 byte_len;
 	u16 page_size;
 	u8 flags;
+
+	/*
+	 * Lokal (Pixel 6, Pack-EEPROM): "lokal,schreibbereiche" = Paare
+	 * <Adresse Länge>. Sind welche angegeben, nimmt der Treiber
+	 * Schreibzugriffe nur ganz innerhalb eines dieser Bereiche an.
+	 */
+	unsigned int n_schreib;
+	u32 schreib[2 * AT24_SCHREIBBEREICHE_MAX];
 
 	struct nvmem_device *nvmem;
 	struct regulator *vcc_reg;
@@ -477,6 +487,26 @@ static int at24_read(void *priv, unsigned int off, void *val, size_t count)
 	return 0;
 }
 
+static bool at24_schreibbar(const struct at24_data *at24, unsigned int off,
+			    size_t count)
+{
+	unsigned int i;
+
+	if (!at24->n_schreib)
+		return true;
+
+	for (i = 0; i < at24->n_schreib; i++) {
+		u32 start = at24->schreib[2 * i];
+		u32 laenge = at24->schreib[2 * i + 1];
+
+		if (off >= start && count <= laenge &&
+		    off - start <= laenge - count)
+			return true;
+	}
+
+	return false;
+}
+
 static int at24_write(void *priv, unsigned int off, void *val, size_t count)
 {
 	struct at24_data *at24;
@@ -492,6 +522,13 @@ static int at24_write(void *priv, unsigned int off, void *val, size_t count)
 
 	if (off + count > at24->byte_len)
 		return -EINVAL;
+
+	if (!at24_schreibbar(at24, off, count)) {
+		dev_warn_ratelimited(dev,
+				     "Schreiben %zu Byte ab 0x%x abgelehnt (lokal,schreibbereiche)\n",
+				     count, off);
+		return -EPERM;
+	}
 
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret)
@@ -701,6 +738,21 @@ static int at24_probe(struct i2c_client *client)
 	at24->vcc_reg = devm_regulator_get(dev, "vcc");
 	if (IS_ERR(at24->vcc_reg))
 		return PTR_ERR(at24->vcc_reg);
+
+	err = device_property_count_u32(dev, "lokal,schreibbereiche");
+	if (err > 0) {
+		if (err % 2 || err > 2 * AT24_SCHREIBBEREICHE_MAX)
+			return dev_err_probe(dev, -EINVAL,
+					     "lokal,schreibbereiche: %d Werte\n",
+					     err);
+		at24->n_schreib = err / 2;
+		err = device_property_read_u32_array(dev,
+						     "lokal,schreibbereiche",
+						     at24->schreib,
+						     2 * at24->n_schreib);
+		if (err)
+			return err;
+	}
 
 	writable = !(flags & AT24_FLAG_READONLY);
 	if (writable) {

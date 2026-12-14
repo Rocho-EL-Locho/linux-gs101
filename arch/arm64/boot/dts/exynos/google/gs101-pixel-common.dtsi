@@ -721,8 +721,13 @@
 	eeprom: eeprom@50 {
 		compatible = "atmel,24c08";
 		reg = <0x50>;
-		/* Pack-EEPROM: bis Schritt 6 des Akkumodells nur lesen (lokal) */
-		read-only;
+		/*
+		 * Pack-EEPROM (lokal, Akkumodell Schritt 6): schreibbar sind
+		 * nur die Lernwerte des Messchips (GMSR) und der halbe
+		 * Zyklenzähler (CNHS). Alles andere (Seriennummer,
+		 * Paarungsdaten, History) weist at24 mit -EPERM ab.
+		 */
+		lokal,schreibbereiche = <0x42 0x17>, <0x5a 0x2>;
 
 		/*
 		 * Zellen wie Androids google_eeprom.c (lokal): Akku-ID,

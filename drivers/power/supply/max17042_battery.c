@@ -91,6 +91,14 @@ struct max17042_chip {
 	bool   init_complete;
 	/* Androids model_lock: Leser und IRQ gegen das Laden des Akkumodells */
 	struct mutex model_lock;
+	/*
+	 * MAX77759 mit gs101_modell=2 (unter model_lock): Der Messchip läuft
+	 * wie unter Android - Alarme und Kapazität gehören dem Akkumodell,
+	 * 1-%-Meldung über dSOCi statt SALRT, STATUS wird wie bei Android
+	 * gelöscht. false = Mainline-Verhalten.
+	 */
+	bool   android;
+	struct max77759_fg_model *modell;
 	bool   hib_restore_pending;
 	u16    hib_cfg;
 	unsigned int r_sns;
@@ -293,6 +301,9 @@ static int max17042_get_property_ohne_sperre(struct power_supply *psy,
 			val->intval = 0;
 		else
 			val->intval = 1;
+		/* wie Android: ein POR ohne Alarm fällt hier auf */
+		if (chip->android && val->intval)
+			max77759_fg_model_status(chip->modell, data, false);
 		break;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
@@ -408,6 +419,9 @@ static int max17042_get_property_ohne_sperre(struct power_supply *psy,
 		ret = max17042_get_temperature(chip, &val->intval);
 		if (ret < 0)
 			return ret;
+		/* wie Android: FilterCfg folgt der Akkutemperatur */
+		if (chip->android)
+			max77759_fg_model_temp(chip->modell, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_TEMP_ALERT_MIN:
 		ret = regmap_read(map, MAX17042_TALRT_Th, &data);
@@ -519,6 +533,55 @@ static int max17042_get_property(struct power_supply *psy,
 	return ret;
 }
 
+/*
+ * Lokal (Pixel 6): Akkumodell des MAX77759-Messchips wie Android
+ * (max77759_fg_model.c).
+ *
+ * gs101_modell: 0 = aus (wie r296), 1 = Erkennung und debugfs, Laden nur von
+ * Hand (wie r298), 2 = selbsttätig wie Android (Vorgabe): Laden beim Start
+ * und nach POR, Chip-Reset bei falscher Modellversion, dSOCi statt SALRT,
+ * FilterCfg nach Temperatur, Zyklen aus dem Pack-EEPROM.
+ * gs101_batt_id >= 0 erzwingt die Akku-ID (Androids maxim,force-batt-id).
+ * gs101_speichern: Schreiben ins Pack-EEPROM (GMSR, CNHS): 0 = nie, 1 = nur
+ * von Hand über debugfs max77759-fg/speichern (Vorgabe bis zur Abnahme),
+ * 2 = selbsttätig wie Android; zur Laufzeit änderbar.
+ *
+ * Das Modell stellt TaskPeriod von 0x1680 auf 0x2D00, ein Kapazitätsschritt
+ * zählt dann doppelt: max17042_modell_chip_neu liest chip->task_period neu.
+ * max17042_apply_battery_capacity (DesignCap 4524 aus monitored-battery)
+ * läuft in Stufe 2 nur noch als Rückfall, wenn es kein Modell gibt.
+ */
+static int gs101_modell = MAX77759_FG_MODELL_LADEN;
+module_param(gs101_modell, int, 0444);
+MODULE_PARM_DESC(gs101_modell,
+		 "MAX77759-Akkumodell: 0 aus, 1 lesen und von Hand laden, 2 selbsttätig wie Android (Vorgabe)");
+
+static int gs101_batt_id = -1;
+module_param(gs101_batt_id, int, 0444);
+MODULE_PARM_DESC(gs101_batt_id,
+		 "MAX77759-Akkumodell: Akku-ID erzwingen (-1 = aus dem Pack-EEPROM)");
+
+static int gs101_speichern = MAX77759_FG_SPEICHERN_HAND;
+module_param(gs101_speichern, int, 0644);
+MODULE_PARM_DESC(gs101_speichern,
+		 "MAX77759-Akkumodell, Lernwerte und Zyklen ins Pack-EEPROM: 0 nie, 1 nur von Hand über debugfs (Vorgabe), 2 selbsttätig wie Android");
+
+/*
+ * Lokal (Pixel 6): Beim MAX77759 steht im oberen Byte von TAlrtTh die
+ * Version des Akkumodells (Androids max_m5_model_write_version). Ein
+ * Schreiben von temp_alert_min/max zerstörte sie, der nächste Start setzte
+ * den Chip zurück und lüde neu.
+ */
+static bool max17042_talrt_gesperrt(struct max17042_chip *chip)
+{
+	if (chip->chip_type != MAXIM_DEVICE_TYPE_MAX77759 ||
+	    !IS_ENABLED(CONFIG_BATTERY_MAX77759_FG_MODEL))
+		return false;
+
+	return gs101_modell != MAX77759_FG_MODELL_AUS ||
+	       max77759_fg_model_im_chip(chip->regmap);
+}
+
 static int max17042_set_property_ohne_sperre(struct power_supply *psy,
 			    enum power_supply_property psp,
 			    const union power_supply_propval *val)
@@ -528,6 +591,9 @@ static int max17042_set_property_ohne_sperre(struct power_supply *psy,
 	int ret = 0;
 	u32 data;
 	int8_t temp;
+
+	if (max17042_talrt_gesperrt(chip))
+		return -EPERM;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_TEMP_ALERT_MIN:
@@ -582,12 +648,15 @@ static int max17042_set_property(struct power_supply *psy,
 static int max17042_property_is_writeable(struct power_supply *psy,
 		enum power_supply_property psp)
 {
+	struct max17042_chip *chip = power_supply_get_drvdata(psy);
 	int ret;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_TEMP_ALERT_MIN:
 	case POWER_SUPPLY_PROP_TEMP_ALERT_MAX:
-		ret = 1;
+		ret = !(chip->chip_type == MAXIM_DEVICE_TYPE_MAX77759 &&
+			IS_ENABLED(CONFIG_BATTERY_MAX77759_FG_MODEL) &&
+			gs101_modell != MAX77759_FG_MODELL_AUS);
 		break;
 	default:
 		ret = 0;
@@ -1169,6 +1238,10 @@ static void max17042_set_critical_soc_threshold(struct max17042_chip *chip)
 
 static void max17042_enable_soc_alerts(struct max17042_chip *chip)
 {
+	/* MAX77759 mit Akkumodell: dSOCi aus dem Modell, SALRT bleibt aus */
+	if (chip->android)
+		return;
+
 	if (chip->chip_type == MAXIM_DEVICE_TYPE_MAX17055) {
 		regmap_update_bits(chip->regmap, MAX17055_Config2,
 				   CFG2_DSOCI_BIT_ENBL,
@@ -1222,6 +1295,23 @@ static irqreturn_t max17042_thread_handler(int id, void *dev)
 		return IRQ_NONE;
 	}
 
+	if (chip->android) {
+		u32 config = 0;
+
+		/*
+		 * Wie Androids max1720x_fg_irq_thread_fn: nur dSOCi und die
+		 * laut Config stehenbleibenden Alarme löschen; POR bleibt,
+		 * bis das Modell geladen ist. Zyklen, Sichern und Neuladen
+		 * übernimmt das Akkumodell.
+		 */
+		regmap_read(chip->regmap, MAX17042_CONFIG, &config);
+		regmap_write(chip->regmap, MAX17042_STATUS,
+			     max77759_fg_model_status_clr(val, config));
+		mutex_unlock(&chip->model_lock);
+		max77759_fg_model_status(chip->modell, val, true);
+		goto fertig;
+	}
+
 	if ((val & STATUS_SMN_BIT) || (val & STATUS_SMX_BIT) ||
 	    (val & STATUS_DSOCI_BIT)) {
 		dev_dbg(chip->dev, "SOC threshold INTR\n");
@@ -1233,6 +1323,7 @@ static irqreturn_t max17042_thread_handler(int id, void *dev)
 			  0xFFFF & ~(STATUS_POR_BIT | STATUS_BST_BIT));
 	mutex_unlock(&chip->model_lock);
 
+fertig:
 	power_supply_changed(chip->battery);
 
 	/* ALRT fällt erst nach bis zu 351 ms ab, vorher nicht demaskieren. */
@@ -1551,33 +1642,8 @@ static void max17042_apply_battery_capacity(struct max17042_chip *chip,
 		 design, raw, vfsoc / 256);
 }
 
-/*
- * Lokal (Pixel 6): Akkumodell des MAX77759-Messchips wie Android
- * (max77759_fg_model.c). gs101_modell: 0 = aus (wie r296), 1 = Erkennung und
- * debugfs, nur lesend, 2 = selbsttätig laden (ab Schritt 4, bis dahin wie 1).
- * gs101_batt_id >= 0 erzwingt die Akku-ID (Androids maxim,force-batt-id).
- *
- * Schritt 3: Ab Stufe 1 lädt debugfs max77759-fg/laden das Modell von Hand.
- * Das Modell stellt TaskPeriod von 0x1680 auf 0x2D00, ein Kapazitätsschritt
- * zählt dann doppelt: max17042_modell_chip_neu liest chip->task_period nach
- * dem Laden (und nach dem Chip-Reset über max77759-fg/zuruecksetzen) neu.
- * max17042_apply_battery_capacity (DesignCap 4524 aus monitored-battery)
- * schreibt nicht, solange das Modell im Chip steht; nach dem Reset richtet
- * es die Kapazität wie beim Start wieder ein. Offen für Schritt 4: Beim
- * selbsttätigen Laden darf es vor dem Laden nicht mehr schreiben.
- */
-static int gs101_modell = MAX77759_FG_MODELL_LESEN;
-module_param(gs101_modell, int, 0444);
-MODULE_PARM_DESC(gs101_modell,
-		 "MAX77759-Akkumodell: 0 aus, 1 lesen und von Hand laden (Vorgabe), 2 selbsttätig laden (ab Schritt 4)");
-
-static int gs101_batt_id = -1;
-module_param(gs101_batt_id, int, 0444);
-MODULE_PARM_DESC(gs101_batt_id,
-		 "MAX77759-Akkumodell: Akku-ID erzwingen (-1 = aus dem Pack-EEPROM)");
-
 /* Rückruf des Akkumodells, unter chip->model_lock */
-static void max17042_modell_chip_neu(void *ctx, bool modell)
+static void max17042_modell_chip_neu(void *ctx, int zustand)
 {
 	struct max17042_chip *chip = ctx;
 	int alt = chip->task_period;
@@ -1587,12 +1653,15 @@ static void max17042_modell_chip_neu(void *ctx, bool modell)
 		chip->task_period = val;
 	dev_info(chip->dev, "Akkumodell: TaskPeriod %#.4x -> %#.4x (%s)\n",
 		 alt, chip->task_period,
-		 modell ? "Modell geladen" : "Chip zurückgesetzt");
+		 zustand == MAX77759_FG_CHIP_MODELL ? "Modell im Chip" :
+		 zustand == MAX77759_FG_CHIP_WARTET ? "Modell wird geladen" :
+		 "kein Modell, Messchip wie Mainline");
 
-	if (modell)
+	if (zustand != MAX77759_FG_CHIP_RESET)
 		return;
 
-	/* Einschaltwerte im Chip: Kapazität und Alarme wie im Probe */
+	/* Einschaltwerte ohne Modell: Kapazität und Alarme wie im Probe */
+	chip->android = false;
 	max17042_apply_battery_capacity(chip, chip->dev);
 	if (chip->irq) {
 		regmap_update_bits(chip->regmap, MAX17042_CONFIG,
@@ -1634,6 +1703,9 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 	ret = devm_mutex_init(dev, &chip->model_lock);
 	if (ret)
 		return ret;
+	chip->android = chip_type == MAXIM_DEVICE_TYPE_MAX77759 &&
+			IS_ENABLED(CONFIG_BATTERY_MAX77759_FG_MODEL) &&
+			gs101_modell >= MAX77759_FG_MODELL_LADEN && dev->of_node;
 
 	if (chip->chip_type == MAXIM_DEVICE_TYPE_MAX77759)
 		regmap_config = &max77759_fg_regmap_cfg;
@@ -1693,7 +1765,9 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 		return dev_err_probe(dev, PTR_ERR(chip->battery),
 				     "failed: power supply register\n");
 
-	max17042_apply_battery_capacity(chip, dev);
+	/* mit Akkumodell kommt die Kapazität aus dem Modell (Rückfall: chip_neu) */
+	if (!chip->android)
+		max17042_apply_battery_capacity(chip, dev);
 
 	/*
 	 * Some firmwares do not set FullSOCThr, Enable End-of-Charge Detection
@@ -1714,18 +1788,26 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 						chip->battery->desc->name,
 						chip);
 		if (!ret) {
-			regmap_update_bits(chip->regmap, MAX17042_CONFIG,
-					CFG_ALRT_BIT_ENBL,
-					CFG_ALRT_BIT_ENBL);
-			max17042_enable_soc_alerts(chip);
+			/* Android: Config (AEN) kommt aus dem Akkumodell */
+			if (!chip->android) {
+				regmap_update_bits(chip->regmap,
+						   MAX17042_CONFIG,
+						   CFG_ALRT_BIT_ENBL,
+						   CFG_ALRT_BIT_ENBL);
+				max17042_enable_soc_alerts(chip);
+			}
 		} else {
 			irq = 0;
 			if (ret != -EBUSY)
 				dev_err(dev, "Failed to get IRQ\n");
 		}
 	}
-	/* Not able to update the charge threshold when exceeded? -> disable */
-	if (!irq)
+	/*
+	 * Not able to update the charge threshold when exceeded? -> disable
+	 * Mit Akkumodell wie Android: SALRT bleibt auf dem Einschaltwert (aus),
+	 * auch solange das Modell noch nicht geladen ist.
+	 */
+	if (!irq || chip->android)
 		regmap_write(chip->regmap, MAX17042_SALRT_Th, 0xff00);
 
 	chip->irq = irq;
@@ -1750,14 +1832,24 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 			.chip_neu = max17042_modell_chip_neu,
 			.geaendert = max17042_modell_geaendert,
 			.ctx = chip,
+			.speichern = &gs101_speichern,
 		};
+		struct max77759_fg_model *modell;
 
-		ret = max77759_fg_model_probe(dev, chip->regmap, chip->r_sns,
-					      gs101_modell, gs101_batt_id,
-					      &wirt);
-		if (ret)
-			dev_warn(dev, "Akkumodell nicht eingerichtet (%d)\n",
-				 ret);
+		modell = max77759_fg_model_probe(dev, chip->regmap, chip->r_sns,
+						 gs101_modell, gs101_batt_id,
+						 &wirt);
+		if (IS_ERR(modell)) {
+			dev_warn(dev, "Akkumodell nicht eingerichtet (%ld)\n",
+				 PTR_ERR(modell));
+			modell = NULL;
+		}
+
+		mutex_lock(&chip->model_lock);
+		chip->modell = modell;
+		if (!modell && chip->android)
+			max17042_modell_chip_neu(chip, MAX77759_FG_CHIP_RESET);
+		mutex_unlock(&chip->model_lock);
 	}
 
 	return 0;

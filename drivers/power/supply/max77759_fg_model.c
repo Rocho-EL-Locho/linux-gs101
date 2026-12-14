@@ -11,18 +11,28 @@
  * lesen und prüfen, Vergleich mit dem Chip in debugfs.
  *
  * Schritt 3: Androids Ladeweg (max_m5_load_gauge_model samt
- * max1720x_model_load/-_work), ausgelöst nur von Hand über debugfs "laden",
- * und der Chip-Reset als Rückweg ("zuruecksetzen"). In den Messchip schreiben
- * nur diese beiden Wege; das EEPROM wird nie beschrieben.
+ * max1720x_model_load/-_work), von Hand über debugfs "laden", und der
+ * Chip-Reset als Rückweg ("zuruecksetzen").
+ *
+ * Schritte 4 bis 6 (gs101_modell=2): selbsttätig wie Android. Beim Start
+ * max1720x_init_chip/-_init_max_m5 (Versions- und Zustandsprüfung, Chip-Reset
+ * bei falscher Version), Laden bei POR aus einer Arbeit mit Wiederholung
+ * nach 60 s (max1720x_model_work), 1-%-Meldung über dSOCi, FilterCfg nach
+ * Temperatur, Zyklenzähler (CNHS) und Lernwerte (GMSR) ins Pack-EEPROM
+ * (max1720x_update_cycle_count, -_set_next_update, max_m5_save_state_data).
+ * Ins EEPROM schreibt nur m5_eeprom_schreiben, und nur diese zwei Zellen.
  */
 
 #include <linux/crc8.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/bitops.h>
 #include <linux/devm-helpers.h>
+#include <linux/err.h>
 #include <linux/ktime.h>
 #include <linux/kstrtox.h>
+#include <linux/math.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -41,12 +51,33 @@
 /* Register, Namen wie Androids max_m5_reg.h */
 #define M5_STATUS		0x00
 #define M5_STATUS_POR		BIT(1)
+#define M5_STATUS_DSOCI		BIT(7)
+#define M5_STATUS_VMN		BIT(8)
+#define M5_STATUS_TMN		BIT(9)
+#define M5_STATUS_SMN		BIT(10)
+#define M5_STATUS_BI		BIT(11)
+#define M5_STATUS_VMX		BIT(12)
+#define M5_STATUS_TMX		BIT(13)
+#define M5_STATUS_SMX		BIT(14)
+#define M5_STATUS_BR		BIT(15)
 #define M5_TALRTTH		0x02	/* oberes Byte: Modellversion */
+#define M5_SALRTTH		0x03
+#define M5_SALRT_AUS		0xFF00	/* Einschaltwert: kein SOC-Alarm */
 #define M5_REPCAP		0x05
 #define M5_REPSOC		0x06
 #define M5_VCELL		0x09
 #define M5_CURRENT		0x0A
 #define M5_CYCLES		0x17
+#define M5_CONFIG		0x1D
+#define M5_CONFIG_AEN		BIT(2)
+#define M5_CONFIG_TEN		BIT(9)
+#define M5_CONFIG_VS		BIT(12)
+#define M5_CONFIG_TS		BIT(13)
+#define M5_CONFIG_SS		BIT(14)
+#define M5_LEARNCFG		0x28
+#define M5_LEARNCFG_RC_VER	BIT(3)
+#define M5_LEARNCFG_RC1		0
+#define M5_FILTERCFG		0x29
 #define M5_FULLCAPNOM		0x23
 #define M5_FULLCAPREP		0x35
 #define M5_TASKPERIOD		0x3C
@@ -55,6 +86,7 @@
 #define M5_VFSOC0		0x48
 #define M5_CONFIG2		0xBB
 #define M5_CONFIG2_LDMDL	BIT(5)
+#define M5_CONFIG2_DSOCEN	BIT(7)
 #define M5_CV_MIXCAP		0xB6
 #define M5_CV_HALFTIME		0xB7
 #define M5_VFSOC		0xFF
@@ -108,6 +140,28 @@
 #define M5_CNHS_LEER		0xFFFF
 #define M5_CNHS_UEBERLAUF	BIT(15)
 #define M5_CNHS_UEBERLAUF_ZYKLEN 655
+
+/*
+ * Schreibbar sind nur diese zwei Zellen, mit Androids festen Adressen
+ * (google_eeprom.c). Weicht der Gerätebaum davon ab, wird nicht geschrieben.
+ */
+#define M5_EE_GMSR_ADR		0x42
+#define M5_EE_CNHS_ADR		0x5A
+#define M5_CNHS_LAENGE		2
+#define M5_EE_BYTE_WARTE_MS	1	/* BATT_WAIT_INTERNAL_WRITE_MS */
+
+/* Androids model_reload: -1 aus, 0 Ruhe, ab 1 Anfrage bzw. Zahl der Versuche */
+#define M5_RELOAD_AUS		(-1)
+#define M5_RELOAD_RUHE		0
+#define M5_RELOAD_ANFRAGE	1
+#define M5_NEULADEN_MS		60000
+/* GMSR alle 64 Schritte des Zyklenregisters = 0,64 Zyklen */
+#define M5_SICHERN_SCHRITT	BIT(6)
+#define M5_BATT_ID_STANDARD	0	/* DEFAULT_BATTERY_ID */
+#define M5_BATT_ID_ATTRAPPE	170	/* DUMMY_BATTERY_ID */
+
+#define M5_OFFEN_POR		0
+#define M5_OFFEN_DSOCI		1
 
 #define M5_EEPROM_VERSUCHE	60
 #define M5_EEPROM_ABSTAND_MS	1000
@@ -260,6 +314,15 @@ struct m5_ergebnis {
 	unsigned int anzahl;
 };
 
+/* Protokoll der Schreibzugriffe aufs Pack-EEPROM */
+struct m5_sicher_prot {
+	unsigned int gmsr_n, gmsr_fehler, cnhs_n, cnhs_fehler, ausgelassen;
+	int gmsr_ret, cnhs_ret;
+	time64_t gmsr_zeit, cnhs_zeit;
+	u8 gmsr_alt[M5_GMSR_LAENGE], gmsr_neu[M5_GMSR_LAENGE];
+	u16 cnhs_alt, cnhs_neu;
+};
+
 struct max77759_fg_model {
 	struct device *dev;
 	struct regmap *map;
@@ -267,12 +330,34 @@ struct max77759_fg_model {
 	int stufe;
 	int batt_id_zwang;
 	struct max77759_fg_model_wirt wirt;
-	struct wakeup_source *ws;
+	struct wakeup_source *ws, *ws_status;
+
+	/*
+	 * Selbsttätig wie Android (unter lock, Namen wie max1720x_chip):
+	 * selbst = Stufe 2 mit Zelle und Modelldaten.
+	 */
+	bool selbst;
+	bool por;
+	bool model_ok;
+	bool cycle_reg_ok;
+	int model_reload;
+	int model_next_update;
+	u16 eeprom_cycle;
+	int cycle_count, cycle_count_offset;
+	u16 cycles, cv_mixcap, halftime;	/* max_m5_model_read_state */
+	struct delayed_work model_work;
+	struct work_struct status_work;
+	unsigned long status_offen;
+	u16 filtercfg_jetzt;	/* unter wirt.sperre; 0 = noch nie geschrieben */
+	struct m5_sicher_prot sicher;
+	u8 *ee_test;		/* nur KUnit: Abbild statt nvmem */
+	int ee_test_n;
 
 	/* Laden (unter lock): Arbeitswerte wie m5_data->parameters */
 	u16 params[M5_P_ANZAHL];
 	bool zustand_gueltig;	/* Androids model_state_valid */
 	bool gmsr_eingesetzt;
+	const char *lernquelle;
 	int load_retry;
 	const char *schritt;
 	unsigned int ldmdl_ms;
@@ -497,6 +582,122 @@ static const char *m5_urteil_text(enum m5_urteil u)
 	return "?";
 }
 
+/*
+ * max1720x_fg_irq_thread_fn: Wert, den Android nach dem Lesen zurück nach
+ * STATUS schreibt. Gelöscht werden nur dSOCi und die Alarme, die laut Config
+ * stehen bleiben (VS/TS/SS); alle anderen gesetzten Bits, auch POR, werden
+ * als 1 zurückgeschrieben. POR löscht erst das gelungene Laden.
+ */
+u16 max77759_fg_model_status_clr(u16 status, u16 config)
+{
+	u16 clr = status;
+
+	clr &= ~M5_STATUS_DSOCI;
+	if (config & M5_CONFIG_VS)
+		clr &= ~(M5_STATUS_VMN | M5_STATUS_VMX);
+	if (config & M5_CONFIG_TS)
+		clr &= ~(M5_STATUS_TMN | M5_STATUS_TMX);
+	if (config & M5_CONFIG_SS)
+		clr &= ~(M5_STATUS_SMN | M5_STATUS_SMX);
+
+	return clr;
+}
+EXPORT_SYMBOL_GPL(max77759_fg_model_status_clr);
+
+/*
+ * max1720x_handle_update_filtercfg, Temperaturen in Zehntelgrad: bis zur
+ * Schwelle gilt der angepasste Wert, darüber der Standardwert. Geschrieben
+ * wird wie bei Android erst unter der Schwelle bzw. ab Schwelle + Hysterese;
+ * dazwischen bleibt der letzte Wert. jetzt = 0: noch nie geschrieben, dann
+ * immer.
+ */
+static bool m5_filtercfg_wahl(int temp, int schwelle, int hysterese,
+			      u16 standard, u16 angepasst, u16 jetzt, u16 *neu)
+{
+	u16 wert = temp <= schwelle ? angepasst : standard;
+
+	if (wert == jetzt)
+		return false;
+	if (jetzt != 0 && temp >= schwelle && temp < schwelle + hysterese)
+		return false;
+
+	*neu = wert;
+	return true;
+}
+
+/* max_m5_model_check_state: Zustand aus dem Chip brauchbar? */
+static int m5_zustand_pruefen(const u16 *params)
+{
+	if (params[M5_P_RCOMP0] == 0xFF)
+		return -ERANGE;
+	if (params[M5_P_TEMPCO] == 0xFFFF)
+		return -ERANGE;
+	if (params[M5_P_QRTABLE00] == 0xffff &&
+	    params[M5_P_QRTABLE10] == 0xffff &&
+	    params[M5_P_QRTABLE20] == 0xffff &&
+	    params[M5_P_QRTABLE30] == 0xffff)
+		return -EINVAL;
+
+	return 0;
+}
+
+/* struct model_state_save mit CRC8 über die ersten 22 Byte */
+static void m5_gmsr_kodieren(struct m5_gmsr *g, u8 *roh)
+{
+	put_unaligned_le16(g->rcomp0, roh + 0);
+	put_unaligned_le16(g->tempco, roh + 2);
+	put_unaligned_le16(g->fullcaprep, roh + 4);
+	put_unaligned_le16(g->cycles, roh + 6);
+	put_unaligned_le16(g->fullcapnom, roh + 8);
+	put_unaligned_le16(g->qrtable00, roh + 10);
+	put_unaligned_le16(g->qrtable10, roh + 12);
+	put_unaligned_le16(g->qrtable20, roh + 14);
+	put_unaligned_le16(g->qrtable30, roh + 16);
+	put_unaligned_le16(g->cv_mixcap, roh + 18);
+	put_unaligned_le16(g->halftime, roh + 20);
+	g->crc = m5_crc8(roh, M5_GMSR_LAENGE - 1);
+	roh[M5_GMSR_LAENGE - 1] = g->crc;
+}
+
+/*
+ * max1720x_save_battery_cycle: neuer CNHS-Wert zum Stand des Zyklenregisters
+ * (halber Wert; liegt er unter dem gemerkten, ist das Register bei 655,35
+ * Zyklen übergelaufen: Bit 15). false = nichts zu schreiben.
+ */
+static bool m5_cnhs_neu(u16 reg_cycle, u16 eeprom_cycle, u16 *neu)
+{
+	if (reg_cycle == 0)
+		return false;
+
+	reg_cycle /= 2;
+	if (reg_cycle < eeprom_cycle)
+		reg_cycle |= M5_CNHS_UEBERLAUF;
+	if (reg_cycle <= eeprom_cycle)
+		return false;
+
+	*neu = reg_cycle;
+	return true;
+}
+
+/* reg_to_cycles (M5: 1 Schritt = 1 % eines Zyklus) */
+static int m5_zyklen_ganz(u16 reg_cycle, int versatz)
+{
+	return DIV_ROUND_CLOSEST((u32)reg_cycle, 100) + versatz;
+}
+
+/* max1720x_set_next_update: nächste Grenze von 64 Registerschritten */
+static int m5_naechste_grenze(u16 reg_cycle)
+{
+	return (reg_cycle + M5_SICHERN_SCHRITT) & ~(M5_SICHERN_SCHRITT - 1);
+}
+
+/* Die einzigen Bereiche des Pack-EEPROMS, die je beschrieben werden */
+static bool m5_eeprom_schreibbar(u32 adr, size_t len)
+{
+	return (adr == M5_EE_GMSR_ADR && len == M5_GMSR_LAENGE) ||
+	       (adr == M5_EE_CNHS_ADR && len == M5_CNHS_LAENGE);
+}
+
 /* ---- Gerätebaum -------------------------------------------------------- */
 
 /* max_m5_init_data und m5_init_custom_parameters */
@@ -660,6 +861,69 @@ aus:
 	return ret;
 }
 
+static int m5_ee_lesen(struct max77759_fg_model *m, struct m5_eeprom *e)
+{
+	if (m->ee_test) {
+		e->brid_adr = 0x17;
+		e->gmsr_adr = M5_EE_GMSR_ADR;
+		e->cnhs_adr = M5_EE_CNHS_ADR;
+		e->brid = m->ee_test[e->brid_adr];
+		memcpy(e->gmsr, m->ee_test + e->gmsr_adr, sizeof(e->gmsr));
+		e->cnhs = get_unaligned_le16(m->ee_test + e->cnhs_adr);
+		return 0;
+	}
+
+	return m5_eeprom_lesen(m->dev, e);
+}
+
+/*
+ * Einziger Schreibweg ins Pack-EEPROM: nur die ganze GMSR oder der ganze
+ * CNHS, byteweise mit 1 ms Abstand wie gbee_storage_write. Der Gerätebaum
+ * begrenzt at24 zusätzlich auf dieselben Bereiche (lokal,schreibbereiche).
+ */
+static int m5_eeprom_schreiben(struct max77759_fg_model *m, u32 adr,
+			       const u8 *buf, size_t len)
+{
+	struct nvmem_device *nv;
+	size_t i;
+	int ret = 0;
+
+	if (!m5_eeprom_schreibbar(adr, len)) {
+		dev_err_ratelimited(m->dev, "Akkumodell: Schreiben ins Pack-EEPROM abgelehnt (0x%x, %zu Byte)\n",
+				    adr, len);
+		return -EPERM;
+	}
+
+	if (m->ee_test) {
+		memcpy(m->ee_test + adr, buf, len);
+		m->ee_test_n++;
+		return 0;
+	}
+
+	nv = of_nvmem_device_get(m->dev->of_node, "pack");
+	if (IS_ERR(nv))
+		return PTR_ERR(nv);
+
+	for (i = 0; i < len; i++) {
+		u8 byte = buf[i];
+
+		ret = nvmem_device_write(nv, adr + i, 1, &byte);
+		if (ret < 0)
+			break;
+		ret = 0;
+		msleep(M5_EE_BYTE_WARTE_MS);
+	}
+
+	nvmem_device_put(nv);
+	return ret;
+}
+
+static int m5_speichern_stufe(const struct max77759_fg_model *m)
+{
+	return m->wirt.speichern ? READ_ONCE(*m->wirt.speichern) :
+				   MAX77759_FG_SPEICHERN_NIE;
+}
+
 /* ---- Erkennung --------------------------------------------------------- */
 
 static int m5_reg(struct max77759_fg_model *m, unsigned int reg, u16 *wert)
@@ -691,6 +955,8 @@ static const char *m5_quelle_text(enum m5_quelle q)
 	}
 	return "keine";
 }
+
+static int m5_start(struct max77759_fg_model *m);
 
 static void m5_erkennen(struct work_struct *work)
 {
@@ -751,12 +1017,32 @@ static void m5_erkennen(struct work_struct *work)
 			g = m5_gmsr_pruefen(m->eeprom.gmsr,
 					    z->params[M5_P_DESIGNCAP]);
 		dev_info(m->dev,
-			 "Akkumodell: Zelle %s (ID %d, %s), Version Chip %d / Soll %d, Status 0x%04x: %s; GMSR %s; Laden nur von Hand (Schritt 3)\n",
+			 "Akkumodell: Zelle %s (ID %d, %s), Version Chip %d / Soll %d, Status 0x%04x: %s; GMSR %s; %s\n",
 			 z->name, m->batt_id, m5_quelle_text(m->quelle),
 			 m5_version_aus_talrt(talrt), z->version, status,
 			 m5_urteil_text(m5_urteil(true, status, talrt,
 						  z->version)),
-			 gmsr ? m5_gmsr_urteil_text(g) : "nicht geprüft");
+			 gmsr ? m5_gmsr_urteil_text(g) : "nicht geprüft",
+			 m->stufe >= MAX77759_FG_MODELL_LADEN ?
+			 "selbsttätig wie Android" : "Laden nur von Hand");
+	}
+
+	/* Android wiederholt den Start, wenn der Chip nicht lesbar ist */
+	if (m5_start(m) == -EAGAIN) {
+		if (++m->versuche < M5_EEPROM_VERSUCHE) {
+			m->fertig = false;
+			mutex_unlock(&m->lock);
+			queue_delayed_work(system_freezable_wq, &m->work,
+					   msecs_to_jiffies(M5_EEPROM_ABSTAND_MS));
+			return;
+		}
+		dev_err(m->dev, "Akkumodell: Start aufgegeben, Messchip wie Mainline\n");
+		if (m->wirt.sperre)
+			mutex_lock(m->wirt.sperre);
+		if (m->wirt.chip_neu)
+			m->wirt.chip_neu(m->wirt.ctx, MAX77759_FG_CHIP_RESET);
+		if (m->wirt.sperre)
+			mutex_unlock(m->wirt.sperre);
 	}
 
 	mutex_unlock(&m->lock);
@@ -777,9 +1063,9 @@ static int m5_modell_show(struct seq_file *s, void *unused)
 	u16 status = 0, talrt = 0, period = 0;
 	int i, ret;
 
-	seq_puts(s, "Schritt 3 (r298): Laden von Hand über \"laden\", Rückweg \"zuruecksetzen\"; kein Schreiben ins EEPROM\n");
-	seq_printf(s, "Schalter: gs101_modell=%d gs101_batt_id=%d\n",
-		   m->stufe, m->batt_id_zwang);
+	seq_puts(s, "Schritte 4-6 (r299): gs101_modell=2 lädt selbsttätig wie Android; von Hand \"laden\", Rückweg \"zuruecksetzen\", EEPROM \"speichern\"\n");
+	seq_printf(s, "Schalter: gs101_modell=%d gs101_batt_id=%d gs101_speichern=%d\n",
+		   m->stufe, m->batt_id_zwang, m5_speichern_stufe(m));
 
 	mutex_lock(&m->lock);
 
@@ -827,20 +1113,24 @@ static int m5_modell_show(struct seq_file *s, void *unused)
 	m5_ergebnis_zeigen(s, "Geladen", &m->laden);
 	if (m->laden.ok)
 		seq_printf(s, "  Lernwerte: %s; LdMdl %u ms; POR löschen %d; Zyklen %d\n",
-			   m->gmsr_eingesetzt ? "GMSR" : "Gerätebaum",
-			   m->ldmdl_ms, m->por_fehler, m->zyklen_fehler);
+			   m->lernquelle, m->ldmdl_ms, m->por_fehler,
+			   m->zyklen_fehler);
 	m5_ergebnis_zeigen(s, "Zurückgesetzt", &m->reset);
 	if (!ret)
 		seq_printf(s, "Modell im Chip (POR gelöscht, Version, TaskPeriod 0x2d00): %s\n",
 			   max77759_fg_model_im_chip(m->map) ? "ja" : "nein");
 
+	seq_printf(s, "Selbsttätig: %s; POR gemerkt %d, Modell in Ordnung %d, Neuladen %d (-1 aus, 0 Ruhe, ab 1 Versuche), Zustand gültig %d\n",
+		   m->selbst ? "ja" : "nein", m->por, m->model_ok,
+		   m->model_reload, m->zustand_gueltig);
+
 	seq_printf(s, "maxim,batt-id-range-pct: %u\n", m->range_pct);
 	if (m->filtercfg_ok)
-		seq_printf(s, "FilterCfg nach Temperatur (ab Schritt 4): unter %u,%u °C 0x%04x, sonst 0x%04x, Hysterese %u,%u K\n",
+		seq_printf(s, "FilterCfg nach Temperatur: bis %u,%u °C 0x%04x, sonst 0x%04x, Hysterese %u,%u K; zuletzt geschrieben 0x%04x (0 = noch nie)\n",
 			   m->filtercfg_temp / 10, m->filtercfg_temp % 10,
 			   m->filtercfg_angepasst, m->filtercfg_standard,
 			   m->filtercfg_hysterese / 10,
-			   m->filtercfg_hysterese % 10);
+			   m->filtercfg_hysterese % 10, m->filtercfg_jetzt);
 
 	seq_printf(s, "Zellen im DT: %d\n", m->n_zellen);
 	for (i = 0; i < m->n_zellen; i++) {
@@ -898,7 +1188,7 @@ static int m5_gmsr_show(struct seq_file *s, void *unused)
 	u32 hundertstel;
 	int i, ret;
 
-	ret = m5_eeprom_lesen(m->dev, e);
+	ret = m5_ee_lesen(m, e);
 	if (ret) {
 		seq_printf(s, "Pack-EEPROM: nicht lesbar (%d)\n", ret);
 		return 0;
@@ -1571,6 +1861,7 @@ static void m5_lernwerte_einsetzen(struct max77759_fg_model *m,
 
 	memcpy(m->params, z->params, sizeof(m->params));
 	m->gmsr_eingesetzt = false;
+	m->lernquelle = "aus dem Gerätebaum";
 
 	if (!e || e->fehler) {
 		dev_warn(m->dev, "Akkumodell laden: GMSR nicht lesbar (%d), Startwerte aus dem Gerätebaum\n",
@@ -1594,6 +1885,252 @@ static void m5_lernwerte_einsetzen(struct max77759_fg_model *m,
 		m->params[i] = wert;
 	}
 	m->gmsr_eingesetzt = true;
+	m->lernquelle = "aus der GMSR";
+}
+
+/* ---- Zustand und Zyklen sichern wie Android (Schritte 5 und 6) ---------- */
+
+/* max_m5_model_read_state: Lernwerte aus dem Chip in die Arbeitswerte */
+static int m5_zustand_lesen(struct max77759_fg_model *m)
+{
+	static const u8 welche[] = {
+		M5_P_RCOMP0, M5_P_TEMPCO, M5_P_FULLCAPREP, M5_P_FULLCAPNOM,
+		M5_P_QRTABLE00, M5_P_QRTABLE10, M5_P_QRTABLE20, M5_P_QRTABLE30,
+		M5_P_CGAIN,
+	};
+	u16 wert[ARRAY_SIZE(welche)], cycles, cv_mixcap, halftime;
+	int i, ret = 0;
+
+	for (i = 0; !ret && i < ARRAY_SIZE(welche); i++)
+		ret = m5_reg(m, m5_param_tab[welche[i]].reg, &wert[i]);
+	if (!ret)
+		ret = m5_reg(m, M5_CYCLES, &cycles);
+	if (!ret)
+		ret = m5_reg(m, M5_CV_MIXCAP, &cv_mixcap);
+	if (!ret)
+		ret = m5_reg(m, M5_CV_HALFTIME, &halftime);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < ARRAY_SIZE(welche); i++)
+		m->params[welche[i]] = wert[i];
+	m->cycles = cycles;
+	m->cv_mixcap = cv_mixcap;
+	m->halftime = halftime;
+	return 0;
+}
+
+/*
+ * CNHS schreiben (gbms_storage_write(GBMS_TAG_CNHS)). Vorher den alten
+ * Inhalt melden, danach zurücklesen (Android liest hier nicht zurück).
+ */
+static int m5_cnhs_schreiben(struct max77759_fg_model *m, u16 neu)
+{
+	struct m5_sicher_prot *p = &m->sicher;
+	struct m5_eeprom e = {};
+	u8 roh[M5_CNHS_LAENGE];
+	int ret;
+
+	ret = m5_ee_lesen(m, &e);
+	if (!ret && e.cnhs_adr != M5_EE_CNHS_ADR)
+		ret = -EPERM;
+	if (ret)
+		goto aus;
+
+	dev_info(m->dev, "Akkumodell sichern: CNHS 0x%02x alt 0x%04x, neu 0x%04x\n",
+		 M5_EE_CNHS_ADR, e.cnhs, neu);
+	p->cnhs_alt = e.cnhs;
+	p->cnhs_neu = neu;
+
+	put_unaligned_le16(neu, roh);
+	ret = m5_eeprom_schreiben(m, M5_EE_CNHS_ADR, roh, sizeof(roh));
+	if (!ret)
+		ret = m5_ee_lesen(m, &e);
+	if (!ret && e.cnhs != neu)
+		ret = -EINVAL;
+	if (!ret)
+		m->eeprom = e;
+aus:
+	p->cnhs_ret = ret;
+	p->cnhs_zeit = ktime_get_real_seconds();
+	if (ret) {
+		p->cnhs_fehler++;
+		dev_err(m->dev, "Akkumodell sichern: CNHS nicht geschrieben (%d)\n",
+			ret);
+	} else {
+		p->cnhs_n++;
+	}
+	return ret;
+}
+
+/*
+ * max_m5_save_state_data: Lernwerte (Stand von m5_zustand_lesen) mit CRC8
+ * in die GMSR schreiben und zurücklesen. Nicht im RC1-Stand (b/213425610).
+ */
+static int m5_gmsr_sichern(struct max77759_fg_model *m)
+{
+	struct m5_sicher_prot *p = &m->sicher;
+	struct m5_eeprom e = {};
+	struct m5_gmsr g = {
+		.rcomp0 = m->params[M5_P_RCOMP0],
+		.tempco = m->params[M5_P_TEMPCO],
+		.fullcaprep = m->params[M5_P_FULLCAPREP],
+		.cycles = m->cycles,
+		.fullcapnom = m->params[M5_P_FULLCAPNOM],
+		.qrtable00 = m->params[M5_P_QRTABLE00],
+		.qrtable10 = m->params[M5_P_QRTABLE10],
+		.qrtable20 = m->params[M5_P_QRTABLE20],
+		.qrtable30 = m->params[M5_P_QRTABLE30],
+		.cv_mixcap = m->cv_mixcap,
+		.halftime = m->halftime,
+	};
+	u8 neu[M5_GMSR_LAENGE];
+	u16 learncfg;
+	int ret;
+
+	ret = m5_reg(m, M5_LEARNCFG, &learncfg);
+	if (ret < 0)
+		return ret;
+	if ((learncfg & M5_LEARNCFG_RC_VER) == M5_LEARNCFG_RC1)
+		return -EOPNOTSUPP;	/* Android: -ENOSYS */
+
+	m5_gmsr_kodieren(&g, neu);
+
+	ret = m5_ee_lesen(m, &e);
+	if (!ret && e.gmsr_adr != M5_EE_GMSR_ADR)
+		ret = -EPERM;
+	if (ret)
+		goto aus;
+
+	dev_info(m->dev, "Akkumodell sichern: GMSR 0x%02x alt %*ph\n",
+		 M5_EE_GMSR_ADR, M5_GMSR_LAENGE, e.gmsr);
+	dev_info(m->dev, "Akkumodell sichern: GMSR 0x%02x neu %*ph (CRC8 0x%02x, Cycles 0x%04x)\n",
+		 M5_EE_GMSR_ADR, M5_GMSR_LAENGE, neu, g.crc, g.cycles);
+	memcpy(p->gmsr_alt, e.gmsr, sizeof(p->gmsr_alt));
+	memcpy(p->gmsr_neu, neu, sizeof(p->gmsr_neu));
+
+	ret = m5_eeprom_schreiben(m, M5_EE_GMSR_ADR, neu, sizeof(neu));
+	if (!ret)
+		ret = m5_ee_lesen(m, &e);
+	if (!ret && memcmp(e.gmsr, neu, sizeof(neu)))
+		ret = -EINVAL;
+	if (!ret)
+		m->eeprom = e;
+aus:
+	p->gmsr_ret = ret;
+	p->gmsr_zeit = ktime_get_real_seconds();
+	if (ret) {
+		p->gmsr_fehler++;
+		dev_err(m->dev, "Akkumodell sichern: GMSR nicht gesichert (%d)\n",
+			ret);
+	} else {
+		p->gmsr_n++;
+		dev_info(m->dev, "Akkumodell sichern: GMSR geschrieben, Zurücklesen gleich\n");
+	}
+	return ret;
+}
+
+/*
+ * max1720x_set_next_update: Zustand aus dem Chip lesen und prüfen; ab der
+ * gemerkten Grenze in die GMSR sichern, dann die nächste Grenze (64 Schritte
+ * des Zyklenregisters) merken. model_next_update = 0 (nach einem Start mit
+ * Modell im Chip) setzt nur die Grenze. Steht gs101_speichern unter 2,
+ * bleibt die Grenze stehen und die Sicherung wird nachgeholt, sobald der
+ * Schalter es erlaubt. erzwingen: debugfs, ohne Grenze und Schalterstufe 2.
+ */
+static int m5_naechste_sicherung(struct max77759_fg_model *m, bool erzwingen)
+{
+	u16 reg_cycle;
+	int rc;
+
+	/* Android sichert nicht, wenn die Akku-ID unklar ist */
+	if (m->batt_id == M5_BATT_ID_STANDARD)
+		return 0;
+
+	rc = m5_reg(m, M5_CYCLES, &reg_cycle);
+	if (rc < 0)
+		return rc;
+
+	if (!erzwingen && m->model_next_update &&
+	    reg_cycle < m->model_next_update)
+		return 0;
+
+	rc = m5_zustand_lesen(m);
+	if (rc == 0) {
+		rc = m5_zustand_pruefen(m->params);
+		if (rc < 0) {
+			dev_warn(m->dev, "Akkumodell sichern: Zustand im Chip verdorben (%d), nicht gesichert\n",
+				 rc);
+			return -EINVAL;
+		}
+	}
+
+	if (rc == 0 && (m->model_next_update || erzwingen)) {
+		if (!erzwingen &&
+		    m5_speichern_stufe(m) < MAX77759_FG_SPEICHERN_SELBST) {
+			m->sicher.ausgelassen++;
+			return 0;
+		}
+		rc = m5_gmsr_sichern(m);
+	}
+	if (rc == 0)
+		m->model_next_update = m5_naechste_grenze(reg_cycle);
+
+	return rc;
+}
+
+static int m5_zyklen_wiederherstellen(struct max77759_fg_model *m,
+				      const struct m5_eeprom *e);
+
+/*
+ * max1720x_update_cycle_count, bei jedem dSOCi: Zyklen zählen, CNHS
+ * fortschreiben, an der Grenze die GMSR sichern. Nicht solange POR steht
+ * (das Register ist dann zurückgesetzt).
+ */
+static int m5_zyklen_aktualisieren(struct max77759_fg_model *m)
+{
+	int cycle_count, ret;
+	u16 reg_cycle, neu;
+
+	if (m->por)
+		return -ECANCELED;
+
+	if (!m->cycle_reg_ok) {
+		struct m5_eeprom e = {};
+
+		e.fehler = m5_ee_lesen(m, &e);
+		ret = m5_zyklen_wiederherstellen(m, &e);
+		if (ret < 0)
+			dev_err(m->dev, "Akkumodell: Zyklen nicht wiederhergestellt (%d)\n",
+				ret);
+		return ret;
+	}
+
+	ret = m5_reg(m, M5_CYCLES, &reg_cycle);
+	if (ret < 0)
+		return ret;
+
+	cycle_count = m5_zyklen_ganz(reg_cycle, m->cycle_count_offset);
+	if (cycle_count < m->cycle_count) {
+		m->cycle_count_offset = M5_CNHS_UEBERLAUF_ZYKLEN;
+		m->model_next_update = -1;
+		dev_info(m->dev, "Akkumodell: Zyklen zuletzt %d, jetzt %d: Versatz %d\n",
+			 m->cycle_count, cycle_count, m->cycle_count_offset);
+	}
+
+	if (m5_cnhs_neu(reg_cycle, m->eeprom_cycle, &neu)) {
+		if (m5_speichern_stufe(m) < MAX77759_FG_SPEICHERN_SELBST)
+			m->sicher.ausgelassen++;
+		else if (!m5_cnhs_schreiben(m, neu))
+			m->eeprom_cycle = neu;
+	}
+
+	WRITE_ONCE(m->cycle_count, cycle_count);
+
+	if (m->model_ok && (int)reg_cycle >= m->model_next_update)
+		m5_naechste_sicherung(m, false);
+
+	return cycle_count;
 }
 
 /* max1720x_clear_por */
@@ -1613,9 +2150,10 @@ static int m5_por_loeschen(struct max77759_fg_model *m)
 }
 
 /*
- * max1720x_restore_battery_cycle. Abweichung von Android: Bei leerem CNHS
- * schriebe Android den halben Registerstand ins EEPROM; hier wird das
- * EEPROM nicht beschrieben (bis Schritt 6).
+ * max1720x_restore_battery_cycle: Ist CNHS * 2 größer als das Register (nach
+ * einem Chip-Reset), kommt der Stand aus dem EEPROM ins Register. Leeres
+ * CNHS: Android legt den halben Registerstand an; hier nur, wenn
+ * gs101_speichern das selbsttätige Schreiben erlaubt.
  */
 static int m5_zyklen_wiederherstellen(struct max77759_fg_model *m,
 				      const struct m5_eeprom *e)
@@ -1631,17 +2169,33 @@ static int m5_zyklen_wiederherstellen(struct max77759_fg_model *m,
 		return e ? e->fehler : -ENODEV;
 
 	if (e->cnhs == M5_CNHS_LEER) {
-		dev_info(m->dev, "Akkumodell laden: CNHS leer, Zyklenregister bleibt 0x%04x\n",
+		u16 halb = reg / 2;
+
+		dev_info(m->dev, "Akkumodell: CNHS leer, Zyklenregister bleibt 0x%04x\n",
 			 reg);
+		if (m5_speichern_stufe(m) >= MAX77759_FG_SPEICHERN_SELBST &&
+		    !m5_cnhs_schreiben(m, halb))
+			m->eeprom_cycle = halb;
+		m->cycle_reg_ok = true;
 		return 0;
 	}
 
+	if (e->cnhs & M5_CNHS_UEBERLAUF)
+		m->cycle_count_offset = M5_CNHS_UEBERLAUF_ZYKLEN;
+
+	m->eeprom_cycle = e->cnhs;
 	soll = e->cnhs << 1;
-	dev_info(m->dev, "Akkumodell laden: Zyklen Register %u, CNHS %u (Überlauf %d), schreiben: %s\n",
+	dev_info(m->dev, "Akkumodell: Zyklen Register %u, CNHS %u (Überlauf %d), schreiben: %s\n",
 		 reg, soll, !!(e->cnhs & M5_CNHS_UEBERLAUF),
 		 soll > reg ? "ja" : "nein");
-	if (soll > reg)
-		return m5_schreiben_pruefen(m, M5_CYCLES, soll);
+	if (soll > reg) {
+		ret = m5_schreiben_pruefen(m, M5_CYCLES, soll);
+		if (ret < 0)
+			return ret;
+	}
+
+	m->cycle_reg_ok = true;
+	m5_zyklen_aktualisieren(m);
 
 	return 0;
 }
@@ -1697,8 +2251,13 @@ static int m5_laden_kern(struct max77759_fg_model *m, const struct m5_zelle *z,
 	m5_abzug_melden(m, "laden, vorher", vor);
 
 	/* Lernwerte nur beim ersten Laden seit dem Start (model_state_valid) */
-	if (!m->zustand_gueltig)
+	if (!m->zustand_gueltig) {
 		m5_lernwerte_einsetzen(m, z, e);
+	} else {
+		/* wie Android: der zuletzt aus dem Chip gelesene Zustand */
+		m->gmsr_eingesetzt = false;
+		m->lernquelle = "wie zuletzt aus dem Chip gelesen";
+	}
 
 	/* FStat.DNR abwarten; Android lädt auch, wenn es stehen bleibt */
 	m->schritt = "FStat.DNR";
@@ -1749,6 +2308,8 @@ static int m5_laden_kern(struct max77759_fg_model *m, const struct m5_zelle *z,
 
 	m->schritt = "POR löschen";
 	m->por_fehler = m5_por_loeschen(m);
+	if (!m->por_fehler)
+		m->por = false;
 	dev_info(m->dev, "Akkumodell laden: Modell in Ordnung, POR gelöscht (%d)\n",
 		 m->por_fehler);
 
@@ -1868,6 +2429,423 @@ static void m5_ergebnis_start(struct m5_ergebnis *e)
 	e->anzahl++;
 }
 
+/* ---- selbsttätig wie Android (Schritt 4) -------------------------------- */
+
+static void m5_chip_neu(struct max77759_fg_model *m, int zustand)
+{
+	if (m->wirt.chip_neu)
+		m->wirt.chip_neu(m->wirt.ctx, zustand);
+}
+
+/*
+ * 1-%-Meldung wie Android über dSOCi (Config2.DSOCEN und Config.AEN kommen
+ * aus dem Modell). Android schreibt SALRT nie, dort steht der Einschaltwert
+ * 0xFF00 (aus). Mainline hat das Register bis r298 mit +-1 % beschrieben und
+ * das Modell übersteht Neustarts: zurück auf den Einschaltwert, sonst kämen
+ * zwei Meldungen je Prozent.
+ */
+static int m5_dsoci_einrichten(struct max77759_fg_model *m)
+{
+	u16 salrt, config, config2;
+	int ret;
+
+	ret = m5_reg(m, M5_SALRTTH, &salrt);
+	if (!ret && salrt != M5_SALRT_AUS) {
+		ret = m5_schreiben(m, M5_SALRTTH, M5_SALRT_AUS);
+		dev_info(m->dev, "Akkumodell: SALRT 0x%04x -> 0x%04x (aus wie Android, %d)\n",
+			 salrt, M5_SALRT_AUS, ret);
+	}
+	if (!ret)
+		ret = m5_reg(m, M5_CONFIG, &config);
+	if (!ret)
+		ret = m5_reg(m, M5_CONFIG2, &config2);
+	if (ret) {
+		dev_err(m->dev, "Akkumodell: dSOCi nicht geprüft (%d)\n", ret);
+		return ret;
+	}
+
+	if (!(config2 & M5_CONFIG2_DSOCEN) || !(config & M5_CONFIG_AEN)) {
+		dev_warn(m->dev, "Akkumodell: keine 1-%%-Meldung: Config 0x%04x (AEN %d), Config2 0x%04x (dSOCen %d)\n",
+			 config, !!(config & M5_CONFIG_AEN), config2,
+			 !!(config2 & M5_CONFIG2_DSOCEN));
+		return -ENXIO;
+	}
+
+	return 0;
+}
+
+/* nach gelungenem m5_laden_kern, unter beiden Sperren (max1720x_model_work) */
+static void m5_nach_laden(struct max77759_fg_model *m)
+{
+	u16 reg;
+
+	/* Das Laden hat FilterCfg auf den Modellwert gestellt: neu wählen */
+	m->filtercfg_jetzt = 0;
+
+	if (m->selbst) {
+		if (!m5_reg(m, M5_CYCLES, &reg)) {
+			m->model_reload = M5_RELOAD_RUHE;
+			WRITE_ONCE(m->model_ok, true);
+			/* gesichert wird beim nächsten dSOCi */
+			m->model_next_update = reg > 0 ? reg - 1 : 0;
+		}
+		m5_dsoci_einrichten(m);
+	}
+
+	m5_chip_neu(m, MAX77759_FG_CHIP_MODELL);
+}
+
+/* max1720x_full_reset: der Chip steht danach auf seinen Einschaltwerten */
+static int m5_voll_reset(struct max77759_fg_model *m)
+{
+	int ret;
+
+	ret = m5_schreiben(m, M5_COMMAND, M5_COMMAND_HARDWARE_RESET);
+	msleep(M5_TPOR_MS);
+
+	m->zustand_gueltig = false;
+	m->load_retry = 0;
+	m->filtercfg_jetzt = 0;
+	return ret;
+}
+
+/* max1720x_model_reload; Aufrufer hält m->lock */
+static int m5_neuladen_anfragen(struct max77759_fg_model *m, bool erzwingen)
+{
+	const struct m5_zelle *z = m5_zelle(m);
+	int jetzt = -1;
+	u16 talrt;
+
+	if (!z || !m->selbst)
+		return -EINVAL;
+
+	if (!erzwingen && m->model_reload != M5_RELOAD_RUHE)
+		return -EEXIST;
+
+	if (!m5_reg(m, M5_TALRTTH, &talrt))
+		jetzt = m5_version_aus_talrt(talrt);
+	if (!erzwingen && jetzt == z->version)
+		return -EEXIST;
+
+	dev_info(m->dev, "Akkumodell: Laden angesetzt, Akku-ID %d, Version %d -> %d\n",
+		 m->batt_id, jetzt, z->version);
+
+	m->model_reload = M5_RELOAD_ANFRAGE;
+	WRITE_ONCE(m->model_ok, false);
+	mod_delayed_work(system_freezable_wq, &m->model_work, 0);
+	return 0;
+}
+
+/*
+ * Der Teil von max1720x_fg_irq_thread_fn, der nicht STATUS löscht: POR
+ * merken und das Neuladen ansetzen, bei dSOCi Zyklen und Sicherung.
+ * Aufrufer hält m->lock und die Sperre des Treibers.
+ */
+static void m5_status_behandeln(struct max77759_fg_model *m, bool dsoci)
+{
+	u16 status;
+
+	if (m5_reg(m, M5_STATUS, &status))
+		return;
+
+	if (status & M5_STATUS_POR) {
+		if (!m->por)
+			dev_warn(m->dev, "Akkumodell: POR steht (Status 0x%04x), Neuladen %d\n",
+				 status, m->model_reload);
+		WRITE_ONCE(m->por, true);
+		m->cycle_reg_ok = false;
+		/* POR wird erst nach gelungenem Laden gelöscht */
+		if (m->model_reload != M5_RELOAD_ANFRAGE)
+			m5_neuladen_anfragen(m, false);
+	} else {
+		WRITE_ONCE(m->por, false);
+	}
+
+	if (dsoci)
+		m5_zyklen_aktualisieren(m);
+}
+
+/* max1720x_init_max_m5: Start ohne POR */
+static int m5_start_ohne_por(struct max77759_fg_model *m,
+			     const struct m5_zelle *z, u16 status, u16 talrt)
+{
+	u16 config;
+	int ret, rret;
+
+	if (m5_urteil(true, status, talrt, z->version) ==
+	    M5_URTEIL_LADEN_VERSION) {
+		rret = m5_voll_reset(m);
+		dev_warn(m->dev, "Akkumodell: Version im Chip %d, Soll %d: Chip zurückgesetzt (%d), Modell wird geladen\n",
+			 m5_version_aus_talrt(talrt), z->version, rret);
+		return 0;
+	}
+
+	ret = m5_zustand_lesen(m);
+	if (ret < 0) {
+		dev_err(m->dev, "Akkumodell: Zustand im Chip nicht lesbar (%d)\n",
+			ret);
+		return ret;
+	}
+
+	ret = m5_zustand_pruefen(m->params);
+	if (ret < 0) {
+		rret = m5_voll_reset(m);
+		dev_err(m->dev, "Akkumodell: Zustand im Chip verdorben (%d), Chip zurückgesetzt (%d), Modell wird geladen\n",
+			ret, rret);
+		return 0;
+	}
+
+	/* max1720x_check_config */
+	ret = m5_reg(m, M5_CONFIG, &config);
+	if (ret == 0 && !(config & M5_CONFIG_TEN)) {
+		rret = m5_voll_reset(m);
+		dev_err(m->dev, "Akkumodell: Config 0x%04x ohne TEN, Chip zurückgesetzt (%d), Modell wird geladen\n",
+			config, rret);
+		return 0;
+	}
+
+	m5_naechste_sicherung(m, false);
+	m->zustand_gueltig = true;
+	WRITE_ONCE(m->model_ok, true);
+	dev_info(m->dev, "Akkumodell: Modell im Chip, nichts zu laden (Version %d, Cycles 0x%04x, nächste GMSR-Sicherung ab 0x%04x)\n",
+		 m5_version_aus_talrt(talrt), m->cycles, m->model_next_update);
+	return 0;
+}
+
+/*
+ * max1720x_init_chip ab der Akku-ID, am Ende wie max1720x_init_work der
+ * Blick auf STATUS. Aufrufer hält m->lock. -EAGAIN: Chip nicht lesbar,
+ * später noch einmal. Abweichung von Android: Akku-ID 0 und 170 laden nicht
+ * (Android lüde das generische Modell und schriebe Config2 = 0).
+ */
+static int m5_start(struct max77759_fg_model *m)
+{
+	const struct m5_zelle *z = m5_zelle(m);
+	u16 status, talrt;
+	int ret;
+
+	if (m->stufe < MAX77759_FG_MODELL_LADEN)
+		return 0;
+
+	m5_wirt_sperren(m);
+
+	if (!z || !z->modell_ok || !z->params_ok ||
+	    m->batt_id == M5_BATT_ID_STANDARD ||
+	    m->batt_id == M5_BATT_ID_ATTRAPPE) {
+		dev_warn(m->dev, "Akkumodell: kein selbsttätiges Laden (%s), Messchip wie Mainline\n",
+			 !z ? "keine Zelle" :
+			 !z->modell_ok || !z->params_ok ? "Modelldaten fehlen" :
+			 "Akku-ID 0 oder 170");
+		m5_chip_neu(m, MAX77759_FG_CHIP_RESET);
+		ret = 0;
+		goto aus;
+	}
+
+	ret = m5_reg(m, M5_STATUS, &status);
+	if (!ret)
+		ret = m5_reg(m, M5_TALRTTH, &talrt);
+	if (ret) {
+		dev_err(m->dev, "Akkumodell: Chip nicht lesbar (%d)\n", ret);
+		ret = -EAGAIN;
+		goto aus;
+	}
+
+	memcpy(m->params, z->params, sizeof(m->params));
+	WRITE_ONCE(m->por, !!(status & M5_STATUS_POR));
+
+	if (status & M5_STATUS_BR)
+		regmap_update_bits(m->map, M5_STATUS, M5_STATUS_BR, 0x0);
+	if (status & M5_STATUS_BI)
+		regmap_update_bits(m->map, M5_STATUS, M5_STATUS_BI, 0x0);
+
+	ret = m5_zyklen_wiederherstellen(m, &m->eeprom);
+	if (ret < 0)
+		dev_err(m->dev, "Akkumodell: Zyklen nicht wiederhergestellt (%d)\n",
+			ret);
+
+	if (!m->por && m5_start_ohne_por(m, z, status, talrt) < 0) {
+		ret = -EAGAIN;
+		goto aus;
+	}
+
+	WRITE_ONCE(m->selbst, true);
+	m5_status_behandeln(m, false);
+	if (m->model_ok) {
+		m5_dsoci_einrichten(m);
+		m5_chip_neu(m, MAX77759_FG_CHIP_MODELL);
+	} else {
+		if (m->model_reload == M5_RELOAD_RUHE)
+			dev_warn(m->dev, "Akkumodell: POR steht bei passender Version, Android lädt dann nicht\n");
+		m5_chip_neu(m, MAX77759_FG_CHIP_WARTET);
+	}
+	ret = 0;
+aus:
+	m5_wirt_freigeben(m);
+	return ret;
+}
+
+/* Laden samt Protokoll; Aufrufer hält m->lock */
+static int m5_laden_ausfuehren(struct max77759_fg_model *m,
+			       const struct m5_zelle *z,
+			       const struct m5_eeprom *e)
+{
+	ktime_t t0;
+	int ret;
+
+	m5_ergebnis_start(&m->laden);
+	t0 = ktime_get();
+	m5_wirt_sperren(m);
+	ret = m5_laden_kern(m, z, e);
+	if (!ret)
+		m5_nach_laden(m);
+	else if (m->selbst)
+		m5_chip_neu(m, MAX77759_FG_CHIP_WARTET);
+	m5_wirt_freigeben(m);
+	m->laden.dauer_ms = ktime_ms_delta(ktime_get(), t0);
+	m->laden.fehler = ret;
+	m->laden.schritt = m->schritt;
+	m->laden.ok = !ret;
+	if (ret)
+		dev_err(m->dev, "Akkumodell laden: GESCHEITERT bei \"%s\" (%d) nach %u ms; POR bleibt stehen\n",
+			m->schritt, ret, m->laden.dauer_ms);
+	else
+		dev_info(m->dev, "Akkumodell laden: fertig in %u ms (LdMdl %u ms), Zelle %s, Version %d, Lernwerte %s\n",
+			 m->laden.dauer_ms, m->ldmdl_ms, z->name, z->version,
+			 m->lernquelle);
+
+	return ret;
+}
+
+/*
+ * max1720x_model_work: lädt, solange eine Anfrage steht; scheitert es,
+ * nach 60 s wieder.
+ */
+static void m5_modell_arbeit(struct work_struct *work)
+{
+	struct max77759_fg_model *m =
+		container_of(to_delayed_work(work), struct max77759_fg_model,
+			     model_work);
+	struct m5_eeprom eeprom = {};
+	const struct m5_zelle *z;
+	bool neu = false;
+
+	__pm_stay_awake(m->ws);
+	eeprom.fehler = m5_ee_lesen(m, &eeprom);
+
+	mutex_lock(&m->lock);
+	z = m5_zelle(m);
+	if (z && m->selbst && m->model_reload >= M5_RELOAD_ANFRAGE) {
+		if (!eeprom.fehler)
+			m->eeprom = eeprom;
+		if (!m5_laden_ausfuehren(m, z, &eeprom))
+			neu = true;
+		else
+			m->model_reload++;
+	}
+
+	if (m->model_reload >= M5_RELOAD_ANFRAGE)
+		mod_delayed_work(system_freezable_wq, &m->model_work,
+				 msecs_to_jiffies(M5_NEULADEN_MS));
+	mutex_unlock(&m->lock);
+
+	if (neu && m->wirt.geaendert)
+		m->wirt.geaendert(m->wirt.ctx);
+	__pm_relax(m->ws);
+}
+
+static void m5_status_arbeit(struct work_struct *work)
+{
+	struct max77759_fg_model *m =
+		container_of(work, struct max77759_fg_model, status_work);
+	unsigned long offen = xchg(&m->status_offen, 0);
+
+	mutex_lock(&m->lock);
+	if (m->fertig && m->selbst) {
+		m5_wirt_sperren(m);
+		m5_status_behandeln(m, offen & BIT(M5_OFFEN_DSOCI));
+		m5_wirt_freigeben(m);
+	}
+	mutex_unlock(&m->lock);
+	__pm_relax(m->ws_status);
+}
+
+/**
+ * max77759_fg_model_status - STATUS des Messchips an das Akkumodell melden
+ * @m: Akkumodell oder NULL
+ * @status: gelesener Wert von STATUS
+ * @irq: aus dem IRQ-Handler (dann zählt auch dSOCi), sonst aus der Abfrage
+ *	von PRESENT (Android bemerkt so einen POR ohne Alarm)
+ *
+ * Darf unter der Sperre des Treibers gerufen werden; die Arbeit läuft
+ * danach aus einer Warteschlange.
+ */
+void max77759_fg_model_status(struct max77759_fg_model *m, u16 status,
+			      bool irq)
+{
+	bool por, dsoci;
+
+	if (!m || !READ_ONCE(m->selbst))
+		return;
+
+	por = (status & M5_STATUS_POR) && (irq || READ_ONCE(m->model_ok));
+	dsoci = irq && (status & M5_STATUS_DSOCI);
+	if (!por && !dsoci)
+		return;
+
+	if (por)
+		set_bit(M5_OFFEN_POR, &m->status_offen);
+	if (dsoci)
+		set_bit(M5_OFFEN_DSOCI, &m->status_offen);
+	__pm_stay_awake(m->ws_status);
+	queue_work(system_freezable_wq, &m->status_work);
+}
+EXPORT_SYMBOL_GPL(max77759_fg_model_status);
+
+/**
+ * max77759_fg_model_temp - FilterCfg nach der Akkutemperatur wie Android
+ * @m: Akkumodell oder NULL
+ * @temp: Temperatur in Zehntelgrad
+ *
+ * Unter der Sperre des Treibers, bei jeder Abfrage der Temperatur
+ * (max1720x_handle_update_filtercfg). Nicht solange POR steht.
+ */
+void max77759_fg_model_temp(struct max77759_fg_model *m, int temp)
+{
+	u16 neu;
+	int ret;
+
+	if (!m || !READ_ONCE(m->selbst) || !m->filtercfg_ok ||
+	    READ_ONCE(m->por))
+		return;
+
+	if (!m5_filtercfg_wahl(temp, m->filtercfg_temp, m->filtercfg_hysterese,
+			       m->filtercfg_standard, m->filtercfg_angepasst,
+			       m->filtercfg_jetzt, &neu))
+		return;
+
+	ret = m5_schreiben(m, M5_FILTERCFG, neu);
+	dev_info(m->dev, "Akkumodell: FilterCfg 0x%04x bei %d Zehntelgrad (%d)\n",
+		 neu, temp, ret);
+	m->filtercfg_jetzt = neu;
+}
+EXPORT_SYMBOL_GPL(max77759_fg_model_temp);
+
+/**
+ * max77759_fg_model_zyklen - Ladezyklen wie Android
+ * @m: Akkumodell oder NULL
+ *
+ * Ganze Zyklen (Register / 100, gerundet, plus 655 je Überlauf), Stand des
+ * letzten dSOCi. -ENODEV, wenn das Modell nicht selbsttätig läuft.
+ */
+int max77759_fg_model_zyklen(struct max77759_fg_model *m)
+{
+	if (!m || !READ_ONCE(m->selbst))
+		return -ENODEV;
+
+	return READ_ONCE(m->cycle_count);
+}
+EXPORT_SYMBOL_GPL(max77759_fg_model_zyklen);
+
 /* Androids sync_model, einmal je Aufruf */
 static int m5_laden(struct max77759_fg_model *m)
 {
@@ -1875,14 +2853,13 @@ static int m5_laden(struct max77759_fg_model *m)
 	const struct m5_zelle *z;
 	enum m5_sperre sperre;
 	u16 repsoc, vfsoc;
-	ktime_t t0;
 	int strom_ua, ret;
 
 	if (m->stufe < MAX77759_FG_MODELL_LESEN)
 		return -EPERM;
 
 	__pm_stay_awake(m->ws);
-	eeprom.fehler = m5_eeprom_lesen(m->dev, &eeprom);
+	eeprom.fehler = m5_ee_lesen(m, &eeprom);
 
 	mutex_lock(&m->lock);
 	z = m5_zelle(m);
@@ -1917,24 +2894,7 @@ static int m5_laden(struct max77759_fg_model *m)
 	if (!eeprom.fehler)
 		m->eeprom = eeprom;
 
-	m5_ergebnis_start(&m->laden);
-	t0 = ktime_get();
-	m5_wirt_sperren(m);
-	ret = m5_laden_kern(m, z, &eeprom);
-	if (!ret && m->wirt.chip_neu)
-		m->wirt.chip_neu(m->wirt.ctx, true);
-	m5_wirt_freigeben(m);
-	m->laden.dauer_ms = ktime_ms_delta(ktime_get(), t0);
-	m->laden.fehler = ret;
-	m->laden.schritt = m->schritt;
-	m->laden.ok = !ret;
-	if (ret)
-		dev_err(m->dev, "Akkumodell laden: GESCHEITERT bei \"%s\" (%d) nach %u ms; POR bleibt stehen\n",
-			m->schritt, ret, m->laden.dauer_ms);
-	else
-		dev_info(m->dev, "Akkumodell laden: fertig in %u ms (LdMdl %u ms), Zelle %s, Version %d, Lernwerte %s\n",
-			 m->laden.dauer_ms, m->ldmdl_ms, z->name, z->version,
-			 m->gmsr_eingesetzt ? "aus der GMSR" : "aus dem Gerätebaum");
+	ret = m5_laden_ausfuehren(m, z, &eeprom);
 aus:
 	mutex_unlock(&m->lock);
 	if (!ret && m->wirt.geaendert)
@@ -1946,8 +2906,9 @@ aus:
 /*
  * Rückweg: Androids max1720x_full_reset (0x60 = 0x000F, 150 ms). Der Chip
  * steht danach auf seinen Einschaltwerten und meldet POR, wie nach jedem
- * Start; Android lüde jetzt das Modell. Danach FStat.DNR abwarten wie vor
- * dem Laden und den Treiber Kapazität und Alarme neu einrichten lassen.
+ * Start. Danach FStat.DNR abwarten wie vor dem Laden. Selbsttätig
+ * (gs101_modell=2) setzt der Blick auf STATUS wie bei Android das Laden an;
+ * sonst richtet der Treiber Kapazität und Alarme wie Mainline ein.
  */
 static int m5_zuruecksetzen(struct max77759_fg_model *m)
 {
@@ -1968,11 +2929,10 @@ static int m5_zuruecksetzen(struct max77759_fg_model *m)
 	m5_abzug_melden(m, "zurücksetzen, vorher", &m->vor);
 
 	m->schritt = "Reset-Befehl";
-	ret = m5_schreiben(m, M5_COMMAND, M5_COMMAND_HARDWARE_RESET);
+	ret = m5_voll_reset(m);
 	if (ret)
 		dev_warn(m->dev, "Akkumodell zurücksetzen: Befehl 0x%04x nach 0x%02x meldet %d\n",
 			 M5_COMMAND_HARDWARE_RESET, M5_COMMAND, ret);
-	msleep(M5_TPOR_MS);
 
 	m->schritt = "POR";
 	ret = m5_reg(m, M5_STATUS, &status);
@@ -1995,11 +2955,13 @@ static int m5_zuruecksetzen(struct max77759_fg_model *m)
 		 status, fstat, versuche ? "gelöscht" : "STEHT NOCH");
 	ret = 0;
 
-	m->zustand_gueltig = false;
-	m->load_retry = 0;
 	m->laden.ok = false;
-	if (m->wirt.chip_neu)
-		m->wirt.chip_neu(m->wirt.ctx, false);
+	if (m->selbst) {
+		m5_chip_neu(m, MAX77759_FG_CHIP_WARTET);
+		m5_status_behandeln(m, false);
+	} else {
+		m5_chip_neu(m, MAX77759_FG_CHIP_RESET);
+	}
 	m->schritt = "fertig";
 	m5_abzug(m, &m->nach);
 	m5_abzug_melden(m, "zurücksetzen, nachher", &m->nach);
@@ -2138,6 +3100,131 @@ static ssize_t m5_zuruecksetzen_write(struct file *file,
 }
 DEFINE_SHOW_STORE_ATTRIBUTE(m5_zuruecksetzen);
 
+/*
+ * debugfs "speichern": GMSR jetzt einmal sichern (ohne die 0,64-Zyklen-
+ * Grenze), CNHS nach Androids Regel. Für die Abnahme von Schritt 6.
+ */
+static int m5_speichern_hand(struct max77759_fg_model *m)
+{
+	const struct m5_zelle *z;
+	u16 status, reg, neu;
+	int ret;
+
+	if (m5_speichern_stufe(m) < MAX77759_FG_SPEICHERN_HAND)
+		return -EPERM;
+
+	__pm_stay_awake(m->ws);
+	mutex_lock(&m->lock);
+	m5_wirt_sperren(m);
+
+	z = m5_zelle(m);
+	if (!m->fertig || !z || !z->params_ok) {
+		ret = -ENODEV;
+		goto aus;
+	}
+	if (m->batt_id == M5_BATT_ID_STANDARD) {
+		ret = -EPERM;
+		goto aus;
+	}
+
+	ret = m5_reg(m, M5_STATUS, &status);
+	if (ret)
+		goto aus;
+	if (!max77759_fg_model_im_chip(m->map)) {
+		dev_warn(m->dev, "Akkumodell sichern: gesperrt, kein Modell im Chip (Status 0x%04x)\n",
+			 status);
+		ret = -EBUSY;
+		goto aus;
+	}
+
+	ret = m5_naechste_sicherung(m, true);
+	if (ret)
+		goto aus;
+
+	if (!m->cycle_reg_ok) {
+		dev_info(m->dev, "Akkumodell sichern: CNHS bleibt, das Zyklenregister ist in diesem Lauf nicht aus dem EEPROM wiederhergestellt\n");
+		goto aus;
+	}
+
+	ret = m5_reg(m, M5_CYCLES, &reg);
+	if (ret)
+		goto aus;
+	if (m5_cnhs_neu(reg, m->eeprom_cycle, &neu)) {
+		ret = m5_cnhs_schreiben(m, neu);
+		if (!ret)
+			m->eeprom_cycle = neu;
+	} else {
+		dev_info(m->dev, "Akkumodell sichern: CNHS bleibt 0x%04x (Zyklenregister 0x%04x)\n",
+			 m->eeprom_cycle, reg);
+	}
+aus:
+	m5_wirt_freigeben(m);
+	mutex_unlock(&m->lock);
+	__pm_relax(m->ws);
+	return ret;
+}
+
+static int m5_speichern_show(struct seq_file *s, void *unused)
+{
+	struct max77759_fg_model *m = s->private;
+	const struct m5_sicher_prot *p = &m->sicher;
+	u16 reg = 0;
+	int ret;
+
+	seq_printf(s, "Schalter max17042_battery.gs101_speichern=%d (0 nie, 1 nur von Hand hier, 2 selbsttätig wie Android)\n",
+		   m5_speichern_stufe(m));
+	seq_puts(s, "echo 1 = GMSR jetzt einmal sichern (Zustand aus dem Chip, CRC8, Zurücklesen), CNHS nach Androids Regel\n");
+	seq_printf(s, "Schreibbar sind nur GMSR 0x%02x/%d Byte und CNHS 0x%02x/%d Byte\n",
+		   M5_EE_GMSR_ADR, M5_GMSR_LAENGE, M5_EE_CNHS_ADR,
+		   M5_CNHS_LAENGE);
+
+	mutex_lock(&m->lock);
+	ret = m5_reg(m, M5_CYCLES, &reg);
+	seq_printf(s, "Selbsttätig %d, POR gemerkt %d, Modell in Ordnung %d, Zyklenregister wiederhergestellt %d\n",
+		   m->selbst, m->por, m->model_ok, m->cycle_reg_ok);
+	if (!ret)
+		seq_printf(s, "Zyklenregister 0x%04x (%u), gezählt %d ganze Zyklen (Versatz %d), CNHS gemerkt 0x%04x\n",
+			   reg, reg, m->cycle_count, m->cycle_count_offset,
+			   m->eeprom_cycle);
+	seq_printf(s, "Nächste GMSR-Sicherung ab Zyklenregister %d (alle %lu Schritte = 0,64 Zyklen; 0 = Grenze noch nicht gesetzt)\n",
+		   m->model_next_update, M5_SICHERN_SCHRITT);
+
+	seq_printf(s, "GMSR geschrieben: %u, Fehler %u", p->gmsr_n,
+		   p->gmsr_fehler);
+	if (p->gmsr_n || p->gmsr_fehler) {
+		seq_printf(s, ", zuletzt %ptTs UTC (%d)\n  alt %*ph\n  neu %*ph (CRC8 0x%02x)\n",
+			   &p->gmsr_zeit, p->gmsr_ret, M5_GMSR_LAENGE,
+			   p->gmsr_alt, M5_GMSR_LAENGE, p->gmsr_neu,
+			   p->gmsr_neu[M5_GMSR_LAENGE - 1]);
+	} else {
+		seq_putc(s, '\n');
+	}
+	seq_printf(s, "CNHS geschrieben: %u, Fehler %u", p->cnhs_n,
+		   p->cnhs_fehler);
+	if (p->cnhs_n || p->cnhs_fehler)
+		seq_printf(s, ", zuletzt %ptTs UTC (%d): 0x%04x -> 0x%04x",
+			   &p->cnhs_zeit, p->cnhs_ret, p->cnhs_alt,
+			   p->cnhs_neu);
+	seq_printf(s, "\nAusgelassen, weil der Schalter unter 2 steht: %u\n",
+		   p->ausgelassen);
+	mutex_unlock(&m->lock);
+	return 0;
+}
+
+static ssize_t m5_speichern_write(struct file *file, const char __user *buf,
+				  size_t count, loff_t *ppos)
+{
+	struct max77759_fg_model *m =
+		((struct seq_file *)file->private_data)->private;
+	int ret;
+
+	ret = m5_eins_lesen(buf, count);
+	if (!ret)
+		ret = m5_speichern_hand(m);
+	return ret ? ret : count;
+}
+DEFINE_SHOW_STORE_ATTRIBUTE(m5_speichern);
+
 static void m5_ws_weg(void *data)
 {
 	wakeup_source_unregister(data);
@@ -2157,27 +3244,31 @@ static void m5_debugfs_weg(void *data)
  * @r_sns: Messwiderstand in µΩ
  * @stufe: Schalter gs101_modell (MAX77759_FG_MODELL_*)
  * @batt_id_zwang: Schalter gs101_batt_id, < 0 = aus dem EEPROM
+ * @wirt: Sperre, Rückrufe und Schalter des Treibers, NULL = keine
  *
- * @wirt: Sperre und Rückrufe des Treibers, NULL = keine
+ * Die Erkennung läuft aus einer Arbeit, sobald das Pack-EEPROM lesbar ist;
+ * ab Stufe 2 folgt der Start wie bei Android. In Stufe 2 meldet das Modell
+ * dem Treiber genau einen Stand über chip_neu, auch wenn es kein Modell gibt
+ * (MAX77759_FG_CHIP_RESET).
  *
- * Liest und erkennt nur; geladen wird von Hand über debugfs. Fehler hier
- * dürfen den Messchip nicht aufhalten, der Aufrufer wertet den Rückgabewert
- * nur als Meldung.
+ * Return: das Akkumodell, NULL bei Stufe 0, ERR_PTR bei einem Fehler. Fehler
+ * dürfen den Messchip nicht aufhalten.
  */
-int max77759_fg_model_probe(struct device *dev, struct regmap *map,
-			    unsigned int r_sns, int stufe, int batt_id_zwang,
-			    const struct max77759_fg_model_wirt *wirt)
+struct max77759_fg_model *
+max77759_fg_model_probe(struct device *dev, struct regmap *map,
+			unsigned int r_sns, int stufe, int batt_id_zwang,
+			const struct max77759_fg_model_wirt *wirt)
 {
 	struct max77759_fg_model *m;
 	struct dentry *dir;
 	int ret;
 
 	if (stufe <= MAX77759_FG_MODELL_AUS || !dev->of_node)
-		return 0;
+		return NULL;
 
 	m = devm_kzalloc(dev, sizeof(*m), GFP_KERNEL);
 	if (!m)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 
 	m->dev = dev;
 	m->map = map;
@@ -2191,24 +3282,38 @@ int max77759_fg_model_probe(struct device *dev, struct regmap *map,
 
 	m->ws = wakeup_source_register(dev, "max77759-fg-modell");
 	if (!m->ws)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	ret = devm_add_action_or_reset(dev, m5_ws_weg, m->ws);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
+
+	m->ws_status = wakeup_source_register(dev, "max77759-fg-status");
+	if (!m->ws_status)
+		return ERR_PTR(-ENOMEM);
+	ret = devm_add_action_or_reset(dev, m5_ws_weg, m->ws_status);
+	if (ret)
+		return ERR_PTR(ret);
 
 	ret = devm_mutex_init(dev, &m->lock);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 
 	crc8_populate_msb(m5_crc8_tab, M5_CRC8_POLYNOM);
 
 	ret = m5_dt_einlesen(m);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 
+	ret = devm_delayed_work_autocancel(dev, &m->model_work,
+					   m5_modell_arbeit);
+	if (ret)
+		return ERR_PTR(ret);
+	ret = devm_work_autocancel(dev, &m->status_work, m5_status_arbeit);
+	if (ret)
+		return ERR_PTR(ret);
 	ret = devm_delayed_work_autocancel(dev, &m->work, m5_erkennen);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 
 	dir = debugfs_create_dir("max77759-fg", NULL);
 	debugfs_create_file("modell", 0400, dir, m, &m5_modell_fops);
@@ -2217,13 +3322,14 @@ int max77759_fg_model_probe(struct device *dev, struct regmap *map,
 	debugfs_create_file("laden", 0600, dir, m, &m5_laden_fops);
 	debugfs_create_file("zuruecksetzen", 0600, dir, m,
 			    &m5_zuruecksetzen_fops);
+	debugfs_create_file("speichern", 0600, dir, m, &m5_speichern_fops);
 	ret = devm_add_action_or_reset(dev, m5_debugfs_weg, dir);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 
 	queue_delayed_work(system_freezable_wq, &m->work, 0);
 
-	return 0;
+	return m;
 }
 EXPORT_SYMBOL_GPL(max77759_fg_model_probe);
 

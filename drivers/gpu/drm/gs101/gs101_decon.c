@@ -8,7 +8,8 @@
  * und baut beim Einschalten alles selbst wieder auf (Phase 5c, Abläufe in
  * gs101_decon_seq.c). Übertragen wird nur bei Änderung (Spec 5a 4.2):
  * Commit → Start + Shadow-Update + Trigger entmaskieren, IRQ Bildstart →
- * Trigger maskieren, IRQ Bildende → Flip-Ereignis.
+ * Trigger maskieren und Flip-Ereignis (wie Android, 5e.1 Schritt 6; mit
+ * gs101_drm.flip_bei_start=0 erst beim IRQ Bildende wie bis r294).
  *
  * Lokal für das Pixel 6, nicht für upstream.
  */
@@ -55,6 +56,26 @@ bool gs101_decon_keep;
 module_param_named(decon_keep, gs101_decon_keep, bool, 0644);
 MODULE_PARM_DESC(decon_keep, "DECON, DSC und DPP bei Display aus nie stoppen oder zurücksetzen (Verhalten 5b, Notschalter Spec 5c 4.5)");
 
+/*
+ * 5e.1 Schritt 6: Android meldet den Flip beim Bildstart
+ * (decon_check_fs_pending_locked → decon_send_vblank_event_locked): Die
+ * Schattenregister sind übernommen, der alte Puffer wird nicht mehr gelesen.
+ * Der Compositor bekommt so die ganze Bildperiode für das nächste Bild statt
+ * Periode minus Bilddauer (4,8 ms; bei 90 Hz blieben 6,3 ms → 45 Bilder/s).
+ */
+static bool gs101_flip_bei_start = true;
+module_param_named(flip_bei_start, gs101_flip_bei_start, bool, 0644);
+MODULE_PARM_DESC(flip_bei_start, "Flip-Ereignis beim Bildstart wie Android (5e.1 Schritt 6); 0 = beim Bildende wie bis r294 (Notschalter, gilt ab dem nächsten Commit)");
+
+/* wer das Flip-Ereignis geschickt hat (Zähler in debugfs) */
+enum gs101_flip_src {
+	GS101_FLIP_START,	/* IRQ Bildstart (Android) */
+	GS101_FLIP_DONE,	/* IRQ Bildende (flip_bei_start=0) */
+	GS101_FLIP_WD,		/* Wächter: Bild blieb aus */
+	GS101_FLIP_OTHER,	/* kein Start möglich, Abschalten */
+	GS101_FLIP_SRCS,
+};
+
 static const char * const gs101_decon_state_name[] = {
 	[GS101_DECON_ADOPTED] = "übernommen",
 	[GS101_DECON_ON] = "an",
@@ -87,12 +108,25 @@ struct gs101_decon {
 	unsigned int rpm_resumes;	/* … und wieder an */
 	bool sleep_forced;		/* Systemschlaf: Gates per force_suspend aus (Durchsicht) */
 	bool irqs_off;			/* bei abgegebener Domäne: kein Registerzugriff im IRQ */
-	spinlock_t reg_lock;		/* TRIG_CON: Commit und IRQ */
+	/*
+	 * TRIG_CON, INT_PEND und das Flip-Ereignis: Commit, IRQ und Wächter
+	 * (Androids decon->slock). Reihenfolge: reg_lock, darin
+	 * drm->event_lock, darin stat_lock.
+	 */
+	spinlock_t reg_lock;
 	struct drm_crtc crtc;
-	struct drm_pending_vblank_event *event;	/* unter drm->event_lock */
+	struct drm_pending_vblank_event *event;	/* unter reg_lock und drm->event_lock */
 	struct delayed_work watchdog;
 	unsigned int wd_retries;	/* Runden des Wächters für das laufende Bild */
 	bool frame_active;		/* Bildstart gesehen, Bildende noch nicht */
+	/* 5e.1 Schritt 6, alle unter reg_lock */
+	bool flip_start;		/* flip_bei_start, je Commit festgehalten */
+	bool armed;			/* Commit ausgelöst, sein Bildstart steht aus */
+	bool started;			/* Bildstart des letzten Commits gesehen */
+	ktime_t armed_at;		/* Auslösen (Trigger entmaskiert) */
+	unsigned int flips[GS101_FLIP_SRCS];
+	unsigned int overlaps;		/* Commit ausgelöst, während ein Bild lief */
+	unsigned int done_timeouts;	/* Wächter: Bildende blieb aus (Flip war schon raus) */
 	int irqs[3];
 	unsigned int frame_starts;
 	unsigned int frame_dones;
@@ -110,8 +144,10 @@ struct gs101_decon {
 	bool start_open;		/* Bildstart ohne Bildende */
 	u32 gaps[GS101_FRAME_RING];
 	u32 durs[GS101_FRAME_RING];
+	u32 waits[GS101_FRAME_RING];	/* Schritt 6: Auslösen im Commit → Bildstart */
 	unsigned int n_gaps;		/* je gezählt, Ringindex = n % GS101_FRAME_RING */
 	unsigned int n_durs;
+	unsigned int n_waits;
 	unsigned int extra_irqs;	/* INT_PEND_EXTRA ≠ 0 (Review 5c: Dauerfeuer erkennen) */
 	u32 last_extra;
 	/*
@@ -187,13 +223,16 @@ static u32 gs101_decon_us(ktime_t from, ktime_t to)
 	return min_t(s64, max_t(s64, ktime_us_delta(to, from), 0), U32_MAX);
 }
 
-/* IRQ Bildstart */
-static void gs101_decon_note_start(struct gs101_decon *decon)
+/* IRQ Bildstart; @armed: wann der Commit dieses Bildes ausgelöst hat, sonst NULL */
+static void gs101_decon_note_start(struct gs101_decon *decon, const ktime_t *armed)
 {
 	ktime_t now = ktime_get();
 	unsigned long flags;
 
 	spin_lock_irqsave(&decon->stat_lock, flags);
+	if (armed)
+		decon->waits[decon->n_waits++ % GS101_FRAME_RING] =
+			gs101_decon_us(*armed, now);
 	if (decon->start_seen)
 		decon->gaps[decon->n_gaps++ % GS101_FRAME_RING] =
 			gs101_decon_us(decon->last_start, now);
@@ -269,7 +308,15 @@ static int gs101_decon_show(struct seq_file *s, void *data)
 		   READ_ONCE(decon->iommu_faults), READ_ONCE(decon->iommu_fault_iova));
 	seq_printf(s, "frame_starts   %u\n", decon->frame_starts);
 	seq_printf(s, "frame_dones    %u\n", decon->frame_dones);
-	seq_printf(s, "timeouts       %u\n", decon->timeouts);
+	seq_printf(s, "timeouts       %u (Bildende blieb aus: %u)\n", decon->timeouts,
+		   decon->done_timeouts);
+	/* 5e.1 Schritt 6 */
+	seq_printf(s, "Flip-Ereignis  beim %s (flip_bei_start %d); geschickt beim Bildstart %u, Bildende %u, vom Wächter %u, sonst %u\n",
+		   READ_ONCE(decon->flip_start) ? "Bildstart" : "Bildende",
+		   READ_ONCE(gs101_flip_bei_start), decon->flips[GS101_FLIP_START],
+		   decon->flips[GS101_FLIP_DONE], decon->flips[GS101_FLIP_WD],
+		   decon->flips[GS101_FLIP_OTHER]);
+	seq_printf(s, "Commits bei laufendem Bild %u\n", decon->overlaps);
 	seq_printf(s, "EXTRA-IRQs     %u (zuletzt 0x%08x)\n", READ_ONCE(decon->extra_irqs),
 		   READ_ONCE(decon->last_extra));
 	seq_printf(s, "frame_active   %d\n", READ_ONCE(decon->frame_active));
@@ -278,6 +325,8 @@ static int gs101_decon_show(struct seq_file *s, void *data)
 		gs101_dsim_rate_show(decon->crtc.dev, s);
 	gs101_decon_stat_show(s, decon, "Bildabstand   ", decon->gaps, &decon->n_gaps, true);
 	gs101_decon_stat_show(s, decon, "Bilddauer     ", decon->durs, &decon->n_durs, false);
+	gs101_decon_stat_show(s, decon, "Commit→Bildstart", decon->waits, &decon->n_waits,
+			      false);
 	if (!gs101_pd_active(&decon->pd)) {
 		seq_puts(s, "# Domäne aus: Register nicht gelesen\n");
 		return 0;
@@ -331,14 +380,21 @@ static int gs101_decon_regs_show(struct seq_file *s, void *data)
 	return 0;
 }
 
+static void gs101_decon_trigger_locked(struct gs101_decon *decon, bool unmask)
+{
+	u32 v;
+
+	lockdep_assert_held(&decon->reg_lock);
+	v = readl(decon->main + DECON_TRIG_CON);
+	writel(gs101_trig_con(v, unmask), decon->main + DECON_TRIG_CON);
+}
+
 static void gs101_decon_set_trigger(struct gs101_decon *decon, bool unmask)
 {
 	unsigned long flags;
-	u32 v;
 
 	spin_lock_irqsave(&decon->reg_lock, flags);
-	v = readl(decon->main + DECON_TRIG_CON);
-	writel(gs101_trig_con(v, unmask), decon->main + DECON_TRIG_CON);
+	gs101_decon_trigger_locked(decon, unmask);
 	spin_unlock_irqrestore(&decon->reg_lock, flags);
 }
 
@@ -348,23 +404,62 @@ static int gs101_decon_run(struct gs101_decon *decon, const struct gs101_seq_buf
 	return gs101_seq_run(&decon->seq, b->ops, b->n, what, false);
 }
 
-/* Vorgemerktes Flip-Ereignis abschicken (IRQ Bildende, Wächter, Abschalten) */
-static bool gs101_decon_finish(struct gs101_decon *decon)
+/*
+ * Vorgemerktes Flip-Ereignis abschicken (IRQ, Wächter, Abschalten); wie
+ * Androids decon_send_vblank_event_locked unter der Sperre des DECON. Ein
+ * später Bildstart gehört danach zu keinem Commit mehr.
+ */
+static bool gs101_decon_finish_locked(struct gs101_decon *decon, enum gs101_flip_src src)
 {
 	struct drm_device *drm = decon->crtc.dev;
-	unsigned long flags;
 	bool sent = false;
 
+	lockdep_assert_held(&decon->reg_lock);
+	decon->armed = false;
 	if (!drm)
 		return false;
-	spin_lock_irqsave(&drm->event_lock, flags);
+	spin_lock(&drm->event_lock);
 	if (decon->event) {
 		drm_crtc_send_vblank_event(&decon->crtc, decon->event);
 		decon->event = NULL;
+		decon->flips[src]++;
 		sent = true;
 	}
-	spin_unlock_irqrestore(&drm->event_lock, flags);
+	spin_unlock(&drm->event_lock);
 	return sent;
+}
+
+static bool gs101_decon_finish(struct gs101_decon *decon, enum gs101_flip_src src)
+{
+	unsigned long flags;
+	bool sent;
+
+	spin_lock_irqsave(&decon->reg_lock, flags);
+	sent = gs101_decon_finish_locked(decon, src);
+	spin_unlock_irqrestore(&decon->reg_lock, flags);
+	return sent;
+}
+
+/*
+ * Ereignis des laufenden Commits übernehmen (Androids
+ * decon_arm_event_locked): Steht wider Erwarten noch eins aus, geht es
+ * jetzt raus.
+ */
+static void gs101_decon_take_event_locked(struct gs101_decon *decon)
+{
+	struct drm_crtc *crtc = &decon->crtc;
+
+	lockdep_assert_held(&decon->reg_lock);
+	spin_lock(&crtc->dev->event_lock);
+	if (crtc->state->event) {
+		if (WARN_ON(decon->event)) {
+			drm_crtc_send_vblank_event(crtc, decon->event);
+			decon->flips[GS101_FLIP_OTHER]++;
+		}
+		decon->event = crtc->state->event;
+		crtc->state->event = NULL;
+	}
+	spin_unlock(&crtc->dev->event_lock);
 }
 
 static void gs101_decon_watchdog(struct work_struct *work)
@@ -380,13 +475,29 @@ static void gs101_decon_watchdog(struct work_struct *work)
 		return;
 	}
 
+	/*
+	 * Steht das Ereignis noch aus, kam mit flip_bei_start kein Bildstart
+	 * (Android: „framestart timeout“ in decon_wait_for_flip_done, dort
+	 * ebenfalls Ereignis erzwingen und Trigger maskieren), sonst kein
+	 * Bildende. Ist es schon raus und das Bild läuft noch, fehlt nur das
+	 * Bildende (Android: „wait for frame done timed out“ beim Abschalten).
+	 */
 	gs101_decon_set_trigger(decon, false);
-	if (gs101_decon_finish(decon)) {
+	if (gs101_decon_finish(decon, GS101_FLIP_WD)) {
 		decon->timeouts++;
 		dev_warn_ratelimited(decon->dev,
-			"kein Bildende nach %u ms (TRIG_CON 0x%08x INT_PEND 0x%08x Bildzähler %u)\n",
+			"kein %s nach %u ms (TRIG_CON 0x%08x INT_PEND 0x%08x Bildzähler %u)\n",
+			READ_ONCE(decon->flip_start) && !READ_ONCE(decon->frame_active) ?
+			"Bildstart" : "Bildende",
 			(decon->wd_retries + 1) * GS101_FRAME_TIMEOUT_MS,
 			readl(decon->main + DECON_TRIG_CON),
+			readl(decon->main + DECON_INT_PEND),
+			readl(decon->main + DECON_FRAME_COUNT));
+	} else if (READ_ONCE(decon->frame_active)) {
+		decon->done_timeouts++;
+		dev_warn_ratelimited(decon->dev,
+			"Bild läuft nach %u ms noch, kein Bildende (INT_PEND 0x%08x Bildzähler %u)\n",
+			(decon->wd_retries + 1) * GS101_FRAME_TIMEOUT_MS,
 			readl(decon->main + DECON_INT_PEND),
 			readl(decon->main + DECON_FRAME_COUNT));
 	}
@@ -395,29 +506,60 @@ static void gs101_decon_watchdog(struct work_struct *work)
 static irqreturn_t gs101_decon_irq(int irq, void *data)
 {
 	struct gs101_decon *decon = data;
+	bool start, done, own = false;
 	u32 pend, extra;
 
+	/*
+	 * 5e.1 Schritt 6: INT_PEND lesen und löschen, Trigger und Flip-Ereignis
+	 * in einem Stück gegen den Commit (Androids decon->slock): Der Flush
+	 * löscht unter derselben Sperre einen alten Bildstart, bevor er das
+	 * Ereignis stellt – ein Bildstart, der hier mit gestelltem Commit
+	 * ankommt, hat dessen Schattenregister übernommen.
+	 */
+	spin_lock(&decon->reg_lock);
 	pend = readl(decon->main + DECON_INT_PEND);
 	extra = readl(decon->main + DECON_INT_PEND_EXTRA);
-	if (!pend && !extra)
+	if (!pend && !extra) {
+		spin_unlock(&decon->reg_lock);
 		return IRQ_NONE;
+	}
 	writel(pend, decon->main + DECON_INT_PEND);
 	writel(extra, decon->main + DECON_INT_PEND_EXTRA);
+	start = pend & INT_PEND_FRAME_START;
+	done = pend & INT_PEND_FRAME_DONE;
 
-	if (pend & INT_PEND_FRAME_START) {
-		/* Einzelbild: sofort wieder maskieren (wie Android decon_reg_set_trigger) */
-		gs101_decon_set_trigger(decon, false);
+	if (start) {
+		/*
+		 * Einzelbild: sofort wieder maskieren. Android maskiert nach
+		 * flip_done im Commit-Ablauf (decon_wait_for_flip_done), also
+		 * ebenfalls gleich nach dem Bildstart.
+		 */
+		gs101_decon_trigger_locked(decon, false);
 		WRITE_ONCE(decon->frame_active, true);
 		decon->frame_starts++;
-		gs101_decon_note_start(decon);
+		own = decon->armed;
+		gs101_decon_note_start(decon, own ? &decon->armed_at : NULL);
+		if (own) {
+			decon->armed = false;
+			decon->started = true;
+		}
 	}
-	if (pend & INT_PEND_FRAME_DONE) {
+	if (done) {
 		decon->frame_dones++;
 		gs101_decon_note_done(decon);
 		WRITE_ONCE(decon->frame_active, false);
-		cancel_delayed_work(&decon->watchdog);
-		gs101_decon_finish(decon);
 	}
+	if (gs101_flip_now(decon->flip_start, start && own, done, decon->started))
+		gs101_decon_finish_locked(decon, decon->flip_start ? GS101_FLIP_START :
+					  GS101_FLIP_DONE);
+	/*
+	 * Mit dem Flip beim Bildstart kann der nächste Commit schon ausgelöst
+	 * haben, während dieses Bild noch lief: Dann gehört der Wächter ihm.
+	 */
+	if (done && gs101_done_stops_watchdog(decon->event))
+		cancel_delayed_work(&decon->watchdog);
+	spin_unlock(&decon->reg_lock);
+
 	if (extra) {
 		WRITE_ONCE(decon->extra_irqs, decon->extra_irqs + 1);
 		WRITE_ONCE(decon->last_extra, extra);
@@ -705,7 +847,7 @@ static void gs101_decon_atomic_disable(struct drm_crtc *crtc,
 	if (act == GS101_DECON_DIS_HIBER_OFF) {
 		/* kein Registerzugriff: Wächter und IRQs sind seit dem Eintritt aus */
 		cancel_delayed_work_sync(&decon->watchdog);
-		gs101_decon_finish(decon);
+		gs101_decon_finish(decon, GS101_FLIP_OTHER);
 		WRITE_ONCE(decon->frame_active, false);
 		WRITE_ONCE(decon->state, GS101_DECON_OFF);
 		/* hielt pd_keep die Referenz beim Eintritt, jetzt nachholen */
@@ -721,7 +863,7 @@ static void gs101_decon_atomic_disable(struct drm_crtc *crtc,
 	 */
 	if (!decon->pd.held) {
 		cancel_delayed_work_sync(&decon->watchdog);
-		gs101_decon_finish(decon);
+		gs101_decon_finish(decon, GS101_FLIP_OTHER);
 		WRITE_ONCE(decon->frame_active, false);
 		return;
 	}
@@ -732,7 +874,7 @@ static void gs101_decon_atomic_disable(struct drm_crtc *crtc,
 	for (i = 0; i < ARRAY_SIZE(decon->irqs); i++)
 		synchronize_irq(decon->irqs[i]);
 	cancel_delayed_work_sync(&decon->watchdog);
-	gs101_decon_finish(decon);
+	gs101_decon_finish(decon, GS101_FLIP_OTHER);
 	/* das letzte Bild ist fertig oder verworfen; nichts läuft mehr (Ledger 5a) */
 	WRITE_ONCE(decon->frame_active, false);
 	if (gs101_decon_keep)
@@ -805,16 +947,8 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 				     struct drm_atomic_commit *state)
 {
 	struct gs101_decon *decon = to_decon(crtc);
-	struct drm_device *drm = crtc->dev;
+	unsigned long flags;
 	bool ready;
-
-	spin_lock_irq(&drm->event_lock);
-	if (crtc->state->event) {
-		WARN_ON(decon->event);
-		decon->event = crtc->state->event;
-		crtc->state->event = NULL;
-	}
-	spin_unlock_irq(&drm->event_lock);
 
 	/*
 	 * Rettung (r272): Scheiterte der Sofort-Stopp im Einschalten, hing
@@ -839,7 +973,10 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 		dev_warn_ratelimited(decon->dev, "kein Start (DECON %s, Ebene %s): kein Bild\n",
 				     gs101_decon_state_name[decon->state],
 				     ready ? "bereit" : "nicht eingerichtet");
-		gs101_decon_finish(decon);
+		spin_lock_irqsave(&decon->reg_lock, flags);
+		gs101_decon_take_event_locked(decon);
+		gs101_decon_finish_locked(decon, GS101_FLIP_OTHER);
+		spin_unlock_irqrestore(&decon->reg_lock, flags);
 		return;
 	}
 	/* decon_reg_start(): EN|EN_F, Shadow-Update, RUN_STATUS; im Betrieb ohne Wirkung */
@@ -848,9 +985,27 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 		dev_warn_ratelimited(decon->dev, "Start: kein RUN_STATUS (GLOBAL_CON 0x%08x)\n",
 				     readl(decon->main + DECON_GLOBAL_CON));
 	}
-	/* genau ein Bild auslösen; kommt keins, schickt der Wächter das Ereignis */
+	/*
+	 * Genau ein Bild auslösen; kommt keins, schickt der Wächter das
+	 * Ereignis. Wie Androids decon_atomic_flush unter der Sperre: einen
+	 * noch anstehenden Bildstart löschen (decon_reg_start: „to ensure next
+	 * frame start reflects new update“), Ereignis stellen, entmaskieren.
+	 * Der Trigger ist bis hier maskiert (IRQ Bildstart bzw. Wächter); läuft
+	 * das vorige Bild noch, startet dieses mit dem nächsten TE danach –
+	 * die Register oben sind Schattenregister.
+	 */
 	decon->wd_retries = 0;
-	gs101_decon_set_trigger(decon, true);
+	spin_lock_irqsave(&decon->reg_lock, flags);
+	writel(INT_PEND_FRAME_START, decon->main + DECON_INT_PEND);
+	gs101_decon_take_event_locked(decon);
+	decon->flip_start = READ_ONCE(gs101_flip_bei_start);
+	decon->armed = true;
+	decon->started = false;
+	decon->armed_at = ktime_get();
+	if (READ_ONCE(decon->frame_active))
+		decon->overlaps++;
+	gs101_decon_trigger_locked(decon, true);
+	spin_unlock_irqrestore(&decon->reg_lock, flags);
 	mod_delayed_work(system_percpu_wq, &decon->watchdog,
 			 msecs_to_jiffies(GS101_FRAME_TIMEOUT_MS));
 }

@@ -88,6 +88,8 @@ enum gs101_hiber_try {
 };
 
 enum gs101_wd_action gs101_watchdog_action(bool frame_active, unsigned int retries);
+bool gs101_flip_now(bool at_start, bool own_start, bool done, bool started);
+bool gs101_done_stops_watchdog(bool event_pending);
 enum gs101_decon_state gs101_decon_stop_state(int perframe, int instant, int reset);
 bool gs101_decon_may_start(enum gs101_decon_state s, bool dpp_ready);
 bool gs101_decon_may_reset_dpp(enum gs101_decon_state s);

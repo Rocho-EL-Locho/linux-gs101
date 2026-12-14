@@ -36,13 +36,38 @@ u32 gs101_trig_con(u32 cur, bool unmask)
  * Wächter (gs101_decon.c): Ist ein Bild gestartet, aber noch nicht fertig,
  * liest der DPP womöglich noch – das Flip-Ereignis darf dann nicht raus,
  * sonst gibt DRM den Puffer frei, während er gescannt wird. Erst nach
- * GS101_WD_MAX_RETRIES Runden aufgeben.
+ * GS101_WD_MAX_RETRIES Runden aufgeben. Mit dem Flip beim Bildstart (5e.1
+ * Schritt 6) ist das Ereignis dann meist schon raus; steht es noch aus,
+ * läuft das Bild davor – ebenfalls warten.
  */
 enum gs101_wd_action gs101_watchdog_action(bool frame_active, unsigned int retries)
 {
 	if (frame_active && retries < GS101_WD_MAX_RETRIES)
 		return GS101_WD_RETRY;
 	return GS101_WD_COMPLETE;
+}
+
+/*
+ * 5e.1 Schritt 6: Wann geht das Flip-Ereignis raus (IRQ des DECON)?
+ * @at_start: wie Android beim Bildstart (decon_check_fs_pending_locked),
+ * sonst beim Bildende wie bis r294. @own_start: Dieser IRQ meldet den
+ * Bildstart des ausgelösten Commits. @done: Dieser IRQ meldet ein Bildende.
+ * @started: Der Bildstart des letzten Commits ist gesehen (auch in diesem
+ * IRQ) – ein Bildende davor gehört zum vorigen Bild und meldet nichts.
+ */
+bool gs101_flip_now(bool at_start, bool own_start, bool done, bool started)
+{
+	return at_start ? own_start : done && started;
+}
+
+/*
+ * Das Bildende räumt den Wächter nur ab, wenn kein Flip-Ereignis aussteht:
+ * Mit dem Flip beim Bildstart löst der nächste Commit schon aus, während
+ * das Bild noch läuft – der Wächter gehört dann ihm.
+ */
+bool gs101_done_stops_watchdog(bool event_pending)
+{
+	return !event_pending;
 }
 
 /*

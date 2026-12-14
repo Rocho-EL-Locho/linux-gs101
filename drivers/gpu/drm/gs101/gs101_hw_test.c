@@ -89,6 +89,31 @@ static void gs101_test_watchdog(struct kunit *test)
 			GS101_WD_COMPLETE);
 }
 
+/* 5e.1 Schritt 6: Flip-Ereignis beim Bildstart (Android) oder beim Bildende */
+static void gs101_test_flip_now(struct kunit *test)
+{
+	/* wie Android: beim Bildstart des ausgelösten Commits, nie beim Bildende */
+	KUNIT_EXPECT_TRUE(test, gs101_flip_now(true, true, false, true));
+	KUNIT_EXPECT_FALSE(test, gs101_flip_now(true, false, true, true));
+	/* Bildende des vorigen Bildes, der neue Commit hat schon ausgelöst */
+	KUNIT_EXPECT_FALSE(test, gs101_flip_now(true, false, true, false));
+	/* Bildstart ohne ausgelösten Commit (Wächter war schneller) */
+	KUNIT_EXPECT_FALSE(test, gs101_flip_now(true, false, false, false));
+	/* Bildstart und Bildende im selben IRQ */
+	KUNIT_EXPECT_TRUE(test, gs101_flip_now(true, true, true, true));
+
+	/* Notschalter: beim Bildende, nicht beim Bildstart */
+	KUNIT_EXPECT_FALSE(test, gs101_flip_now(false, true, false, true));
+	KUNIT_EXPECT_TRUE(test, gs101_flip_now(false, false, true, true));
+	KUNIT_EXPECT_TRUE(test, gs101_flip_now(false, true, true, true));
+	/* Bildende eines Bildes vor dem ausgelösten Commit (Umschalten zur Laufzeit) */
+	KUNIT_EXPECT_FALSE(test, gs101_flip_now(false, false, true, false));
+
+	/* Bildende räumt den Wächter nur ohne ausstehendes Ereignis ab */
+	KUNIT_EXPECT_TRUE(test, gs101_done_stops_watchdog(false));
+	KUNIT_EXPECT_FALSE(test, gs101_done_stops_watchdog(true));
+}
+
 static const struct gs101_layout gs101_full = {
 	.fb_width = 1080, .fb_height = 2400, .pitch = 4320, .cpp = 4,
 	.src_w = 1080, .src_h = 2400, .mode_w = 1080, .mode_h = 2400,
@@ -412,6 +437,7 @@ static struct kunit_case gs101_hw_cases[] = {
 	KUNIT_CASE(gs101_test_dpp_addr),
 	KUNIT_CASE(gs101_test_dpp_addr_in_frame),
 	KUNIT_CASE(gs101_test_watchdog),
+	KUNIT_CASE(gs101_test_flip_now),
 	KUNIT_CASE(gs101_test_decon_stop_state),
 	KUNIT_CASE(gs101_test_decon_decisions),
 	KUNIT_CASE(gs101_test_pd_decisions),

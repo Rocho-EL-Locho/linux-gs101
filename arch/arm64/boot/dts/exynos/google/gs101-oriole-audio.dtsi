@@ -963,6 +963,11 @@
 		cirrus,boost-cap-microfarad = <30>;
 		cirrus,asp-sdout-hiz = <3>;
 		/*
+		 * Eigene CSPL-Abstimmung je Verstärker (Android: cirrus,tuning-has-prefix):
+		 * cirrus/cs35l41-dsp1-spk-prot-google-oriole[-l|-r].{wmfw,bin}
+		 */
+		cirrus,subsystem-id = "google-oriole";
+		/*
 		 * GPIO2 = Interrupt-Ausgang, Push-Pull, aktiv High (Android:
 		 * Unterknoten cirrus,gpio-config2 mit gpio-src-select 0x5 und
 		 * gpio-output-enable; Mainline liest die flachen Eigenschaften).
@@ -987,6 +992,11 @@
 		cirrus,boost-ind-nanohenry = <1000>;
 		cirrus,boost-cap-microfarad = <30>;
 		cirrus,asp-sdout-hiz = <3>;
+		/*
+		 * Eigene CSPL-Abstimmung je Verstärker (Android: cirrus,tuning-has-prefix):
+		 * cirrus/cs35l41-dsp1-spk-prot-google-oriole[-l|-r].{wmfw,bin}
+		 */
+		cirrus,subsystem-id = "google-oriole";
 		cirrus,right-channel-amp;
 		/*
 		 * GPIO2 = Interrupt-Ausgang, Push-Pull, aktiv High (Android:

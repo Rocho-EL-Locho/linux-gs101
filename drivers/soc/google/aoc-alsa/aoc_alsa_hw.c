@@ -2663,6 +2663,16 @@ int aoc_audio_start(struct aoc_alsa_stream *alsa_stream)
 		err = aoc_audio_capture_trigger(alsa_stream, START);
 		if (err < 0)
 			pr_err("ERR:%d in capture start\n", err);
+		/*
+		 * lokal (E.2b): Androids HAL setzt „MIC Record Soft Gain (dB)“ im Pfad
+		 * „<gerät>-mic-post“ nach jedem Aufnahmestart (mixer_paths.xml); der
+		 * Aufnahmeblock 136 im AoC entsteht erst mit dem Stream, ein vorher
+		 * gesetzter Wert wirkt nicht. Ohne HAL hier nachholen.
+		 */
+		else if (alsa_stream->chip->mic_record_gain_gesetzt &&
+			 aoc_mic_record_gain_set(alsa_stream->chip,
+						 alsa_stream->chip->mic_record_gain) < 0)
+			pr_err("mic record gain nach Start nicht gesetzt\n");
 	}
 
 	return err;

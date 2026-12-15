@@ -288,6 +288,10 @@ struct aoc_chip {
 
 	int compr_offload_volume;
 	int mic_spatial_module_enable;
+	/* lokal (E.2b): zuletzt gesetzte „MIC Record Soft Gain (dB)“, wird nach jedem
+	 * Aufnahmestart erneut gesendet – Block 136 entsteht erst mit dem Stream */
+	long mic_record_gain;
+	bool mic_record_gain_gesetzt;
 	int capture_eraser_enable;
 	int hotword_tap_enable;
 	int cca_module_loaded;

@@ -580,6 +580,8 @@ static int mic_record_gain_ctl_set(struct snd_kcontrol *kcontrol,
 		return -EINTR;
 
 	val = ucontrol->value.integer.value[0];
+	chip->mic_record_gain = val;
+	chip->mic_record_gain_gesetzt = true;
 	err = aoc_mic_record_gain_set(chip, val);
 	if (err < 0)
 		pr_err("ERR:%d mic record gain set to %d fail\n", err, val);

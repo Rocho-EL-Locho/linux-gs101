@@ -92,6 +92,15 @@ static unsigned long mif_ist, int_ist;			/* kHz, nur im Setz-Work */
 static bool mif_schlaf;					/* unter mif_lock */
 static struct work_struct mif_setz_work;
 static struct delayed_work mif_aktiv_work, mif_takt_work;
+/*
+ * Ruhefenster (CPU-Anforderung 0, Speichertakt auf der Mindeststufe) mit
+ * aufschiebbarem Zeitgeber: weckt keinen ruhenden Kern, läuft beim nächsten
+ * ohnehin fälligen Aufwachen. Wie Androids memlat (CONFIG_TICK_DRIVEN_LATGOV,
+ * tastet nur im Scheduler-Tick laufender Kerne ab); steigende Last meldet der
+ * cpufreq-Benachrichtiger sofort. Solange angehoben ist, bleibt der normale
+ * Zeitgeber, damit der Takt auch im Leerlauf zurückfällt.
+ */
+static struct delayed_work mif_ruhe_work;
 static unsigned int mif_tiefer, mif_versuche;
 static bool mif_frisch;	/* Anstoß: erst die Zähler neu setzen, dann messen */
 
@@ -192,6 +201,18 @@ static unsigned int mif_auslastung(void)
 	return last;
 }
 
+/* genau eine Abtastkette: ruhe = aufschiebbar, sonst der normale Zeitgeber */
+static void mif_naechste(unsigned int ms, bool ruhe)
+{
+	if (ruhe) {
+		cancel_delayed_work(&mif_aktiv_work);
+		queue_delayed_work(system_dfl_wq, &mif_ruhe_work, msecs_to_jiffies(ms));
+	} else {
+		cancel_delayed_work(&mif_ruhe_work);
+		queue_delayed_work(system_dfl_wq, &mif_aktiv_work, msecs_to_jiffies(ms));
+	}
+}
+
 static void mif_abtasten(struct work_struct *work)
 {
 	unsigned long ziel = 0, jetzt, flags;
@@ -199,7 +220,7 @@ static void mif_abtasten(struct work_struct *work)
 
 	if (!cpu) {
 		gs101_mif_anfordern(GS101_MIF_CPU, 0);
-		queue_delayed_work(system_dfl_wq, &mif_aktiv_work, msecs_to_jiffies(1000));
+		mif_naechste(1000, true);
 		return;
 	}
 
@@ -207,8 +228,7 @@ static void mif_abtasten(struct work_struct *work)
 	if (READ_ONCE(mif_frisch)) {
 		/* nach einem Anstoß: Zähler stehen jetzt neu, kurz messen */
 		WRITE_ONCE(mif_frisch, false);
-		queue_delayed_work(system_dfl_wq, &mif_aktiv_work,
-				   msecs_to_jiffies(FENSTER_ERST_MS));
+		mif_naechste(FENSTER_ERST_MS, false);
 		return;
 	}
 	if (last >= hoch) {
@@ -238,8 +258,7 @@ static void mif_abtasten(struct work_struct *work)
 	}
 
 	/* solange angehoben ist, dicht weiter abtasten; sonst nur der Rückfall */
-	queue_delayed_work(system_dfl_wq, &mif_aktiv_work,
-			   msecs_to_jiffies(ziel ? FENSTER_AKTIV_MS : FENSTER_RUHE_MS));
+	mif_naechste(ziel ? FENSTER_AKTIV_MS : FENSTER_RUHE_MS, !ziel);
 }
 
 /* Ein CPU-Cluster wird schneller: Last kommt auf, sofort neu messen */
@@ -256,6 +275,7 @@ static int mif_cpufreq(struct notifier_block *nb, unsigned long was, void *daten
 		spin_unlock_irqrestore(&mif_lock, flags);
 		if (jetzt < MIF_MAX_KHZ) {
 			WRITE_ONCE(mif_frisch, true);
+			cancel_delayed_work(&mif_ruhe_work);
 			mod_delayed_work(system_dfl_wq, &mif_aktiv_work, 0);
 		}
 	}
@@ -275,6 +295,7 @@ static int mif_pm(struct notifier_block *nb, unsigned long was, void *daten)
 		mif_schlaf = true;
 		spin_unlock_irqrestore(&mif_lock, flags);
 		cancel_delayed_work_sync(&mif_aktiv_work);
+		cancel_delayed_work_sync(&mif_ruhe_work);
 		spin_lock_irqsave(&mif_lock, flags);
 		mif_anf[GS101_MIF_CPU] = 0;
 		spin_unlock_irqrestore(&mif_lock, flags);
@@ -287,8 +308,7 @@ static int mif_pm(struct notifier_block *nb, unsigned long was, void *daten)
 		mif_schlaf = false;
 		spin_unlock_irqrestore(&mif_lock, flags);
 		queue_work(system_dfl_wq, &mif_setz_work);
-		queue_delayed_work(system_dfl_wq, &mif_aktiv_work,
-				   msecs_to_jiffies(FENSTER_RUHE_MS));
+		mif_naechste(FENSTER_RUHE_MS, true);
 		break;
 	}
 	return NOTIFY_OK;
@@ -347,8 +367,7 @@ static void mif_takt_holen(struct work_struct *work)
 	register_pm_notifier(&mif_pm_nb);
 	cpufreq_register_notifier(&mif_cpufreq_nb, CPUFREQ_TRANSITION_NOTIFIER);
 	queue_work(system_dfl_wq, &mif_setz_work);
-	queue_delayed_work(system_dfl_wq, &mif_aktiv_work,
-			   msecs_to_jiffies(FENSTER_RUHE_MS));
+	mif_naechste(FENSTER_RUHE_MS, true);
 }
 
 static int __init gs101_mif_init(void)
@@ -357,6 +376,7 @@ static int __init gs101_mif_init(void)
 		return 0;
 	INIT_WORK(&mif_setz_work, mif_setzen);
 	INIT_DELAYED_WORK(&mif_aktiv_work, mif_abtasten);
+	INIT_DEFERRABLE_WORK(&mif_ruhe_work, mif_abtasten);
 	INIT_DELAYED_WORK(&mif_takt_work, mif_takt_holen);
 	queue_delayed_work(system_dfl_wq, &mif_takt_work, HZ);
 	return 0;
@@ -376,6 +396,7 @@ static void __exit gs101_mif_exit(void)
 	mif_schlaf = true;	/* zurück auf die kleinste Stufe, kein neuer Anstoß */
 	spin_unlock_irqrestore(&mif_lock, flags);
 	cancel_delayed_work_sync(&mif_aktiv_work);
+	cancel_delayed_work_sync(&mif_ruhe_work);
 	queue_work(system_dfl_wq, &mif_setz_work);
 	flush_work(&mif_setz_work);
 	if (int_clk)

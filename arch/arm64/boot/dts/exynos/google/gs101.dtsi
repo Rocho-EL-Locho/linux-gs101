@@ -546,7 +546,8 @@
 	thermal-zones {
 		big-thermal {
 			polling-delay-passive = <50>;
-			polling-delay = <500>;
+			/* wie Android (gs_tmu polling_delay_off = 0): nur der TMU-Interrupt, über der Einschaltschwelle 50 ms */
+			polling-delay = <0>;
 			sustainable-power = <2000>;
 			thermal-sensors = <&tmu 0>;
 
@@ -617,7 +618,8 @@
 
 		mid-thermal {
 			polling-delay-passive = <50>;
-			polling-delay = <500>;
+			/* wie Android (gs_tmu polling_delay_off = 0): nur der TMU-Interrupt, über der Einschaltschwelle 50 ms */
+			polling-delay = <0>;
 			sustainable-power = <1000>;
 			thermal-sensors = <&tmu 1>;
 
@@ -688,7 +690,8 @@
 
 		little-thermal {
 			polling-delay-passive = <50>;
-			polling-delay = <500>;
+			/* wie Android (gs_tmu polling_delay_off = 0): nur der TMU-Interrupt, über der Einschaltschwelle 50 ms */
+			polling-delay = <0>;
 			sustainable-power = <200>;
 			thermal-sensors = <&tmu 2>;
 
@@ -755,7 +758,8 @@
 
 		g3d-thermal {
 			polling-delay-passive = <50>;
-			polling-delay = <500>;
+			/* wie Android (gs_tmu polling_delay_off = 0): nur der TMU-Interrupt, über der Einschaltschwelle 50 ms */
+			polling-delay = <0>;
 			sustainable-power = <200>;
 			thermal-sensors = <&tmu 3>;
 

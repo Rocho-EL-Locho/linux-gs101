@@ -405,6 +405,14 @@ static int snd_aoc_pcm_open(struct snd_soc_component *component,
 	runtime->private_data = alsa_stream;
 	runtime->private_free = snd_aoc_pcm_free;
 	runtime->hw = snd_aoc_playback_hw;
+	/*
+	 * lokal (E.2b): Aufnahmedaten kommen nur über snd_aoc_pcm_copy() aus dem
+	 * AoC-Ring in den Puffer; ein MMAP-Leser (PulseAudio) sieht dabei veraltete
+	 * Stücke – hörbar als Stottern. Für die Aufnahme daher kein MMAP anbieten,
+	 * die Anwendung liest per read() (wie Androids HAL über tinyalsa pcm_read).
+	 */
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+		runtime->hw.info &= ~(SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID);
 	chip->alsa_stream[idx] = alsa_stream;
 	chip->opened |= (1 << idx);
 	alsa_stream->open = 1;

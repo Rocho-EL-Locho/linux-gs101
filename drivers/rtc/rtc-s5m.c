@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/i2c.h>
 #include <linux/bcd.h>
+#include <linux/delay.h>
 #include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
@@ -242,6 +243,29 @@ static int s5m8767_wait_for_udr_update(struct s5m_rtc_info *info)
 	return ret;
 }
 
+/*
+ * Pixel 6 (S.1): Der S2MPG10 übernimmt Zeit bzw. Wecker erst bei einer
+ * steigenden Flanke an RUDR/WUDR/AUDR, und die Übernahme dauert. Android
+ * (rtc-s2mpg10.c) löscht das Bit, wartet 50 µs, setzt es und wartet 1 ms.
+ * Das bloße Setzen (schreibt nichts, wenn das Bit noch steht) mit sofortigem
+ * Lesen lieferte zeitweise einen ~20 s alten Stand: Wecker zu früh, zu spät
+ * oder als „in der Vergangenheit“ abgewiesen.
+ */
+static int s2mpg10_rtc_udr_flanke(struct s5m_rtc_info *info, unsigned int mask)
+{
+	int ret;
+
+	ret = regmap_clear_bits(info->regmap, info->regs->udr_update, mask);
+	if (ret)
+		return ret;
+	usleep_range(50, 100);
+	ret = regmap_set_bits(info->regmap, info->regs->udr_update, mask);
+	if (ret)
+		return ret;
+	usleep_range(1000, 1100);
+	return 0;
+}
+
 static int s5m_check_pending_alarm_interrupt(struct s5m_rtc_info *info,
 					     struct rtc_wkalrm *alarm)
 {
@@ -279,6 +303,13 @@ static int s5m8767_rtc_set_time_reg(struct s5m_rtc_info *info)
 {
 	int ret;
 
+	if (info->device_type == S2MPG10) {
+		ret = s2mpg10_rtc_udr_flanke(info, info->regs->write_time_udr_mask);
+		if (ret)
+			dev_err(info->dev, "failed to write update reg(%d)\n", ret);
+		return ret;
+	}
+
 	ret = regmap_set_bits(info->regmap, info->regs->udr_update,
 			      info->regs->write_time_udr_mask);
 	if (ret < 0) {
@@ -295,6 +326,14 @@ static int s5m8767_rtc_set_alarm_reg(struct s5m_rtc_info *info)
 {
 	int ret;
 	unsigned int udr_mask;
+
+	if (info->device_type == S2MPG10) {
+		ret = s2mpg10_rtc_udr_flanke(info, info->regs->write_alarm_udr_mask);
+		if (ret)
+			dev_err(info->dev, "%s: fail to write update reg(%d)\n",
+				__func__, ret);
+		return ret;
+	}
 
 	udr_mask = info->regs->write_alarm_udr_mask;
 	switch (info->device_type) {
@@ -335,7 +374,15 @@ static int s5m_rtc_read_time(struct device *dev, struct rtc_time *tm)
 	u8 data[RTC_MAX_NUM_TIME_REGS];
 	int ret;
 
-	if (info->regs->read_time_udr_mask) {
+	if (info->device_type == S2MPG10) {
+		ret = s2mpg10_rtc_udr_flanke(info, info->regs->read_time_udr_mask);
+		if (ret) {
+			dev_err(dev,
+				"Failed to prepare registers for time reading: %d\n",
+				ret);
+			return ret;
+		}
+	} else if (info->regs->read_time_udr_mask) {
 		ret = regmap_set_bits(info->regmap, info->regs->udr_update,
 				      info->regs->read_time_udr_mask);
 		if (ret) {

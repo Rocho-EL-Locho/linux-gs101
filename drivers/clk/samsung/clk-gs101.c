@@ -9,6 +9,7 @@
 #include <linux/clk-provider.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 
 #include <dt-bindings/clock/google,gs101.h>
 
@@ -1662,10 +1663,15 @@ static const struct samsung_fixed_rate_clock apm_fixed_clks[] __initconst = {
 };
 
 static const struct samsung_mux_clock apm_mux_clks[] __initconst = {
+	/*
+	 * SELECT liegt bei beiden ab Bit 0 und ist 2 Bit breit (Google-CAL
+	 * cmucal-sfr.c). Bit 4/3 lieferte immer 0 = „oscclk“, obwohl der
+	 * Bootloader pll_alv_div2_apm (393,216 MHz) wählt – Phase C.3, lokal.
+	 */
 	MUX(CLK_MOUT_APM_FUNC, "mout_apm_func", mout_apm_func_p,
-	    CLK_CON_MUX_MUX_CLKCMU_APM_FUNC, 4, 1),
+	    CLK_CON_MUX_MUX_CLKCMU_APM_FUNC, 0, 2),
 	MUX(CLK_MOUT_APM_FUNCSRC, "mout_apm_funcsrc", mout_apm_funcsrc_p,
-	    CLK_CON_MUX_MUX_CLKCMU_APM_FUNCSRC, 3, 1),
+	    CLK_CON_MUX_MUX_CLKCMU_APM_FUNCSRC, 0, 2),
 };
 
 static const struct samsung_div_clock apm_div_clks[] __initconst = {
@@ -4712,11 +4718,45 @@ static int __init gs101_cmu_probe(struct platform_device *pdev)
 	const struct samsung_cmu_info *info;
 	struct device *dev = &pdev->dev;
 
+	/*
+	 * Lokal (Pixel 6, Phase 5d.2): CMU_DPU mit Runtime-PM. Sie hängt an der
+	 * Energiedomäne pd_dpu; beim Runtime-Suspend sichert der Treiber ihre
+	 * Register samt SYSREG_DPU (DRCG/MEMCLK), beim Resume stellt er sie
+	 * wieder her – ein Aus der Domäne löscht sie (Vorab-Test 3). Die
+	 * übrigen gs101-CMUs bleiben ohne Runtime-PM.
+	 */
+	if (of_device_is_compatible(dev->of_node, "google,gs101-cmu-dpu"))
+		return exynos_arm64_register_cmu_pm(pdev, true);
+
 	info = of_device_get_match_data(dev);
 	exynos_arm64_register_cmu(dev, dev->of_node, info);
 
 	return 0;
 }
+
+/*
+ * S.1: Ist das Display beim System-Suspend an, hält die Referenz aus
+ * device_prepare() CMU_DPU im Runtime-Zustand „aktiv“, genpd schaltet DPU in
+ * der noirq-Phase trotzdem ab – die Register wären verloren und würden nie
+ * zurückgeschrieben. Darum hier sichern (Muster wie exynos5433), aber nur bei
+ * CMUs in einer Energiedomäne (CMU_DPU); alle anderen bleiben unberührt.
+ */
+static int gs101_cmu_suspend_noirq(struct device *dev)
+{
+	return dev->pm_domain ? pm_runtime_force_suspend(dev) : 0;
+}
+
+static int gs101_cmu_resume_noirq(struct device *dev)
+{
+	return dev->pm_domain ? pm_runtime_force_resume(dev) : 0;
+}
+
+static const struct dev_pm_ops gs101_cmu_pm_ops = {
+	SET_RUNTIME_PM_OPS(exynos_arm64_cmu_suspend, exynos_arm64_cmu_resume,
+			   NULL)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(gs101_cmu_suspend_noirq,
+				  gs101_cmu_resume_noirq)
+};
 
 static const struct of_device_id gs101_cmu_of_match[] = {
 	{
@@ -4746,6 +4786,7 @@ static struct platform_driver gs101_cmu_driver __refdata = {
 		.name = "gs101-cmu",
 		.of_match_table = gs101_cmu_of_match,
 		.suppress_bind_attrs = true,
+		.pm = &gs101_cmu_pm_ops,
 	},
 	.probe = gs101_cmu_probe,
 };

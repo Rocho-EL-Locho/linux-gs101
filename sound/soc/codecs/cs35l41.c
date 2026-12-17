@@ -347,8 +347,31 @@ static SOC_ENUM_SINGLE_DECL(cs35l41_boost_current_limit, CS35L41_BSTCVRT_PEAK_CU
 			    CS35L41_BST_IPK_SHIFT,
 			    cs35l41_boost_current_limit_text);
 
+/*
+ * Nach jedem Runtime-Resume stellt cs35l41_init_boost() den Wert aus hw_cfg
+ * wieder her: dort mitführen. Weniger als 1,6 A lehnt es ab.
+ */
+static int cs35l41_boost_current_limit_put(struct snd_kcontrol *kcontrol,
+					   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(component);
+	unsigned int ipk = 800 + 50 * ucontrol->value.enumerated.item[0];
+	int ret;
+
+	if (ipk < 1600)
+		return -EINVAL;
+
+	ret = snd_soc_put_enum_double(kcontrol, ucontrol);
+	if (ret >= 0)
+		cs35l41->hw_cfg.bst_ipk = ipk;
+
+	return ret;
+}
+
 static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
-	SOC_ENUM("Boost Peak Current Limit", cs35l41_boost_current_limit),
+	SOC_ENUM_EXT("Boost Peak Current Limit", cs35l41_boost_current_limit,
+		     snd_soc_get_enum_double, cs35l41_boost_current_limit_put),
 	SOC_SINGLE("ASPRX1 Slot Position", CS35L41_SP_FRAME_RX_SLOT, 0, 7, 0),
 	SOC_SINGLE("ASPRX2 Slot Position", CS35L41_SP_FRAME_RX_SLOT, 8, 7, 0),
 	SOC_SINGLE_SX_TLV("Digital PCM Volume", CS35L41_AMP_DIG_VOL_CTRL,

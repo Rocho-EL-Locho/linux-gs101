@@ -16,8 +16,10 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/delay.h>
+#include <linux/moduleparam.h>
 #include <linux/reboot.h>
 #include <linux/regmap.h>
+#include <linux/suspend.h>
 
 #include <linux/soc/samsung/exynos-regs-pmu.h>
 #include <linux/soc/samsung/exynos-pmu.h>
@@ -40,6 +42,11 @@ struct exynos_pmu_context {
 	bool sys_inreboot;
 	int cpuhp_prepare_state;
 	int cpuhp_online_state;
+	/* Lokal (Pixel 6, S.2.2): CPD/SICD im s2idle, geschützt durch cpupm_lock */
+	bool in_s2idle;
+	unsigned long tief_idle;	/* CPUs im C2 (über CPU_PM_ENTER) */
+	int tief_cpd[3];		/* CPU, die für Cluster 1/2 CPD gemeldet hat, sonst -1 */
+	bool tief_sicd;
 };
 
 void __iomem *pmu_base_addr;
@@ -230,6 +237,147 @@ EXPORT_SYMBOL_GPL(exynos_get_pmu_regmap_by_phandle);
 #define CPU_INFORM_C2		1
 
 /*
+ * Lokal (Pixel 6, S.2.2): tiefere Leerlaufstufen im s2idle wie Androids
+ * exynos-cpupm (soc/gs, flexpmu_cal_*_gs101.h). Der letzte ruhende Kern eines
+ * Clusters meldet CPD (Cluster 1 = CPU 4–5, Cluster 2 = CPU 6–7; Cluster 0 nie),
+ * der letzte ruhende Kern überhaupt SICD (System Idle Clock Down) mit
+ * Androids Weckkonfiguration. Den Rest erledigt die ACPM-Firmware.
+ * gs101_tief: 0 = nur C2 (Mainline), 1 = + CPD, 2 = + SICD. Nur im s2idle
+ * und nur, wenn C2 im Schlaf erlaubt ist (Hook: C2_IM_SCHLAF=an).
+ */
+#define CPU_INFORM_CPD		2
+#define CPU_INFORM_SICD		3
+#define GS101_WAKEUP_INT_EN	0x3944
+#define GS101_WAKEUP_STAT	0x3950
+#define GS101_WAKEUP2_STAT	0x3954
+#define GS101_WAKEUP2_INT_EN	0x3964
+#define GS101_SICD_WAKEUP	0x7f8f00ff	/* Android gs101-cpu.dtsi: + TIMER, nIRQOUT CPU0–7 */
+#define GS101_SICD_WAKEUP2	0xc
+#define GS101_GRP4_INTR_BID_UPEND	0x0408
+#define GS101_GRP4_INTR_BID_CLEAR	0x040c
+#define GS101_GRP27_INTR_BID_UPEND	0x1b08
+#define GS101_GRP27_INTR_BID_CLEAR	0x1b0c
+#define GS101_GRP31_INTR_BID_UPEND	0x1f08
+#define GS101_GRP31_INTR_BID_CLEAR	0x1f0c
+
+static unsigned int gs101_tief;
+module_param(gs101_tief, uint, 0644);
+MODULE_PARM_DESC(gs101_tief, "gs101 im s2idle: 0 = C2, 1 = + CPD (Cluster 1/2), 2 = + SICD");
+static unsigned int gs101_cpd_zahl, gs101_sicd_zahl;
+module_param(gs101_cpd_zahl, uint, 0444);
+module_param(gs101_sicd_zahl, uint, 0444);
+/* Diagnose (S.2.2): s2idle-Durchläufe, CPU_PM_ENTER im s2idle, je CPU gesehen (Bitmaske) */
+static unsigned int gs101_s2idle_zahl, gs101_eintritt_zahl, gs101_eintritt_maske;
+static unsigned int gs101_online_maske, gs101_max_idle;
+module_param(gs101_s2idle_zahl, uint, 0444);
+module_param(gs101_eintritt_zahl, uint, 0444);
+module_param(gs101_eintritt_maske, uint, 0444);
+module_param(gs101_online_maske, uint, 0444);
+module_param(gs101_max_idle, uint, 0444);
+
+static int gs101_cluster(unsigned int cpu)
+{
+	return cpu < 4 ? 0 : cpu < 6 ? 1 : 2;
+}
+
+static unsigned long gs101_cluster_maske(int cluster)
+{
+	return cluster == 0 ? 0x0f : cluster == 1 ? 0x30 : 0xc0;
+}
+
+static void gs101_ausstehend_loeschen(unsigned int upend, unsigned int clear, u32 maske)
+{
+	u32 reg;
+
+	regmap_read(pmu_context->pmuintrgen, upend, &reg);
+	if (reg & maske)
+		regmap_write(pmu_context->pmuintrgen, clear, reg & maske);
+}
+
+/* CPU_PM_ENTER im s2idle, nach dem C2-Hinweis; IRQs aus, cpupm_lock gehalten */
+static void gs101_tief_enter(unsigned int cpu)
+	__must_hold(&pmu_context->cpupm_lock)
+{
+	struct exynos_pmu_context *c = pmu_context;
+	unsigned long online = cpumask_bits(cpu_online_mask)[0] & 0xff;
+	int cl = gs101_cluster(cpu), i;
+	unsigned int hinweis = 0;
+	bool cluster_ruhig = true;
+
+	__set_bit(cpu, &c->tief_idle);
+	gs101_online_maske = online;
+	if (hweight_long(c->tief_idle) > gs101_max_idle)
+		gs101_max_idle = hweight_long(c->tief_idle);
+
+	/* CPD: alle Online-Kerne des Clusters ruhen, noch niemand hat gemeldet */
+	if (cl && c->tief_cpd[cl] < 0 &&
+	    !(online & gs101_cluster_maske(cl) & ~c->tief_idle)) {
+		c->tief_cpd[cl] = cpu;
+		hinweis = CPU_INFORM_CPD;
+		gs101_cpd_zahl++;
+	}
+
+	/* SICD: alle Online-Kerne ruhen, Cluster 1/2 aus (gemeldet oder ohne Online-Kerne) */
+	for (i = 1; i <= 2; i++)
+		if ((online & gs101_cluster_maske(i)) && c->tief_cpd[i] < 0)
+			cluster_ruhig = false;
+	if (gs101_tief >= 2 && !c->tief_sicd && cluster_ruhig && !(online & ~c->tief_idle)) {
+		regmap_write(c->pmureg, GS101_WAKEUP_STAT, 0);
+		regmap_write(c->pmureg, GS101_WAKEUP_INT_EN, GS101_SICD_WAKEUP);
+		regmap_write(c->pmureg, GS101_WAKEUP2_STAT, 0);
+		regmap_write(c->pmureg, GS101_WAKEUP2_INT_EN, GS101_SICD_WAKEUP2);
+		c->tief_sicd = true;
+		hinweis = CPU_INFORM_SICD;
+		gs101_sicd_zahl++;
+	}
+
+	if (hinweis)
+		regmap_write(c->pmureg, GS101_CPU_INFORM(smp_processor_id()), hinweis);
+}
+
+/*
+ * CPU_PM_EXIT, vor dem Löschen des Hinweises; IRQs aus, cpupm_lock gehalten.
+ * Der erste aufwachende Kern räumt SICD auf – immer wie Androids
+ * earlywkup_sicd (Obermenge von exit_sicd), so bleibt der Abbruch-Merker der
+ * EL3-Seite 0xBFFFF000 ungelesen.
+ */
+static void gs101_tief_exit(unsigned int cpu)
+	__must_hold(&pmu_context->cpupm_lock)
+{
+	struct exynos_pmu_context *c = pmu_context;
+	int cl = gs101_cluster(cpu);
+
+	if (!__test_and_clear_bit(cpu, &c->tief_idle))
+		return;
+	if (c->tief_sicd) {
+		regmap_write(c->pmureg, GS101_WAKEUP_INT_EN, 0);
+		regmap_write(c->pmureg, GS101_WAKEUP2_INT_EN, 0);
+		gs101_ausstehend_loeschen(GS101_GRP27_INTR_BID_UPEND, GS101_GRP27_INTR_BID_CLEAR, ~0U);
+		gs101_ausstehend_loeschen(GS101_GRP31_INTR_BID_UPEND, GS101_GRP31_INTR_BID_CLEAR, ~0U);
+		regmap_update_bits(c->pmureg, GS101_SYSTEM_CTRL, BIT(14), 0);
+		gs101_ausstehend_loeschen(GS101_GRP4_INTR_BID_UPEND, GS101_GRP4_INTR_BID_CLEAR, BIT(0));
+		c->tief_sicd = false;
+	}
+	/* Meldung nur durch den meldenden Kern selbst zurücknehmen (kein Doppel-CPD) */
+	if (cl && c->tief_cpd[cl] == cpu)
+		c->tief_cpd[cl] = -1;
+}
+
+static void gs101_tief_reset(void)
+	__must_hold(&pmu_context->cpupm_lock)
+{
+	struct exynos_pmu_context *c = pmu_context;
+
+	c->tief_idle = 0;
+	c->tief_cpd[0] = c->tief_cpd[1] = c->tief_cpd[2] = -1;
+	if (c->tief_sicd) {
+		regmap_write(c->pmureg, GS101_WAKEUP_INT_EN, 0);
+		regmap_write(c->pmureg, GS101_WAKEUP2_INT_EN, 0);
+		c->tief_sicd = false;
+	}
+}
+
+/*
  * __gs101_cpu_pmu_ prefix functions are common code shared by CPU PM notifiers
  * (CPUIdle) and CPU hotplug callbacks. Functions should be called with IRQs
  * disabled and cpupm_lock held.
@@ -270,6 +418,8 @@ static int gs101_cpu_pmu_online(void)
 	}
 
 	cpu = smp_processor_id();
+	if (pmu_context->in_s2idle)
+		gs101_tief_exit(cpu);
 	__gs101_cpu_pmu_online(cpu);
 	raw_spin_unlock(&pmu_context->cpupm_lock);
 
@@ -341,6 +491,12 @@ static int gs101_cpu_pmu_offline(void)
 	}
 
 	__gs101_cpu_pmu_offline(cpu);
+	if (pmu_context->in_s2idle) {
+		gs101_eintritt_zahl++;
+		gs101_eintritt_maske |= BIT(cpu);
+	}
+	if (pmu_context->in_s2idle && gs101_tief)
+		gs101_tief_enter(cpu);
 	raw_spin_unlock(&pmu_context->cpupm_lock);
 
 	return NOTIFY_OK;
@@ -598,6 +754,22 @@ static int exynos_pmu_probe(struct platform_device *pdev)
 
 static int exynos_cpupm_suspend_noirq(struct device *dev)
 {
+	/*
+	 * Pixel 6 (S.1): Bei s2idle schlafen die CPUs per cpuidle in C2 und
+	 * brauchen dafür weiter CPU_INFORM und die Weck-Freigabe im
+	 * PMU-Interrupt-Generator – sonst weckt kein Interrupt die CPU mehr
+	 * (zufälliger Hänger, ~1 von 5 Schläfen). Nur Plattform-Suspend
+	 * (deep, CPUs per Hotplug aus) übergibt an ACPM.
+	 */
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		raw_spin_lock(&pmu_context->cpupm_lock);
+		gs101_tief_reset();
+		pmu_context->in_s2idle = true;
+		gs101_s2idle_zahl++;
+		raw_spin_unlock(&pmu_context->cpupm_lock);
+		return 0;
+	}
+
 	raw_spin_lock(&pmu_context->cpupm_lock);
 	pmu_context->sys_insuspend = true;
 	raw_spin_unlock(&pmu_context->cpupm_lock);
@@ -608,6 +780,8 @@ static int exynos_cpupm_resume_noirq(struct device *dev)
 {
 	raw_spin_lock(&pmu_context->cpupm_lock);
 	pmu_context->sys_insuspend = false;
+	pmu_context->in_s2idle = false;
+	gs101_tief_reset();
 	raw_spin_unlock(&pmu_context->cpupm_lock);
 	return 0;
 }

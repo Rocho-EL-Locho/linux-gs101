@@ -1274,6 +1274,7 @@ struct dwc3 {
 	 */
 	bool			rolle_haelt_wach;
 	bool			rolle_gehalten;
+	struct wakeup_source	*host_wach;
 
 	struct power_supply	*usb_psy;
 	const char		*usb_psy_name;

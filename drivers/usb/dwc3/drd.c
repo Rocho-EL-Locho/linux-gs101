@@ -12,6 +12,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/property.h>
 
 #include "debug.h"
@@ -484,6 +485,14 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 			dwc->rolle_gehalten = false;
 			pm_runtime_put_autosuspend(dwc->dev);
 		}
+		/*
+		 * Wie dwc3-otg bei Android: Angeschlossene Geräte (Rolle Host)
+		 * halten das Handy wach, im Schlaf wären sie stromlos.
+		 */
+		if (role == USB_ROLE_HOST)
+			__pm_stay_awake(dwc->host_wach);
+		else
+			__pm_relax(dwc->host_wach);
 	}
 
 	dwc3_pre_set_role(dwc, role);
@@ -534,6 +543,8 @@ static int dwc3_setup_role_switch(struct dwc3 *dwc)
 	dwc3_set_mode(dwc, mode);
 
 	dwc->rolle_haelt_wach = of_machine_is_compatible("google,gs101");
+	if (dwc->rolle_haelt_wach)
+		dwc->host_wach = wakeup_source_register(dwc->dev, "dwc3-host");
 
 	dwc3_role_switch.fwnode = dev_fwnode(dwc->dev);
 	dwc3_role_switch.set = dwc3_usb_role_switch_set;
@@ -619,6 +630,7 @@ void dwc3_drd_exit(struct dwc3 *dwc)
 
 	if (dwc->role_sw)
 		usb_role_switch_unregister(dwc->role_sw);
+	wakeup_source_unregister(dwc->host_wach);
 
 	if (dwc->edev)
 		extcon_unregister_notifier(dwc->edev, EXTCON_USB_HOST,

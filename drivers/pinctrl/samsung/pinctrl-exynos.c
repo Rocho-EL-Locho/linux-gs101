@@ -25,6 +25,7 @@
 #include <linux/spinlock.h>
 #include <linux/string_choices.h>
 #include <linux/regmap.h>
+#include <linux/suspend.h>
 #include <linux/err.h>
 #include <linux/soc/samsung/exynos-pmu.h>
 #include <linux/soc/samsung/exynos-regs-pmu.h>
@@ -938,7 +939,15 @@ void gs101_pinctrl_suspend(struct samsung_pin_bank *bank)
 			 bank->name, save->eint_mask);
 	} else if (bank->eint_type == EINT_TYPE_WKUP) {
 		exynos_set_wakeup(bank);
-		exynos_eint_set_filter(bank, EXYNOS_FLTCON_ANALOG);
+		/*
+		 * Pixel 6 (S.1): Der Analogfilter ist für „deep“ gedacht (dort steht
+		 * der Takt des Digitalfilters). Im s2idle laufen die Takte weiter,
+		 * mit Analogfilter gingen dort aber alle Flanken verloren (Power-
+		 * und Lautstärketasten weckten nicht, IRQ-Zähler blieben 0), nur
+		 * Pegel-Interrupts (PMIC/RTC) kamen an → Digitalfilter behalten.
+		 */
+		if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+			exynos_eint_set_filter(bank, EXYNOS_FLTCON_ANALOG);
 	}
 }
 

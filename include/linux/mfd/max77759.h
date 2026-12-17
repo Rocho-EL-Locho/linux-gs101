@@ -119,6 +119,7 @@
 #define MAX77759_CHGR_REG_CHG_CNFG_16                  0xc9
 #define MAX77759_CHGR_REG_CHG_CNFG_17                  0xca
 #define MAX77759_CHGR_REG_CHG_CNFG_18                  0xcb
+#define   MAX77759_CHGR_REG_CHG_CNFG_18_OTG_V_PGM      BIT(3)
 #define   MAX77759_CHGR_REG_CHG_CNFG_18_WDTEN          BIT(0)
 #define MAX77759_CHGR_REG_CHG_CNFG_19                  0xcc
 

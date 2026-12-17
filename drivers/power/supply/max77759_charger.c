@@ -470,12 +470,12 @@ static const struct power_supply_desc max77759_charger_desc = {
 	.get_property = max77759_charger_get_property,
 };
 
-static int charger_set_mode(struct max77759_charger *chg,
-			    enum max77759_chgr_mode mode)
+static int __charger_set_mode(struct max77759_charger *chg,
+			      enum max77759_chgr_mode mode)
 {
 	int ret;
 
-	guard(mutex)(&chg->lock);
+	lockdep_assert_held(&chg->lock);
 
 	if (chg->mode == mode)
 		return 0;
@@ -500,18 +500,54 @@ static int charger_set_mode(struct max77759_charger *chg,
 	return 0;
 }
 
+/*
+ * Betriebsart fürs Laden. Solange der Chip 5 V nach außen gibt, hat der Regler
+ * "chgin-otg" das Sagen: Das Ende des Ladens (Rollentausch) kommt als eigene
+ * Arbeit hinterher und darf die 5 V nicht wieder abschalten.
+ */
+static int charger_set_mode(struct max77759_charger *chg,
+			    enum max77759_chgr_mode mode)
+{
+	guard(mutex)(&chg->lock);
+
+	if (chg->mode == MAX77759_CHGR_MODE_OTG_BOOST_ON)
+		return mode == MAX77759_CHGR_MODE_OFF ? 0 : -EBUSY;
+
+	return __charger_set_mode(chg, mode);
+}
+
 static int enable_chgin_otg(struct regulator_dev *rdev)
 {
 	struct max77759_charger *chg = rdev_get_drvdata(rdev);
+	int ret;
 
-	return charger_set_mode(chg, MAX77759_CHGR_MODE_OTG_BOOST_ON);
+	guard(mutex)(&chg->lock);
+
+	/* gs101_otg_bypass_enable(): 5,0 V */
+	ret = regmap_write(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_11, 0);
+	if (!ret)
+		ret = regmap_set_bits(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_18,
+				      MAX77759_CHGR_REG_CHG_CNFG_18_OTG_V_PGM);
+	if (ret)
+		return ret;
+
+	/* aus dem Laden heraus geht es nur über Modus 0 (gs101_to_standby()) */
+	if (chg->mode != MAX77759_CHGR_MODE_OTG_BOOST_ON) {
+		ret = __charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
+		if (ret)
+			return ret;
+	}
+
+	return __charger_set_mode(chg, MAX77759_CHGR_MODE_OTG_BOOST_ON);
 }
 
 static int disable_chgin_otg(struct regulator_dev *rdev)
 {
 	struct max77759_charger *chg = rdev_get_drvdata(rdev);
 
-	return charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
+	guard(mutex)(&chg->lock);
+
+	return __charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
 }
 
 static int chgin_otg_status(struct regulator_dev *rdev)
@@ -618,7 +654,8 @@ static int max77759_charger_init(struct max77759_charger *chg)
 		return ret;
 
 	chg->mode = FIELD_GET(MAX77759_CHGR_REG_CHG_CNFG_00_MODE, regval);
-	ret = charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
+	scoped_guard(mutex, &chg->lock)
+		ret = __charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
 	if (ret)
 		return ret;
 

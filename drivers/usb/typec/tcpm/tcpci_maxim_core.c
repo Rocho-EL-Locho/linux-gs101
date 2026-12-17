@@ -5,6 +5,7 @@
  * MAXIM TCPCI based TCPC driver
  */
 
+#include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/i2c.h>
 #include <linux/kernel.h>
@@ -238,12 +239,24 @@ static int max_tcpci_set_vbus(struct tcpci *tcpci, struct tcpci_data *tdata, boo
 		return source ? ret : 1;
 	}
 
+	/*
+	 * EXT_BST_EN schließt den Lastschalter zwischen externem Wandler und
+	 * VBUS (gs101_ls_mode(), 11 ms), der Regler macht den Rest. Beim
+	 * Abschalten öffnet er zuerst.
+	 */
 	if (source) {
-		if (!regulator_is_enabled(chip->vbus_reg))
+		if (!regulator_is_enabled(chip->vbus_reg)) {
+			max_tcpci_write8(chip, TCPC_VENDOR_EXTBST_CTRL, EXT_BST_EN);
+			usleep_range(11000, 11100);
 			ret = regulator_enable(chip->vbus_reg);
+			if (ret)
+				max_tcpci_write8(chip, TCPC_VENDOR_EXTBST_CTRL, 0);
+		}
 	} else {
-		if (regulator_is_enabled(chip->vbus_reg))
+		if (regulator_is_enabled(chip->vbus_reg)) {
+			max_tcpci_write8(chip, TCPC_VENDOR_EXTBST_CTRL, 0);
 			ret = regulator_disable(chip->vbus_reg);
+		}
 	}
 
 	return ret < 0 ? ret : 1;

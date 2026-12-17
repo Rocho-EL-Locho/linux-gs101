@@ -44,6 +44,9 @@
 #define ADCINSEL                                GENMASK(7, 5)
 #define ADCEN                                   BIT(0)
 
+#define TCPC_VENDOR_EXTBST_CTRL				0x92
+#define EXT_BST_EN					BIT(0)
+
 #define TCPC_VENDOR_USBSW_CTRL				0x93
 #define TCPC_VENDOR_USBSW_CTRL_ENABLE_USB_DATA		0x9
 #define TCPC_VENDOR_USBSW_CTRL_DISABLE_USB_DATA		0

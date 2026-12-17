@@ -1,0 +1,12 @@
+config BCM_GPS_SPI_DRIVER
+    tristate "BRCM GPS SPI driver"
+    depends on SPI
+    help
+        Support for BRCM GPS SPI driver.
+
+
+config BCM_GPS_PPS_DRIVER
+    tristate "BRCM GPS PPS GPIO driver"
+    depends on PPS && GPIOLIB && OF
+    help
+        PPS-Eingang des BCM4775x (bbd_pps, Pixel 6, lokal).

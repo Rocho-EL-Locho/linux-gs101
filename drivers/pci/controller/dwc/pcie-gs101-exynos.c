@@ -403,8 +403,8 @@ static void gs101_pcie_l1ss_ruecknahme(struct gs101_pcie *p, struct pci_dev *ep)
 	if (!p->l1ss_an || READ_ONCE(p->state) != GS101_PCIE_AN)
 		return;
 	p->l1ss_ausg++;
-	if (ep)
-		gs101_pcie_l1ss_offsets(p, ep, basen);
+	if (ep && gs101_pcie_l1ss_offsets(p, ep, basen))
+		ep = NULL;	/* Endgerät antwortet nicht: wenigstens den Root-Port */
 	ret = gs101_pcie_cfg_run(p->k->l1ss_aus, &gs101_pcie_l1ss_io, &c, !!ep, basen);
 	if (ret)
 		dev_err(p->dev, "L1ss: Ausschaltfolge abgebrochen (%d)\n", ret);
@@ -823,6 +823,30 @@ static const struct file_operations gs101_pcie_l1ss_fops = {
 };
 
 /*
+ * Das Modem meldet im Startlader die Klasse 0 („nicht definiert“); solchen
+ * Geräten gibt der PCI-Kern keine Adressen (pdev_resources_assignable). Darum
+ * der Scan in Einzelschritten, dazwischen bekommt es eine Klasse. Android baut
+ * die Ressourcen stattdessen in cpif von Hand um.
+ */
+static void gs101_pcie_modem_scan(struct gs101_pcie *p)
+{
+	struct pci_bus *bus = p->pci.pp.bridge->bus;
+	struct pci_dev *rp, *ep;
+
+	pci_lock_rescan_remove();
+	pci_scan_child_bus(bus);
+	rp = gs101_pcie_rp(p);
+	ep = gs101_pcie_ep(rp);
+	if (ep && ep->class >> 8 == PCI_CLASS_NOT_DEFINED)
+		ep->class = PCI_CLASS_COMMUNICATION_OTHER << 8;
+	pci_dev_put(ep);
+	pci_dev_put(rp);
+	pci_assign_unassigned_bus_resources(bus);
+	pci_bus_add_devices(bus);
+	pci_unlock_rescan_remove();
+}
+
+/*
  * Modem (Kanal 0): die Funktionen, die Googles cpif aus pcie-exynos-rc.c
  * nutzt. Der Link ist nur oben, solange Daten fließen: cpif schaltet ihn mit
  * poweron/poweroff, gesteuert von den Weckleitungen zwischen AP und Modem.
@@ -867,7 +891,7 @@ int exynos_pcie_poweron(int ch_num, int spd)
 	}
 	/* ohne die Sperre: der Scan ruft den Probe von cpif auf, der uns wieder ruft */
 	if (scan)
-		gs101_pcie_rescan(p);
+		gs101_pcie_modem_scan(p);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(exynos_pcie_poweron);
@@ -885,8 +909,8 @@ void exynos_pcie_poweroff(int ch_num)
 		return;
 	rp = gs101_pcie_rp(p);
 	ep = gs101_pcie_ep(rp);
-	if (exynos_pcie_rc_chk_link_status(ch_num))	/* toter Link: Endgerät nicht ansprechen */
-		gs101_pcie_l1ss_ruecknahme(p, ep);
+	/* toter Link (Modem abgestürzt): nur den Root-Port, sonst sicherte rp_sichern sein ASPM mit */
+	gs101_pcie_l1ss_ruecknahme(p, exynos_pcie_rc_chk_link_status(ch_num) ? ep : NULL);
 	gs101_pcie_rp_sichern(p);
 	gs101_pcie_link_off(p);
 	p->pm_offs++;

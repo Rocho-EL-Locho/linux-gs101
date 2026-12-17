@@ -724,8 +724,20 @@ static const struct dw_pcie_host_ops gs101_pcie_modem_host_ops = {
 	.post_init = gs101_pcie_modem_post_init,
 };
 
+/*
+ * Beim Probe kein Training, nur Androids exynos_pcie_setup_rc vor der
+ * Aufzählung: Es blendet BAR0 und ROM des Root-Ports aus, die sonst den Anfang
+ * des Speicherfensters belegten (dort liegt bei Android BAR0 des Modems).
+ */
+static int gs101_pcie_modem_start_link(struct dw_pcie *pci)
+{
+	gs101_pcie_rc_setup(to_gs101_pcie(pci));
+	return 0;
+}
+
 static const struct dw_pcie_ops gs101_pcie_modem_dw_ops = {
 	.link_up = gs101_pcie_link_up,
+	.start_link = gs101_pcie_modem_start_link,
 };
 
 /*

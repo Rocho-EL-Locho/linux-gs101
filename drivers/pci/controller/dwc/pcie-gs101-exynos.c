@@ -840,6 +840,13 @@ static void gs101_pcie_modem_scan(struct gs101_pcie *p)
 	ep = gs101_pcie_ep(rp);
 	if (ep && ep->class >> 8 == PCI_CLASS_NOT_DEFINED)
 		ep->class = PCI_CLASS_COMMUNICATION_OTHER << 8;
+	/*
+	 * Nach dem Systemschlaf ist der Link aus, bis cpif ihn aufbaut. Ohne
+	 * diese 0 wartet der PCI-Kern beim Aufwachen 1 s auf ihn und erklärt
+	 * das Modem dann endgültig für getrennt (alle Zugriffe liefern ~0).
+	 */
+	if (ep)
+		ep->d3cold_delay = 0;
 	pci_dev_put(ep);
 	pci_dev_put(rp);
 	pci_assign_unassigned_bus_resources(bus);

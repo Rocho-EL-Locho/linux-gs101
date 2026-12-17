@@ -200,6 +200,37 @@ static void gs101_test_idle(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, s6e3fc3_idle_dbv_ok(4, 0));
 }
 
+static void gs101_test_rate_soll(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_rate_soll(0, 90, false), 90);
+	KUNIT_EXPECT_EQ(test, gs101_rate_soll(0, 90, true), 60);
+	KUNIT_EXPECT_EQ(test, gs101_rate_soll(0, 60, true), 60);
+	KUNIT_EXPECT_EQ(test, gs101_rate_soll(0, 60, false), 60);
+	/* von Hand festgelegt gilt immer (Diagnose) */
+	KUNIT_EXPECT_EQ(test, gs101_rate_soll(90, 60, true), 90);
+}
+
+static void gs101_test_video_takt(struct kunit *test)
+{
+	unsigned int n = 0, i;
+
+	/* 24 Bilder/s am 90-Hz-Raster: 33 und 44 ms im Wechsel */
+	for (i = 1; i < GS101_VIDEO_BILDER; i++)
+		KUNIT_EXPECT_FALSE(test, gs101_video_takt(&n, i % 2 ? 33333 : 44444));
+	KUNIT_EXPECT_TRUE(test, gs101_video_takt(&n, 33333));
+	/* ausgelassenes Bild und Pause ändern nichts */
+	KUNIT_EXPECT_TRUE(test, gs101_video_takt(&n, 83333));
+	KUNIT_EXPECT_TRUE(test, gs101_video_takt(&n, 33333));
+	/* Bedienung: das erste schnelle Bild beendet es, auch am 60-Hz-Raster */
+	KUNIT_EXPECT_FALSE(test, gs101_video_takt(&n, 16667));
+	KUNIT_EXPECT_EQ(test, n, 0);
+	KUNIT_EXPECT_FALSE(test, gs101_video_takt(&n, 33333));
+	/* nur seltene Bilder (Uhr, Cursor): nie */
+	n = 0;
+	for (i = 0; i < 200; i++)
+		KUNIT_EXPECT_FALSE(test, gs101_video_takt(&n, 500000));
+}
+
 static const struct gs101_layout gs101_full = {
 	.fb_width = 1080, .fb_height = 2400, .pitch = 4320, .cpp = 4,
 	.src_w = 1080, .src_h = 2400, .mode_w = 1080, .mode_h = 2400,
@@ -527,6 +558,8 @@ static struct kunit_case gs101_hw_cases[] = {
 	KUNIT_CASE(gs101_test_mode_seamless),
 	KUNIT_CASE(gs101_test_rate_act),
 	KUNIT_CASE(gs101_test_idle),
+	KUNIT_CASE(gs101_test_rate_soll),
+	KUNIT_CASE(gs101_test_video_takt),
 	KUNIT_CASE(gs101_test_decon_stop_state),
 	KUNIT_CASE(gs101_test_decon_decisions),
 	KUNIT_CASE(gs101_test_pd_decisions),

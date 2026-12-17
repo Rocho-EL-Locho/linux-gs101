@@ -98,6 +98,19 @@ static int gs101_idle_min_dbv = S6E3FC3_IDLE_MIN_DBV;
 module_param_named(idle_min_dbv, gs101_idle_min_dbv, int, 0644);
 MODULE_PARM_DESC(idle_min_dbv, "Leerlauf-Absenkung nur über dieser Panel-Helligkeit (DBV, Vorgabe 146 = Androids untere Zone 11/255; darunter bleibt es bei 90 Hz)");
 
+/*
+ * Deckel für den Energiesparmodus: höchstens 60 Hz, auch wenn die Oberfläche
+ * den 90-Hz-Modus eingestellt hat. Wirkt ab dem nächsten Bild; anders als
+ * nur_60hz bleibt die Modusliste, wie sie ist.
+ */
+static bool gs101_hoechstens_60hz;
+module_param_named(hoechstens_60hz, gs101_hoechstens_60hz, bool, 0644);
+MODULE_PARM_DESC(hoechstens_60hz, "Energiesparmodus: Panel höchstens 60 Hz, zur Laufzeit umschaltbar");
+
+static bool gs101_video_60hz = true;
+module_param_named(video_60hz, gs101_video_60hz, bool, 0644);
+MODULE_PARM_DESC(video_60hz, "Bei Videos mit höchstens 30 Bildern/s geht das Panel auf 60 Hz wie unter Android (0 = aus)");
+
 /* kürzeste Wartezeit: nicht in das gerade ausgelöste Bild hinein absenken */
 #define GS101_IDLE_MIN_MS	100
 
@@ -194,6 +207,10 @@ struct gs101_dsim {
 	unsigned int idle_auf;		/* vor dem nächsten Bild wieder auf 90 Hz */
 	unsigned int idle_dunkel;	/* nicht abgesenkt: untere Helligkeitszone */
 	unsigned int idle_fehler;	/* Befehl zum Absenken gescheitert */
+	/* Videotakt (gs101_video_takt) */
+	ktime_t bild_zeit;		/* Zeitpunkt des letzten Flushs */
+	unsigned int video_bilder;	/* langsame Bilder in Folge */
+	unsigned int video_ab;		/* bei laufendem Video auf 60 Hz abgesenkt */
 	struct dentry *hz_file;
 	struct dentry *ulps_file;
 	unsigned int ulps_ok, ulps_fehler;
@@ -1221,7 +1238,8 @@ static int gs101_dsim_set_rate(struct gs101_dsim *dsim, unsigned int hz)
  */
 static int gs101_dsim_apply_rate(struct gs101_dsim *dsim)
 {
-	unsigned int soll = dsim->hz_fest ?: dsim->hz_modus;
+	unsigned int soll = gs101_rate_soll(dsim->hz_fest, dsim->hz_modus,
+					    READ_ONCE(gs101_hoechstens_60hz));
 	unsigned int p_soll = 0, p_sent = 0, hz, ziel, act;
 	int ret = 0, ret2 = 0;
 
@@ -1270,7 +1288,8 @@ static void gs101_dsim_enable_rate(struct gs101_dsim *dsim, unsigned int hz)
 		dsim->hz_modus = hz;
 		dsim->modus_voll++;
 	}
-	soll = dsim->hz_fest ?: dsim->hz_modus;
+	soll = gs101_rate_soll(dsim->hz_fest, dsim->hz_modus,
+			       READ_ONCE(gs101_hoechstens_60hz));
 	s6e3fc3_note_refresh(dsim->panel, soll);
 	scoped_guard(mutex, &dsim->cmd_lock)
 		dsim->hz_soll = soll;
@@ -1294,6 +1313,33 @@ static unsigned long gs101_dsim_idle_delay(void)
 }
 
 /*
+ * Läuft ein Video mit höchstens 30 Bildern/s, steht oder geht das Panel auf
+ * 60 Hz – auf demselben Weg wie die Leerlauf-Absenkung (eingestellt bleibt
+ * 90, untere Helligkeitszone ausgenommen). true: nicht wieder anheben.
+ */
+static bool gs101_dsim_video(struct gs101_dsim *dsim)
+{
+	unsigned int p_soll = 0, p_sent = 0;
+	ktime_t jetzt = ktime_get();
+	s64 abstand = ktime_us_delta(jetzt, dsim->bild_zeit);
+	bool dunkel;
+
+	dsim->bild_zeit = jetzt;
+	if (!READ_ONCE(gs101_video_60hz) || READ_ONCE(gs101_hoechstens_60hz) ||
+	    !gs101_idle_wanted(true, dsim->hz_modus, dsim->hz_fest)) {
+		dsim->video_bilder = 0;
+		return false;
+	}
+	if (!gs101_video_takt(&dsim->video_bilder, abstand))
+		return false;
+	if (s6e3fc3_idle_lower(dsim->panel, READ_ONCE(gs101_idle_min_dbv), &dunkel) > 0)
+		dsim->video_ab++;
+	/* nur wenn es wirklich abgesenkt ist, sonst den üblichen Weg gehen */
+	return !s6e3fc3_get_refresh(dsim->panel, &p_soll, &p_sent) &&
+	       p_soll == GS101_HZ_90 && p_sent == GS101_HZ_60;
+}
+
+/*
  * Flush des DECON, vor decon_reg_start (Androids decon_atomic_flush →
  * decon_seamless_mode_set): Bildrate des Modus @hz herstellen und den
  * Zeitgeber der Leerlauf-Absenkung auf „jetzt + idle_delay_ms“ stellen.
@@ -1314,7 +1360,8 @@ struct gs101_dsim *gs101_dsim_flush_begin(struct drm_crtc *crtc, unsigned int hz
 		dsim->hz_modus = hz;
 		dsim->modus_nahtlos++;
 	}
-	gs101_dsim_apply_rate(dsim);
+	if (!gs101_dsim_video(dsim))
+		gs101_dsim_apply_rate(dsim);
 	dsim->last_flush = jiffies;
 	if (gs101_idle_wanted(READ_ONCE(gs101_panel_idle), dsim->hz_modus, dsim->hz_fest))
 		mod_delayed_work(system_dfl_wq, &dsim->idle_work, gs101_dsim_idle_delay());
@@ -1395,8 +1442,9 @@ static int gs101_dsim_switch_rate(struct gs101_dsim *dsim, unsigned int hz)
 	gs101_hiber_block_exit(hiber);
 	scoped_guard(mutex, &dsim->hz_lock) {
 		dsim->hz_fest = hz;
-		soll = dsim->hz_fest ?: dsim->hz_modus;
 		ret = gs101_dsim_apply_rate(dsim);
+		scoped_guard(mutex, &dsim->cmd_lock)
+			soll = dsim->hz_soll;
 	}
 	gs101_hiber_unblock_enter(hiber);
 	if (!ret)
@@ -1453,11 +1501,12 @@ static ssize_t gs101_dsim_hz_read(struct file *file, char __user *ubuf, size_t l
 
 	gs101_dsim_rates(dsim, &soll, &panel_soll, &panel, &hz);
 	n = scnprintf(buf, sizeof(buf),
-		      "eingestellt %u, Panel %u, DSIM %u Hz (Modus %u, von Hand %u, nur_60hz %d, Wechsel %u, Fehler %u, Leerlauf ab %u/auf %u)\n",
+		      "eingestellt %u, Panel %u, DSIM %u Hz (Modus %u, von Hand %u, nur_60hz %d, höchstens 60 %d, Wechsel %u, Fehler %u, Leerlauf ab %u/auf %u, Video ab %u)\n",
 		      soll, panel, hz, READ_ONCE(dsim->hz_modus), READ_ONCE(dsim->hz_fest),
-		      READ_ONCE(gs101_nur_60hz), READ_ONCE(dsim->hz_wechsel),
+		      READ_ONCE(gs101_nur_60hz), READ_ONCE(gs101_hoechstens_60hz),
+		      READ_ONCE(dsim->hz_wechsel),
 		      READ_ONCE(dsim->hz_fehler), READ_ONCE(dsim->idle_ab),
-		      READ_ONCE(dsim->idle_auf));
+		      READ_ONCE(dsim->idle_auf), READ_ONCE(dsim->video_ab));
 	return simple_read_from_buffer(ubuf, len, ppos, buf, n);
 }
 

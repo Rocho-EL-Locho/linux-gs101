@@ -145,6 +145,34 @@ bool gs101_idle_wanted(bool panel_idle, unsigned int modus_hz, unsigned int fest
 }
 
 /*
+ * Einzustellende Bildrate: von Hand festgelegt, sonst die des Modus, mit dem
+ * Deckel (Energiesparmodus, Androids PRIORITY_LOW_POWER_MODE) höchstens 60.
+ */
+unsigned int gs101_rate_soll(unsigned int fest_hz, unsigned int modus_hz, bool deckel)
+{
+	if (fest_hz)
+		return fest_hz;
+	return deckel && modus_hz > 60 ? 60 : modus_hz;
+}
+
+/*
+ * Spielt gerade ein Video mit höchstens 30 Bildern/s? SurfaceFlinger wählt
+ * dafür je Inhalt 60 Hz (24, 25 und 30 passen dort so gut wie bei 90). Hier
+ * zählt der Abstand der Bilder @abstand_us: nach GS101_VIDEO_BILDER
+ * langsamen in Folge ja, ein schnelles Bild (Bedienung, Animation) beendet
+ * es sofort. @bilder merkt sich der Aufrufer.
+ */
+bool gs101_video_takt(unsigned int *bilder, s64 abstand_us)
+{
+	if (abstand_us < GS101_VIDEO_MIN_US)
+		*bilder = 0;
+	else if (abstand_us <= GS101_VIDEO_MAX_US && *bilder < GS101_VIDEO_BILDER)
+		(*bilder)++;
+
+	return *bilder >= GS101_VIDEO_BILDER;
+}
+
+/*
  * Zustand nach Display aus (CAL decon_reg_stop): erst per-frame stoppen,
  * scheitert das, sofort. Zurückgesetzt wird nur nach einem gelungenen
  * Stopp. @perframe, @instant, @reset sind die Ergebnisse der Abläufe;

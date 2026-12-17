@@ -150,6 +150,14 @@ unsigned int gs101_rate_act(unsigned int soll, unsigned int panel_soll,
 unsigned int gs101_rate_dsim_after_panel(unsigned int soll, int panel_ret);
 bool gs101_idle_wanted(bool panel_idle, unsigned int modus_hz, unsigned int fest_hz);
 
+/* Videotakt: so viele langsame Bilder in Folge, bis das Panel auf 60 Hz geht */
+#define GS101_VIDEO_BILDER	60
+#define GS101_VIDEO_MIN_US	28000	/* kürzer: Bedienung oder mehr als 30 Bilder/s */
+#define GS101_VIDEO_MAX_US	60000	/* länger: Pause, zählt nicht */
+
+unsigned int gs101_rate_soll(unsigned int fest_hz, unsigned int modus_hz, bool deckel);
+bool gs101_video_takt(unsigned int *bilder, s64 abstand_us);
+
 enum gs101_frame_cls gs101_frame_cls(u32 us);
 void gs101_frame_stat(u32 *us, unsigned int n, struct gs101_frame_stat *st);
 u32 gs101_rdma_size(u32 width, u32 height);

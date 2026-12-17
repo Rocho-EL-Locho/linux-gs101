@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Samsung S6E3FC3 (AMOLED, MIPI DSI Command-Mode mit DSC) im Pixel 6.
+ * Befehlsfolgen nach Android kernel/google-modules/display
+ * (panel/panel-samsung-s6e3fc3.c, panel/panel-samsung-drv.c), ohne
+ * Prototyp-/EVT-Befehle und ohne LHBM (Spec 4.3).
+ *
+ * Übernahme: Der Bootloader hat das Panel eingeschaltet. Der Treiber hält
+ * VCI/VDDI ab dem Probe und überspringt beim ersten Einschalten die
+ * Einschaltfolge (Spec 4.4).
+ *
+ * Lokal für das Pixel 6, nicht für upstream.
+ */
+#include <linux/backlight.h>
+#include <linux/debugfs.h>
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/regulator/consumer.h>
+#include <linux/seq_file.h>
+
+#include <drm/display/drm_dsc.h>
+#include <drm/drm_mipi_dsi.h>
+#include <drm/drm_modes.h>
+#include <drm/drm_panel.h>
+#include <drm/drm_probe_helper.h>
+#include <video/mipi_display.h>
+
+#define S6E3FC3_BL_MAX		2047	/* Normalbereich; HBM (bis 4095) gesperrt */
+#define S6E3FC3_BL_MIN		4
+#define S6E3FC3_BL_DEFAULT	1023
+
+struct s6e3fc3 {
+	struct drm_panel panel;
+	struct mipi_dsi_device *dsi;
+	struct regulator *vci;
+	struct regulator *vddi;
+	struct gpio_desc *reset;
+	struct backlight_device *bl;
+	struct mutex lock;	/* powered, on, adopted und DSI-Folgen */
+	bool powered;		/* Referenzen auf VCI/VDDI gehalten */
+	bool on;		/* Panel zeigt Bild: Befehle wie Helligkeit erlaubt */
+	bool adopted;		/* vom Bootloader eingeschaltet übernommen */
+	int bl_sent;		/* zuletzt gesendete Helligkeit, -1 = unbekannt */
+	u8 id[3];		/* zuletzt gelesene Panel-ID */
+	u8 power_mode;		/* zuletzt gelesener Power-Mode */
+	const char *state_when;	/* wann gelesen („Übernahme“, „an“, „aus“) */
+};
+
+static const struct drm_display_mode s6e3fc3_mode = {
+	.clock = 168498,
+	.hdisplay = 1080,
+	.hsync_start = 1080 + 32,
+	.hsync_end = 1080 + 32 + 12,
+	.htotal = 1080 + 32 + 12 + 26,
+	.vdisplay = 2400,
+	.vsync_start = 2400 + 12,
+	.vsync_end = 2400 + 12 + 4,
+	.vtotal = 2400 + 12 + 4 + 26,
+	.width_mm = 67,
+	.height_mm = 148,
+	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+};
+
+/*
+ * PPS_SETTING aus dem Android-Treiber, unverändert (Rest 0). Muss zu den
+ * DSC-Registern passen, die der Bootloader im DECON gesetzt hat (Dump:
+ * DECON_SUB 0x20–0x74).
+ */
+static const union {
+	u8 raw[128];
+	struct drm_dsc_picture_parameter_set pps;
+} s6e3fc3_pps = { .raw = {
+	0x11, 0x00, 0x00, 0x89, 0x30, 0x80, 0x09, 0x60,
+	0x04, 0x38, 0x00, 0x30, 0x02, 0x1C, 0x02, 0x1C,
+	0x02, 0x00, 0x02, 0x0E, 0x00, 0x20, 0x04, 0xA6,
+	0x00, 0x07, 0x00, 0x0C, 0x02, 0x0B, 0x02, 0x1F,
+	0x18, 0x00, 0x10, 0xF0, 0x03, 0x0C, 0x20, 0x00,
+	0x06, 0x0B, 0x0B, 0x33, 0x0E, 0x1C, 0x2A, 0x38,
+	0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7B,
+	0x7D, 0x7E, 0x01, 0x02, 0x01, 0x00, 0x09, 0x40,
+	0x09, 0xBE, 0x19, 0xFC, 0x19, 0xFA, 0x19, 0xF8,
+	0x1A, 0x38, 0x1A, 0x78, 0x1A, 0xB6, 0x2A, 0xF6,
+	0x2B, 0x34, 0x2B, 0x74, 0x3B, 0x74, 0x6B, 0xF4,
+} };
+static_assert(sizeof(struct drm_dsc_picture_parameter_set) == 128);
+
+static inline struct s6e3fc3 *to_s6e3fc3(struct drm_panel *panel)
+{
+	return container_of(panel, struct s6e3fc3, panel);
+}
+
+/* gespeicherter Nutzerwert (auch wenn das Backlight gerade „aus“ ist) */
+static u16 s6e3fc3_user_level(struct s6e3fc3 *ctx)
+{
+	return clamp(ctx->bl->props.brightness, S6E3FC3_BL_MIN, S6E3FC3_BL_MAX);
+}
+
+/* wie exynos_panel_reset(): high 5 ms, low 5 ms, high 10 ms (reset-gpios aktiv low) */
+static void s6e3fc3_reset(struct s6e3fc3 *ctx)
+{
+	gpiod_set_value_cansleep(ctx->reset, 0);
+	usleep_range(5000, 6000);
+	gpiod_set_value_cansleep(ctx->reset, 1);
+	usleep_range(5000, 6000);
+	gpiod_set_value_cansleep(ctx->reset, 0);
+	usleep_range(10000, 11000);
+}
+
+/* Panel-ID und Power-Mode ins Log (Diagnose, Spec 4.3) */
+static void s6e3fc3_log_state(struct s6e3fc3 *ctx, const char *when)
+{
+	u8 id[3] = { };
+	u8 mode = 0;
+	ssize_t r1;
+	int r2;
+
+	r1 = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_DISPLAY_ID, id, sizeof(id));
+	r2 = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
+	memcpy(ctx->id, id, sizeof(ctx->id));
+	ctx->power_mode = mode;
+	ctx->state_when = when;
+	dev_info(&ctx->dsi->dev, "%s: ID %02x %02x %02x (%zd), Power-Mode 0x%02x (%d)\n",
+		 when, id[0], id[1], id[2], r1, mode, r2);
+}
+
+/* Einschaltfolge nach s6e3fc3_init_cmds + s6e3fc3_enable (Android) */
+static int s6e3fc3_init(struct s6e3fc3 *ctx)
+{
+	struct mipi_dsi_multi_context dsi = { .dsi = ctx->dsi };
+	u16 level = s6e3fc3_user_level(ctx);
+
+	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi);
+	mipi_dsi_msleep(&dsi, 120);
+	mipi_dsi_dcs_write_seq_multi(&dsi, MIPI_DCS_SET_COLUMN_ADDRESS,
+				     0x00, 0x00, 0x04, 0x37);
+	mipi_dsi_dcs_write_seq_multi(&dsi, MIPI_DCS_SET_PAGE_ADDRESS,
+				     0x00, 0x00, 0x09, 0x5f);
+	/* FQ CON (Testschlüssel F0) */
+	mipi_dsi_dcs_write_seq_multi(&dsi, 0xf0, 0x5a, 0x5a);
+	mipi_dsi_dcs_write_seq_multi(&dsi, 0xb0, 0x27, 0xf2);
+	mipi_dsi_dcs_write_seq_multi(&dsi, 0xf2, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi, 0xf7, 0x0f);
+	mipi_dsi_dcs_write_seq_multi(&dsi, 0xf0, 0xa5, 0xa5);
+	/* 60 Hz (s6e3fc3_change_frequency) */
+	mipi_dsi_dcs_write_seq_multi(&dsi, 0xf0, 0x5a, 0x5a);
+	mipi_dsi_dcs_write_seq_multi(&dsi, 0x60, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi, 0xf7, 0x0f);
+	mipi_dsi_dcs_write_seq_multi(&dsi, 0xf0, 0xa5, 0xa5);
+	/* DSC */
+	mipi_dsi_compression_mode_multi(&dsi, true);
+	mipi_dsi_picture_parameter_set_multi(&dsi, &s6e3fc3_pps.pps);
+	mipi_dsi_dcs_write_seq_multi(&dsi, 0xc2, 0x14);	/* PPS_MIC_OFF */
+	mipi_dsi_dcs_write_seq_multi(&dsi, 0x9d, 0x01);	/* PPS_DSC_EN */
+	/* Helligkeit (BCTRL), dann Bild an */
+	mipi_dsi_dcs_write_seq_multi(&dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+					 level >> 8, level & 0xff);
+	mipi_dsi_dcs_set_display_on_multi(&dsi);
+	if (dsi.accum_err)
+		return dsi.accum_err;
+	ctx->bl_sent = level;
+	s6e3fc3_log_state(ctx, "an");
+
+	/*
+	 * TE zuletzt: Sobald TE läuft, sperrt der DSIM Befehle bis zur ersten
+	 * Bildübertragung (gemessen 2026-10-13 mit te-watch.py, LINK_STATUS1
+	 * Bit 25). Das erste Bild kommt erst nach dem Panel-Einschalten (DRM
+	 * schreibt danach die Ebene) – jeder weitere Befehl hier hinge.
+	 */
+	mipi_dsi_dcs_set_tear_on_multi(&dsi, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
+	return dsi.accum_err;
+}
+
+static int s6e3fc3_prepare(struct drm_panel *panel)
+{
+	struct s6e3fc3 *ctx = to_s6e3fc3(panel);
+	int ret;
+
+	guard(mutex)(&ctx->lock);
+	if (ctx->powered)
+		return 0;
+	ret = regulator_enable(ctx->vddi);
+	if (ret)
+		return ret;
+	ret = regulator_enable(ctx->vci);
+	if (ret) {
+		regulator_disable(ctx->vddi);
+		return ret;
+	}
+	ctx->powered = true;
+	/*
+	 * Nur Versorgung. Den Reset macht enable, wenn der DSIM die Lanes auf
+	 * LP-11 hält (Android s6e3fc3_enable → exynos_panel_reset). Ab 5b ist
+	 * der DSIM hier noch gestoppt.
+	 */
+	usleep_range(10000, 11000);
+	return 0;
+}
+
+static int s6e3fc3_enable(struct drm_panel *panel)
+{
+	struct s6e3fc3 *ctx = to_s6e3fc3(panel);
+	int ret;
+
+	mutex_lock(&ctx->lock);
+	if (!ctx->powered) {
+		mutex_unlock(&ctx->lock);
+		dev_err(&ctx->dsi->dev, "Einschalten ohne Versorgung (prepare fehlte)\n");
+		return -EINVAL;
+	}
+	if (ctx->adopted) {
+		struct mipi_dsi_multi_context dsi = { .dsi = ctx->dsi };
+		u16 level = s6e3fc3_user_level(ctx);
+
+		/* Panel läuft schon (Bootloader): nur die Helligkeitssteuerung übernehmen */
+		mipi_dsi_dcs_write_seq_multi(&dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
+		mipi_dsi_dcs_write_var_seq_multi(&dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+						 level >> 8, level & 0xff);
+		ret = dsi.accum_err;
+		if (!ret)
+			ctx->bl_sent = level;
+		ctx->adopted = false;
+		/* Bilder liefen bis eben (Bootloader): Lesen ist hier sicher */
+		s6e3fc3_log_state(ctx, "an");
+	} else {
+		s6e3fc3_reset(ctx);
+		ret = s6e3fc3_init(ctx);
+	}
+	ctx->on = !ret;
+	mutex_unlock(&ctx->lock);
+
+	if (ret)
+		dev_err(&ctx->dsi->dev, "Einschalten fehlgeschlagen: %d\n", ret);
+	return ret;
+}
+
+static int s6e3fc3_disable(struct drm_panel *panel)
+{
+	struct s6e3fc3 *ctx = to_s6e3fc3(panel);
+	struct mipi_dsi_multi_context dsi = { .dsi = ctx->dsi };
+
+	mutex_lock(&ctx->lock);
+	if (!ctx->on) {
+		mutex_unlock(&ctx->lock);
+		return 0;
+	}
+	ctx->on = false;
+	mipi_dsi_dcs_set_display_off_multi(&dsi);
+	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi);
+	mutex_unlock(&ctx->lock);
+
+	/* Sleep-In braucht 120 ms, bevor die Versorgung fallen darf – auch nach Fehlern */
+	msleep(120);
+	if (dsi.accum_err)
+		dev_err(&ctx->dsi->dev,
+			"Ausschalten per DSI fehlgeschlagen: %d (Versorgung wird trotzdem abgeschaltet)\n",
+			dsi.accum_err);
+	scoped_guard(mutex, &ctx->lock)
+		s6e3fc3_log_state(ctx, "aus");
+	return 0;
+}
+
+static int s6e3fc3_unprepare(struct drm_panel *panel)
+{
+	struct s6e3fc3 *ctx = to_s6e3fc3(panel);
+
+	guard(mutex)(&ctx->lock);
+	if (!ctx->powered)
+		return 0;
+	gpiod_set_value_cansleep(ctx->reset, 1);
+	regulator_disable(ctx->vci);
+	regulator_disable(ctx->vddi);
+	ctx->powered = false;
+	ctx->adopted = false;
+	return 0;
+}
+
+static int s6e3fc3_status_show(struct seq_file *s, void *data)
+{
+	struct s6e3fc3 *ctx = s->private;
+
+	guard(mutex)(&ctx->lock);
+	seq_printf(s, "Zustand     %s\n", ctx->adopted ? "übernommen" :
+		   ctx->on ? "an" : ctx->powered ? "versorgt" : "aus");
+	seq_printf(s, "ID          %02x %02x %02x\n", ctx->id[0], ctx->id[1], ctx->id[2]);
+	seq_printf(s, "Power-Mode  0x%02x (%s)\n", ctx->power_mode,
+		   ctx->state_when ?: "-");
+	seq_printf(s, "Helligkeit  %d gesendet, %d eingestellt\n", ctx->bl_sent,
+		   ctx->bl->props.brightness);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(s6e3fc3_status);
+
+/* liegt unter /sys/kernel/debug/dri/<n>/DSI-1/panel/ (Panel-Bridge) */
+static void s6e3fc3_debugfs_init(struct drm_panel *panel, struct dentry *root)
+{
+	debugfs_create_file("status", 0444, root, to_s6e3fc3(panel),
+			    &s6e3fc3_status_fops);
+}
+
+static int s6e3fc3_get_modes(struct drm_panel *panel,
+			     struct drm_connector *connector)
+{
+	return drm_connector_helper_get_modes_fixed(connector, &s6e3fc3_mode);
+}
+
+static const struct drm_panel_funcs s6e3fc3_panel_funcs = {
+	.prepare = s6e3fc3_prepare,
+	.enable = s6e3fc3_enable,
+	.disable = s6e3fc3_disable,
+	.unprepare = s6e3fc3_unprepare,
+	.get_modes = s6e3fc3_get_modes,
+	.debugfs_init = s6e3fc3_debugfs_init,
+};
+
+static int s6e3fc3_bl_update_status(struct backlight_device *bl)
+{
+	struct s6e3fc3 *ctx = bl_get_data(bl);
+	/* Werte < 4 als 4 (Spec 5a 4.3) – auch 0: das Panel kennt kein „aus“ per 0x51 */
+	int level = max(backlight_get_brightness(bl), S6E3FC3_BL_MIN);
+	int ret;
+
+	guard(mutex)(&ctx->lock);
+	if (!ctx->on)
+		return 0;	/* gemerkt, wird beim Einschalten gesetzt */
+	/*
+	 * Gleichen Wert nicht erneut senden: drm_panel_enable() ruft direkt
+	 * nach dem Einschalten backlight_enable() – da ist TE schon an, aber
+	 * noch kein Bild übertragen, und der DSIM sperrt Befehle.
+	 */
+	if (level == ctx->bl_sent)
+		return 0;
+	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, level);
+	ctx->bl_sent = ret ? -1 : level;
+	return ret;
+}
+
+static const struct backlight_ops s6e3fc3_bl_ops = {
+	.update_status = s6e3fc3_bl_update_status,
+};
+
+static int s6e3fc3_probe(struct mipi_dsi_device *dsi)
+{
+	const struct backlight_properties props = {
+		.type = BACKLIGHT_RAW,
+		.max_brightness = S6E3FC3_BL_MAX,
+		.brightness = S6E3FC3_BL_DEFAULT,
+	};
+	struct device *dev = &dsi->dev;
+	struct s6e3fc3 *ctx;
+	int ret;
+
+	ctx = devm_drm_panel_alloc(dev, struct s6e3fc3, panel,
+				   &s6e3fc3_panel_funcs, DRM_MODE_CONNECTOR_DSI);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+	ctx->dsi = dsi;
+	mipi_dsi_set_drvdata(dsi, ctx);
+	ret = devm_mutex_init(dev, &ctx->lock);
+	if (ret)
+		return ret;
+
+	ctx->vci = devm_regulator_get(dev, "vci");
+	if (IS_ERR(ctx->vci))
+		return dev_err_probe(dev, PTR_ERR(ctx->vci), "vci fehlt\n");
+	ctx->vddi = devm_regulator_get(dev, "vddi");
+	if (IS_ERR(ctx->vddi))
+		return dev_err_probe(dev, PTR_ERR(ctx->vddi), "vddi fehlt\n");
+
+	/* logisch 0 = nicht im Reset = Pin high, wie vom Bootloader gesetzt */
+	ctx->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(ctx->reset))
+		return dev_err_probe(dev, PTR_ERR(ctx->reset), "reset-gpios fehlt\n");
+
+	/*
+	 * Übernahme: Referenzen jetzt nehmen – bevor gs101-drm simpledrm
+	 * verdrängt, das als letzter Nutzer sonst VCI abschalten würde. Erst
+	 * nach dem Holen der Reset-GPIO: Ein Defer danach ließe VCI sonst kurz
+	 * fallen.
+	 */
+	ret = regulator_enable(ctx->vddi);
+	if (ret)
+		return ret;
+	ret = regulator_enable(ctx->vci);
+	if (ret)
+		goto err_vddi;
+	ctx->powered = true;
+	ctx->on = true;
+	ctx->adopted = true;
+	ctx->bl_sent = -1;
+
+	ctx->bl = devm_backlight_device_register(dev, "s6e3fc3", dev, ctx,
+						 &s6e3fc3_bl_ops, &props);
+	if (IS_ERR(ctx->bl)) {
+		ret = dev_err_probe(dev, PTR_ERR(ctx->bl), "Backlight\n");
+		goto err_vci;
+	}
+	/*
+	 * Bewusst NICHT ctx->panel.backlight setzen: drm_panel_enable() riefe
+	 * sonst backlight_enable() im Commit-Ablauf, also vor dem ersten Bild.
+	 * Hält gleichzeitig ein Helligkeitswechsel (sysfs, Phosh beim Aufwecken)
+	 * ctx->lock und wartet auf die DSI-Sperre bis zum ersten Bild, blockieren
+	 * sich beide bis zum Zeitlimit – das Panel zeigt so lange seinen leeren
+	 * Bildspeicher (Streifen, 2026-10-13 r17). Die Helligkeit setzen
+	 * s6e3fc3_init() bzw. der Übernahme-Zweig in s6e3fc3_enable() selbst.
+	 */
+	ctx->panel.prepare_prev_first = true;
+
+	dsi->lanes = 4;
+	dsi->format = MIPI_DSI_FMT_RGB888;
+	dsi->mode_flags = MIPI_DSI_CLOCK_NON_CONTINUOUS;
+
+	drm_panel_add(&ctx->panel);
+	ret = mipi_dsi_attach(dsi);
+	if (ret) {
+		drm_panel_remove(&ctx->panel);
+		dev_err_probe(dev, ret, "Anmelden am DSI-Host fehlgeschlagen\n");
+		goto err_vci;
+	}
+
+	scoped_guard(mutex, &ctx->lock)
+		s6e3fc3_log_state(ctx, "Übernahme");
+	return 0;
+
+err_vci:
+	regulator_disable(ctx->vci);
+err_vddi:
+	regulator_disable(ctx->vddi);
+	return ret;
+}
+
+static const struct of_device_id s6e3fc3_of_match[] = {
+	{ .compatible = "samsung,s6e3fc3" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, s6e3fc3_of_match);
+
+static struct mipi_dsi_driver s6e3fc3_driver = {
+	.probe = s6e3fc3_probe,
+	.driver = {
+		.name = "panel-samsung-s6e3fc3",
+		.of_match_table = s6e3fc3_of_match,
+		.suppress_bind_attrs = true,
+	},
+};
+
+static int __init s6e3fc3_driver_init(void)
+{
+	return mipi_dsi_driver_register(&s6e3fc3_driver);
+}
+/* Kein module_exit: Entladen ließe das Panel ohne Treiber zurück (Spec 4.5). */
+module_init(s6e3fc3_driver_init);
+
+MODULE_DESCRIPTION("Samsung S6E3FC3 (Pixel 6)");
+MODULE_LICENSE("GPL");

@@ -160,7 +160,8 @@ struct s3c24xx_uart_port {
 	void __iomem			*rts_bank;	/* Pin-Bank von TX/RTS, sonst NULL */
 	unsigned int			rts_tx_pin, rts_rts_pin;
 	u32				rts_con;	/* CON vor dem Umschalten */
-	bool				rts_aktiv;	/* Pins gerade als Ausgang (SICD) */
+	bool				rts_aktiv;	/* Pins gerade als Ausgang (SICD/Schlaf) */
+	bool				rts_schlaf;	/* Systemschlaf hält die Pins, SICD lässt sie */
 };
 
 static void s3c24xx_serial_tx_chars(struct s3c24xx_uart_port *ourport);
@@ -2132,7 +2133,7 @@ static int gs101_rts_sicd_notifier(struct notifier_block *nb, unsigned long erei
 		struct s3c24xx_uart_port *ourport = &s3c24xx_serial_ports[i];
 		struct uart_port *port = &ourport->port;
 
-		if (!ourport->rts_bank)
+		if (!ourport->rts_bank || ourport->rts_schlaf)
 			continue;
 		/* Android: geschlossene Schnittstelle (pm_state OFF) nicht anfassen */
 		if (ereignis == EXYNOS_SICD_ENTER) {
@@ -2213,12 +2214,63 @@ static void s3c24xx_serial_remove(struct platform_device *dev)
 
 /* UART power management code */
 #ifdef CONFIG_PM_SLEEP
+/*
+ * Lokal (Pixel 6, C.3): RTS im Systemschlaf wie Androids
+ * exynos_serial_suspend()/_resume(): TX und RTS vor dem Anhalten des Ports auf
+ * 1 halten, 200 µs warten und die RX-FIFO leerlaufen lassen; erst nach dem
+ * Wiederanlauf zurück. Sonst treibt der stehende UART-Block die Leitungen und
+ * der Bluetooth-Chip kann in den Schlaf hinein senden. Geschlossene
+ * Schnittstelle (Bluetooth aus) nicht anfassen. Die s2idle-Schleife kann
+ * danach in SICD gehen, deren Notifier lässt die Pins mit rts_schlaf in Ruhe.
+ */
+static void gs101_rts_schlaf_ein(struct s3c24xx_uart_port *ourport)
+{
+	const struct s3c24xx_uart_info *info = ourport->info;
+	struct uart_port *port = &ourport->port;
+	unsigned long flags, ende;
+
+	if (!ourport->rts_bank || !port->state ||
+	    port->state->pm_state == UART_PM_STATE_OFF)
+		return;
+
+	local_irq_save(flags);
+	if (!ourport->rts_aktiv)
+		gs101_rts_sicd_ein(ourport);
+	ourport->rts_schlaf = true;
+	local_irq_restore(flags);
+
+	usleep_range(200, 300);
+	ende = jiffies + HZ;
+	while (rd_regl(port, S3C2410_UFSTAT) & (info->rx_fifomask | info->rx_fifofull)) {
+		if (time_after(jiffies, ende)) {
+			dev_warn(port->dev, "RX-FIFO vor dem Schlaf nicht leer\n");
+			break;
+		}
+		usleep_range(100, 200);
+	}
+}
+
+static void gs101_rts_schlaf_aus(struct s3c24xx_uart_port *ourport)
+{
+	unsigned long flags;
+
+	if (!ourport->rts_schlaf)
+		return;
+
+	local_irq_save(flags);
+	gs101_rts_sicd_aus(ourport);
+	ourport->rts_schlaf = false;
+	local_irq_restore(flags);
+}
+
 static int s3c24xx_serial_suspend(struct device *dev)
 {
 	struct uart_port *port = s3c24xx_dev_to_port(dev);
 
-	if (port)
+	if (port) {
+		gs101_rts_schlaf_ein(to_ourport(port));
 		uart_suspend_port(&s3c24xx_uart_drv, port);
+	}
 
 	return 0;
 }
@@ -2238,6 +2290,7 @@ static int s3c24xx_serial_resume(struct device *dev)
 		clk_disable_unprepare(ourport->clk);
 
 		uart_resume_port(&s3c24xx_uart_drv, port);
+		gs101_rts_schlaf_aus(ourport);
 	}
 
 	return 0;

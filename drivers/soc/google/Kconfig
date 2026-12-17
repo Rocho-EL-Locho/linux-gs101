@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Google gs101 (Pixel 6) – AoC + GSA-Shim (lokaler Port, nicht upstream)
+
+config SOC_GS101
+	def_bool y
+	help
+	  Immer an in diesem lokalen Baum (Pixel 6 / gs101), damit die
+	  AoC-Plattformauswahl (aoc-interface.h) greift.
+
+config WC_MBOX
+	tristate "Whitechapel (AoC) Mailbox"
+	depends on MAILBOX
+	help
+	  Mailbox-Treiber für die gs101-AoC-Mailboxen (google,mailbox-whitechapel).
+
+config GSA_AOC
+	tristate "GSA-Shim für den AoC (gs101)"
+	depends on TRUSTY_VIRTIO_IPC
+	help
+	  Schlanker GSA-Ersatz: liefert gsa_load_aoc_fw_image()/gsa_send_aoc_cmd()
+	  über die GSA-Mailbox und Trusty-IPC an hwmgr.aoc.
+
+config AOC_DRIVER
+	tristate "Google Whitechapel AoC"
+	depends on WC_MBOX && GSA_AOC
+	help
+	  Always-on-Compute-Subsystem des gs101 (Audio/Sensoren).
+
+config AOC_ALSA
+	tristate "AoC ALSA (Audio) für gs101"
+	depends on AOC_DRIVER && SND_SOC
+	help
+	  ASoC-Treiber für das AoC-Audio (Lautsprecher/Playback), Pixel 6.

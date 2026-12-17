@@ -1038,8 +1038,9 @@
 		compatible = "simple-bus";
 		#address-cells = <1>;
 		#size-cells = <1>;
-		/* zweiter Eintrag: Config-/MEM-Fenster von PCIe-Kanal 1 (Phase C.1, lokal) */
+		/* dahinter die Config-/MEM-Fenster von PCIe-Kanal 0 (Modem) und 1 (WLAN), lokal */
 		ranges = <0x0 0x0 0x0 0x40000000>,
+			 <0x40000000 0x0 0x40000000 0x1000000>,
 			 <0x60000000 0x0 0x60000000 0x1000000>;
 
 		efuse@10000000 {

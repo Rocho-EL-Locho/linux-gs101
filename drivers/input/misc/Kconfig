@@ -168,6 +168,22 @@ config INPUT_CS40L50_VIBRA
 	  To compile this driver as a module, choose M here: the
 	  module will be called cs40l50-vibra.
 
+config HAPTICS_CS40L2X
+	tristate "Cirrus Logic CS40L25A haptics (Google driver, Pixel 6)"
+	depends on I2C && SYSFS && NEW_LEDS && LEDS_CLASS
+	select REGMAP_I2C
+	select MFD_CORE
+	select INPUT_FF_MEMLESS
+	help
+	  Google's driver for the Cirrus Logic CS40L20/CS40L25/CS40L25A/
+	  CS40L25B boosted haptics driver with integrated DSP, as used in
+	  the Pixel 6 (local port, not for upstream). Besides the LED
+	  interface it registers a memless force-feedback input device
+	  "cs40l2x-haptics" for feedbackd (local addition).
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called haptics-cs40l2x.
+
 config INPUT_E3X0_BUTTON
 	tristate "NI Ettus Research USRP E3xx Button support."
 	default n

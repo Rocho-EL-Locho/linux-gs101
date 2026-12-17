@@ -14,6 +14,18 @@
 / {
 	model = "Oriole";
 	compatible = "google,gs101-oriole", "google,gs101";
+
+	/* Lokal (Pixel 6): Nennkapazität für den Fuel Gauge */
+	oriole_battery: battery {
+		compatible = "simple-battery";
+		charge-full-design-microamp-hours = <4524000>;
+	};
+};
+
+&hsi2c_12 {
+	fuel-gauge@36 {
+		monitored-battery = <&oriole_battery>;
+	};
 };
 
 &acpm_ipc {

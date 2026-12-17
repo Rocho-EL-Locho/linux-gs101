@@ -1429,6 +1429,54 @@ static const struct power_supply_desc max17042_no_current_sense_psy_desc = {
 	.num_properties	= ARRAY_SIZE(max17042_battery_props) - 2,
 };
 
+/*
+ * Lokal (Pixel 6): Kapazität aus "monitored-battery" übernehmen. Bootloader
+ * bzw. Android hinterlassen im MAX77759-Gauge rund 3000 mAh, der Akku hat
+ * ~4500 mAh; die Prozentanzeige fällt sonst ~1,5x zu schnell. Nur wenn der
+ * Chipwert >10 % abweicht (praktisch einmalig, die Register bleiben erhalten,
+ * solange der Akku angeschlossen ist). Init nach Maxim-m5-Schema:
+ * dQacc = DesignCap/32, dPacc = 44138/32; Ladestand neu aus VFSOC.
+ */
+static void max17042_apply_battery_capacity(struct max17042_chip *chip,
+					    struct device *dev)
+{
+	struct power_supply_battery_info *info;
+	struct regmap *map = chip->regmap;
+	unsigned int design, vfsoc, rep;
+	u64 raw;
+
+	if (power_supply_get_battery_info(chip->battery, &info) ||
+	    info->charge_full_design_uah <= 0)
+		return;
+
+	/* uAh -> Registereinheit (Umkehrung von CHARGE_FULL_DESIGN) */
+	raw = (u64)info->charge_full_design_uah * chip->r_sns *
+	      MAX17042_DEFAULT_TASK_PERIOD;
+	do_div(raw, MAX17042_CAPACITY_LSB);
+	do_div(raw, chip->task_period);
+	if (!raw || raw > U16_MAX)
+		return;
+
+	if (regmap_read(map, MAX17042_DesignCap, &design) ||
+	    regmap_read(map, MAX17042_VFSOC, &vfsoc))
+		return;
+	if (design * 10 >= raw * 9 && design * 10 <= raw * 11)
+		return;
+
+	rep = div_u64(raw * vfsoc, 100 * 256);
+	regmap_write(map, MAX17042_DesignCap, raw);
+	regmap_write(map, MAX17042_FullCAPNom, raw);
+	regmap_write(map, MAX17042_FullCAP, raw);
+	regmap_write(map, MAX17042_FullCAP0, raw);
+	regmap_write(map, MAX17042_dQacc, raw / 32);
+	regmap_write(map, MAX17042_dPacc, MAX17055_DPACC_FACTOR / 32);
+	regmap_write(map, MAX17042_RepCap, rep);
+	regmap_write(map, 0x0f /* MixCap */, rep);
+
+	dev_info(dev, "Kapazität %u -> %llu (Register), Ladestand aus VFSOC %u %%\n",
+		 design, raw, vfsoc / 256);
+}
+
 static int max17042_probe(struct i2c_client *client, struct device *dev, int irq,
 			  enum max170xx_chip_type chip_type)
 {
@@ -1508,6 +1556,8 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 	if (IS_ERR(chip->battery))
 		return dev_err_probe(dev, PTR_ERR(chip->battery),
 				     "failed: power supply register\n");
+
+	max17042_apply_battery_capacity(chip, dev);
 
 	/*
 	 * Some firmwares do not set FullSOCThr, Enable End-of-Charge Detection

@@ -20,11 +20,6 @@
 
 #define PD_ACTIVITY_TIMEOUT_MS				10000
 
-#define TCPC_VENDOR_ALERT				0x80
-#define TCPC_VENDOR_USBSW_CTRL				0x93
-#define TCPC_VENDOR_USBSW_CTRL_ENABLE_USB_DATA		0x9
-#define TCPC_VENDOR_USBSW_CTRL_DISABLE_USB_DATA		0
-
 #define TCPC_RECEIVE_BUFFER_COUNT_OFFSET		0
 #define TCPC_RECEIVE_BUFFER_FRAME_TYPE_OFFSET		1
 #define TCPC_RECEIVE_BUFFER_RX_BYTE_BUF_OFFSET		2
@@ -99,6 +94,7 @@ static void max_tcpci_init_regs(struct max_tcpci_chip *chip)
 		      TCPC_ALERT_EXTND | TCPC_ALERT_EXTENDED_STATUS |
 		      TCPC_ALERT_VBUS_DISCNCT | TCPC_ALERT_RX_BUF_OVF |
 		      TCPC_ALERT_FAULT);
+	alert_mask |= max_bc12_init_regs(chip);
 
 	ret = max_tcpci_write16(chip, TCPC_ALERT_MASK, alert_mask);
 	if (ret < 0) {
@@ -231,6 +227,8 @@ static int max_tcpci_set_vbus(struct tcpci *tcpci, struct tcpci_data *tdata, boo
 		return -EINVAL;
 	}
 
+	max_bc12_set_senke(chip, sink);
+
 	ret = get_vbus_regulator_handle(chip);
 	if (ret) {
 		/*
@@ -350,6 +348,9 @@ static irqreturn_t _max_tcpci_irq(struct max_tcpci_chip *chip, u16 status)
 			tcpm_port_error_recovery(chip->port);
 		}
 	}
+
+	if (status & TCPC_ALERT_VENDOR)
+		max_bc12_alert(chip);
 
 	if (status & TCPC_ALERT_EXTND) {
 		ret = max_tcpci_read8(chip, TCPC_ALERT_EXTENDED, &reg_status);
@@ -523,6 +524,10 @@ static int max_tcpci_probe(struct i2c_client *client)
 	chip->data.check_contaminant = max_tcpci_check_contaminant;
 	chip->data.cable_comm_capable = true;
 	chip->data.attempt_vconn_swap_discovery = max_tcpci_attempt_vconn_swap_discovery;
+
+	ret = max_bc12_probe(chip);
+	if (ret)
+		return dev_err_probe(&client->dev, ret, "BC1.2: Anlegen gescheitert\n");
 
 	max_tcpci_init_regs(chip);
 	chip->tcpci = tcpci_register_port(chip->dev, &chip->data);

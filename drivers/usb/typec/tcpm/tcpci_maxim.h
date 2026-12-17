@@ -7,6 +7,9 @@
 #ifndef TCPCI_MAXIM_H_
 #define TCPCI_MAXIM_H_
 
+#define TCPC_ALERT_VENDOR			BIT(15)
+#define TCPC_VENDOR_ALERT			0x80
+
 #define VENDOR_CC_STATUS2                       0x85
 #define CC1_VUFP_RD0P5                          BIT(1)
 #define CC2_VUFP_RD0P5                          BIT(5)
@@ -41,6 +44,12 @@
 #define ADCINSEL                                GENMASK(7, 5)
 #define ADCEN                                   BIT(0)
 
+#define TCPC_VENDOR_USBSW_CTRL				0x93
+#define TCPC_VENDOR_USBSW_CTRL_ENABLE_USB_DATA		0x9
+#define TCPC_VENDOR_USBSW_CTRL_DISABLE_USB_DATA		0
+
+struct max_bc12;
+
 enum contamiant_state {
 	NOT_DETECTED,
 	DETECTED,
@@ -61,6 +70,7 @@ struct max_tcpci_chip {
 	enum contamiant_state contaminant_state;
 	bool veto_vconn_swap;
 	struct regulator *vbus_reg;
+	struct max_bc12 *bc12;
 };
 
 static inline int max_tcpci_read16(struct max_tcpci_chip *chip, unsigned int reg, u16 *val)
@@ -98,5 +108,11 @@ static inline int max_tcpci_write8(struct max_tcpci_chip *chip, unsigned int reg
  */
 bool max_contaminant_is_contaminant(struct max_tcpci_chip *chip, bool disconnect_while_debounce,
 				    bool *cc_handled);
+
+/* maxim_bc12.c: BC1.2-Erkennung und Stromgrenze an USB-A-Kabeln */
+int max_bc12_probe(struct max_tcpci_chip *chip);
+u16 max_bc12_init_regs(struct max_tcpci_chip *chip);
+void max_bc12_alert(struct max_tcpci_chip *chip);
+void max_bc12_set_senke(struct max_tcpci_chip *chip, bool an);
 
 #endif  // TCPCI_MAXIM_H_

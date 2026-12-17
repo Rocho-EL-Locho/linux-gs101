@@ -66,6 +66,7 @@ struct s2mpg10_regulator_desc {
 	unsigned int pctrlsel_mask;
 	/* Populated from DT. */
 	unsigned int pctrlsel_val;
+	bool opmode_suspend;	/* lokal: google,opmode-suspend */
 };
 
 static int get_ramp_delay(int ramp_delay)
@@ -469,6 +470,7 @@ static int s2mpg10_of_parse_cb(struct device_node *np,
 	if (of_property_read_bool(np, "google,opmode-suspend")) {
 		s2mpg10_desc->desc.enable_val = S2MPG10_PMIC_CTRL_ENABLE_EXT;
 		s2mpg10_desc->desc.enable_val <<= (ffs(desc->enable_mask) - 1);
+		s2mpg10_desc->opmode_suspend = true;
 		return 0;
 	}
 
@@ -796,12 +798,32 @@ static const struct regulator_ops s2mpg10_reg_buck_ops[] = {
 		s2mpg10_regulator_desc_buck_cm(_num, _vrange, _r_reg),	\
 	}
 
+/*
+ * Lokal (Telefonie): Schienen in der Betriebsart SUSPEND schaltet Linux mit 01
+ * ein, der Bootloader (auch der BL2-Warmstart nach Suspend-to-RAM) dagegen mit
+ * 11. Wie Androids s2m_is_enabled() gilt jeder Wert ungleich 0 als "an", sonst
+ * hält das Aufräumen eine Schiene für aus, die Strom zieht (LDO16M/LDO18M bei
+ * ausgeschaltetem Modem: 44 mW).
+ */
+static int s2mpg10_regulator_ldo_is_enabled(struct regulator_dev *rdev)
+{
+	const struct regulator_desc *desc = rdev->desc;
+	unsigned int val;
+	int ret;
+
+	if (!to_s2mpg10_regulator_desc(desc)->opmode_suspend)
+		return regulator_is_enabled_regmap(rdev);
+
+	ret = regmap_read(rdev->regmap, desc->enable_reg, &val);
+	return ret ?: !!(val & desc->enable_mask);
+}
+
 /* ops for S2MPG1x LDO regulators without ramp control */
 static const struct regulator_ops s2mpg10_reg_ldo_ops[] = {
 	[S2MPG10_REGULATOR_OPS_STD] = {
 		.list_voltage		= regulator_list_voltage_linear_range,
 		.map_voltage		= regulator_map_voltage_linear_range,
-		.is_enabled		= regulator_is_enabled_regmap,
+		.is_enabled		= s2mpg10_regulator_ldo_is_enabled,
 		.enable			= regulator_enable_regmap,
 		.disable		= regulator_disable_regmap,
 		.get_voltage_sel	= regulator_get_voltage_sel_regmap,
@@ -823,7 +845,7 @@ static const struct regulator_ops s2mpg10_reg_ldo_ramp_ops[] = {
 	[S2MPG10_REGULATOR_OPS_STD] = {
 		.list_voltage		= regulator_list_voltage_linear_range,
 		.map_voltage		= regulator_map_voltage_linear_range,
-		.is_enabled		= regulator_is_enabled_regmap,
+		.is_enabled		= s2mpg10_regulator_ldo_is_enabled,
 		.enable			= regulator_enable_regmap,
 		.disable		= regulator_disable_regmap,
 		.get_voltage_sel	= regulator_get_voltage_sel_regmap,

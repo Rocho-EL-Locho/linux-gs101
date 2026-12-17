@@ -67,6 +67,7 @@ struct max_bc12 {
 	bool wiederholt;		/* Erkennung schon einmal von Hand angestoßen */
 	unsigned long seit;		/* jiffies der Erkennung */
 	int gadget_ua;			/* vom Rechner freigegeben, 0 = nicht angemeldet */
+	bool angemeldet;		/* seit dem Anstecken hat sich ein Rechner gemeldet */
 	int grenze_ua;
 };
 
@@ -106,6 +107,12 @@ static int bc12_grenze(struct max_bc12 *b, unsigned int *warte_ms)
 		/* auch im USB-Ruhezustand 100 mA, weniger kann der Lader nicht */
 		if (b->gadget_ua)
 			return clamp(b->gadget_ua, SDP_UA, SDP_MAX_UA);
+		/*
+		 * Wie Android nur ersatzweise DCP, wenn sich seit dem Anstecken nie
+		 * ein Rechner gemeldet hat – nicht nach einem USB-Reset oder Schlaf.
+		 */
+		if (b->angemeldet)
+			return SDP_UA;
 		if (laufzeit < START_FRIST_MS)
 			frist = max_t(unsigned int, frist, alter + START_FRIST_MS - laufzeit);
 		if (alter >= frist)
@@ -224,6 +231,7 @@ void max_bc12_set_senke(struct max_tcpci_chip *chip, bool an)
 		if (!an) {
 			b->typ = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 			b->gadget_ua = 0;
+			b->angemeldet = false;
 			b->grenze_ua = 0;
 			b->wiederholt = false;
 		}
@@ -276,8 +284,11 @@ static int bc12_set(struct power_supply *psy, enum power_supply_property p,
 	if (p != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT || v->intval < 0)
 		return -EINVAL;
 
-	scoped_guard(mutex, &b->lock)
+	scoped_guard(mutex, &b->lock) {
 		b->gadget_ua = v->intval;
+		if (v->intval > 0)
+			b->angemeldet = true;
+	}
 	mod_delayed_work(system_freezable_wq, &b->work, 0);
 	return 0;
 }

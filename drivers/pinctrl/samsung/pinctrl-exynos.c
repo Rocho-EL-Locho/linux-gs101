@@ -490,7 +490,7 @@ static int gs101_wkup_irq_set_wake(struct irq_data *irqd, unsigned int on)
 	else
 		eint_wake_mask_values[wakeup_reg] &= ~BIT_U32(shift);
 
-	dev_info(d->dev, "wake %s for irq %d\n", str_enabled_disabled(on),
+	dev_dbg(d->dev, "wake %s for irq %d\n", str_enabled_disabled(on),
 		 irqd->irq);
 
 	return 0;

@@ -1704,6 +1704,19 @@ static struct platform_driver bcm_driver = {
 	},
 };
 
+/*
+ * Sprache (SCO) beim BCM4389 nicht über HCI, sondern über die PCM-Leitungen zum
+ * Audio-DSP (AoC), wie Androids ESCO_DATA_PATH_PCM in esco_parameters.cc. Die
+ * Firmware ist darauf eingestellt, HCI_Configure_Data_Path schickt Android nicht
+ * (get_codec_config_data bleibt leer, wie bei hci_qca). Gewählt wird der Weg je
+ * Verbindung mit der Socketoption BT_CODEC.
+ */
+static int bcm_get_data_path_id(struct hci_dev *hdev, __u8 *data_path_id)
+{
+	*data_path_id = 1;
+	return 0;
+}
+
 static int bcm_serdev_probe(struct serdev_device *serdev)
 {
 	struct bcm_device *bcmdev;
@@ -1766,6 +1779,7 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
 
 		hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
 		hdev->shutdown = bcm_aus;
+		hdev->get_data_path_id = bcm_get_data_path_id;
 	}
 
 	return 0;

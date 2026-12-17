@@ -801,10 +801,13 @@ static void msc_work_item(struct work_struct *work)
 	if (chg->neu) {
 		int abzug = 0;
 
-		/* Zyklen liefert das Akkumodell erst nach seinem Start */
+		/*
+		 * Zyklen liefert das Akkumodell erst nach seinem Start (Messchip
+		 * als Modul, ~15 s). Bis dahin gilt der größte Alterungsabzug.
+		 */
 		ret = msc_fg(chg, POWER_SUPPLY_PROP_CYCLE_COUNT, &chg->zyklen);
-		if (!ret && aafv)
-			abzug = max77759_msc_aafv(&m->p, chg->zyklen);
+		if (aafv)
+			abzug = max77759_msc_aafv(&m->p, ret ? INT_MAX : chg->zyklen);
 		max77759_msc_neu(m, abzug);
 		WRITE_ONCE(chg->voll, false);
 		chg->neu = ret == -EAGAIN;
@@ -827,6 +830,8 @@ static void msc_work_item(struct work_struct *work)
 	}
 	if (chg->voll || m->zustand == MSC_JEITA)
 		warte = MSC_RUHE_MS / (chg->voll ? 1 : 2);
+	if (chg->neu)
+		warte = MSC_FEHLER_LANG_MS;
 
 	ret = msc_setzen(chg, m->fv_uv, chg->voll ? 0 : m->cc_ua);
 	if (ret)

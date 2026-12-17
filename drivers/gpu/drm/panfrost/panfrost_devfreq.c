@@ -5,6 +5,7 @@
 #include <linux/devfreq.h>
 #include <linux/devfreq_cooling.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 
@@ -28,6 +29,53 @@ static void panfrost_devfreq_update_utilization(struct panfrost_devfreq *pfdevfr
 	pfdevfreq->time_last_update = now;
 }
 
+/*
+ * Lokal (Pixel 6): Auf gs101 regelt die ACPM-Firmware die Spannungen; der
+ * G3D-Takt (Shader-Kerne) kommt aus der OPP-Tabelle. L2 (G3DL2) folgt
+ * Androids gpu_dvfs_table_v2, der Speichertakt (MIF) einer eigenen
+ * Zuordnung, weil unter Linux sonst niemand MIF anhebt.
+ */
+static const struct {
+	unsigned long g3d, l2, mif;
+} gs101_dvfs[] = {
+	{ 848000000, 996000000, 1716000000 },
+	{ 762000000, 996000000, 1716000000 },
+	{ 701000000, 885000000, 1716000000 },
+	{ 572000000, 750000000, 1716000000 },
+	{ 510000000, 750000000, 1352000000 },
+	{ 471000000, 603000000, 1352000000 },
+	{ 400000000, 603000000, 1014000000 },
+	{ 351000000, 603000000, 1014000000 },
+	{ 302000000, 434000000,  845000000 },
+	{ 251000000, 434000000,  845000000 },
+	{ 202000000, 302000000,  421000000 },
+	{ 151000000, 302000000,  421000000 },
+};
+
+static void panfrost_devfreq_gs101_follow(struct panfrost_devfreq *pfdevfreq,
+					  struct device *dev, unsigned long freq)
+{
+	unsigned int i;
+
+	if (!pfdevfreq->gs101_l2_clk && !pfdevfreq->gs101_mif_clk)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(gs101_dvfs) - 1; i++)
+		if (freq >= gs101_dvfs[i].g3d)
+			break;
+
+	if (pfdevfreq->gs101_l2_clk &&
+	    clk_set_rate(pfdevfreq->gs101_l2_clk, gs101_dvfs[i].l2))
+		dev_warn_once(dev, "gs101: L2-Takt nicht gesetzt\n");
+	if (pfdevfreq->gs101_mif_clk &&
+	    clk_set_rate(pfdevfreq->gs101_mif_clk, gs101_dvfs[i].mif))
+		dev_warn_once(dev, "gs101: MIF-Takt nicht gesetzt\n");
+
+	dev_dbg(dev, "gs101: g3d %lu l2 %lu mif %lu MHz\n", freq / 1000000,
+		clk_get_rate(pfdevfreq->gs101_l2_clk) / 1000000,
+		clk_get_rate(pfdevfreq->gs101_mif_clk) / 1000000);
+}
+
 static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 				   u32 flags)
 {
@@ -41,8 +89,10 @@ static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 	dev_pm_opp_put(opp);
 
 	err = dev_pm_opp_set_rate(dev, *freq);
-	if (!err)
+	if (!err) {
 		pfdev->pfdevfreq.current_frequency = *freq;
+		panfrost_devfreq_gs101_follow(&pfdev->pfdevfreq, dev, *freq);
+	}
 
 	return err;
 }
@@ -126,8 +176,9 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 	struct thermal_cooling_device *cooling;
 	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
 	unsigned long freq = ULONG_MAX;
+	bool gs101 = of_device_is_compatible(dev->of_node, "google,gs101-mali");
 
-	if (pfdev->comp->num_supplies > 1) {
+	if (pfdev->comp->num_supplies > 1 && !gs101) {
 		/*
 		 * GPUs with more than 1 supply require platform-specific handling:
 		 * continue without devfreq
@@ -140,7 +191,18 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 	if (ret)
 		return ret;
 
-	ret = devm_pm_opp_set_regulators(dev, pfdev->comp->supply_names);
+	if (gs101) {
+		/* Spannungen regelt die ACPM-Firmware, keine OPP-Regler. */
+		pfdevfreq->gs101_l2_clk = devm_clk_get_optional(dev, "l2");
+		if (IS_ERR(pfdevfreq->gs101_l2_clk))
+			return PTR_ERR(pfdevfreq->gs101_l2_clk);
+		pfdevfreq->gs101_mif_clk = devm_clk_get_optional(dev, "mif");
+		if (IS_ERR(pfdevfreq->gs101_mif_clk))
+			return PTR_ERR(pfdevfreq->gs101_mif_clk);
+		ret = 0;
+	} else {
+		ret = devm_pm_opp_set_regulators(dev, pfdev->comp->supply_names);
+	}
 	if (ret) {
 		/* Continue if the optional regulator is missing */
 		if (ret != -ENODEV) {
@@ -189,6 +251,7 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 		DRM_DEV_ERROR(dev, "Couldn't set recommended OPP\n");
 		return ret;
 	}
+	panfrost_devfreq_gs101_follow(pfdevfreq, dev, cur_freq);
 
 	/* Find the fastest defined rate  */
 	opp = dev_pm_opp_find_freq_floor(dev, &freq);

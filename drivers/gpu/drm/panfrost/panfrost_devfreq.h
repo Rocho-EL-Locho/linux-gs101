@@ -22,6 +22,10 @@ struct panfrost_devfreq {
 	unsigned long current_frequency;
 	unsigned long fast_rate;
 
+	/* Lokal (Pixel 6, gs101): mitgezogene Takte, sonst NULL */
+	struct clk *gs101_l2_clk;
+	struct clk *gs101_mif_clk;
+
 	ktime_t busy_time;
 	ktime_t idle_time;
 	ktime_t time_last_update;

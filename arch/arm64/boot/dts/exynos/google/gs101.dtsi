@@ -1919,11 +1919,63 @@
 		gpu: gpu@1c500000 {
 			compatible = "google,gs101-mali", "arm,mali-valhall-jm";
 			reg = <0x1c500000 0x5000>;
-			clocks = <&ext_24_5m>;
+			/*
+			 * Lokal (Pixel 6): Takte über ACPM statt des 24,5-MHz-
+			 * Oszillators. "core" = G3D (Shader-Kerne, per devfreq
+			 * geregelt), "l2" = G3DL2 und "mif" = Speicher werden in
+			 * panfrost_devfreq mitgezogen. Spannungen regelt ACPM.
+			 */
+			clocks = <&acpm_ipc GS101_CLK_ACPM_DVFS_G3D>,
+				 <&acpm_ipc GS101_CLK_ACPM_DVFS_G3DL2>,
+				 <&acpm_ipc GS101_CLK_ACPM_DVFS_MIF>;
+			clock-names = "core", "l2", "mif";
+			operating-points-v2 = <&gpu_opp_table>;
 			interrupt-names = "job", "mmu", "gpu";
 			interrupts = <GIC_SPI 420 IRQ_TYPE_LEVEL_HIGH 0>,
 				     <GIC_SPI 421 IRQ_TYPE_LEVEL_HIGH 0>,
 				     <GIC_SPI 419 IRQ_TYPE_LEVEL_HIGH 0>;
+
+			/* Stufen aus Androids gpu_dvfs_table_v2, vorerst bis 572 MHz */
+			gpu_opp_table: opp-table {
+				compatible = "operating-points-v2";
+
+				opp-151000000 {
+					opp-hz = /bits/ 64 <151000000>;
+					opp-suspend;
+				};
+
+				opp-202000000 {
+					opp-hz = /bits/ 64 <202000000>;
+				};
+
+				opp-251000000 {
+					opp-hz = /bits/ 64 <251000000>;
+				};
+
+				opp-302000000 {
+					opp-hz = /bits/ 64 <302000000>;
+				};
+
+				opp-351000000 {
+					opp-hz = /bits/ 64 <351000000>;
+				};
+
+				opp-400000000 {
+					opp-hz = /bits/ 64 <400000000>;
+				};
+
+				opp-471000000 {
+					opp-hz = /bits/ 64 <471000000>;
+				};
+
+				opp-510000000 {
+					opp-hz = /bits/ 64 <510000000>;
+				};
+
+				opp-572000000 {
+					opp-hz = /bits/ 64 <572000000>;
+				};
+			};
 		};
 	};
 

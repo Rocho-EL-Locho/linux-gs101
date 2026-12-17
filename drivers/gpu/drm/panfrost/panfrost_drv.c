@@ -1084,6 +1084,8 @@ static const struct panfrost_compatible gs101_data = {
 	.supply_names = gs101_supplies,
 	.num_pm_domains = 1, /* optional */
 	.pm_domain_names = NULL,
+	/* Valhall: Android kbase always uses AArch64 page tables (like mt8192) */
+	.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
 };
 
 

@@ -241,6 +241,11 @@ static const struct panfrost_model gpu_models[] = {
 	/* MediaTek MT8188 Mali-G57 MC3 */
 	GPU_MODEL(g57, 0x9093,
 		GPU_REV(g57, 0, 0)),
+
+	/* Google Tensor gs101 Mali-G78 MP20: reports 0x9202, which
+	 * panfrost_model_cmp() masks to 0x9002 before comparing.
+	 */
+	GPU_MODEL(g78, 0x9002),
 	{0},
 };
 

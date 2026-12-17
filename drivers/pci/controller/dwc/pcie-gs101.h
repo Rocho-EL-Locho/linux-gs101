@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * gs101-PCIe, Kanal 1 (WLAN): gemeinsame Struktur von pcie-gs101-drv.c und
- * der bcmdhd-Kompatibilitätsschicht pcie-gs101-exynos.c (Phase C.2).
+ * gs101-PCIe, Kanal 0 (Modem) und 1 (WLAN): gemeinsame Struktur von
+ * pcie-gs101-drv.c und der Kompatibilitätsschicht pcie-gs101-exynos.c für
+ * Googles bcmdhd (Phase C.2) und cpif (Telefonie M.1).
  *
  * Lokal für das Pixel 6, nicht für upstream.
  */
@@ -30,20 +31,44 @@ enum gs101_pcie_state {
 	GS101_PCIE_AN,
 };
 
+/*
+ * Unterschiede der beiden Kanäle, wie Android sie in der Gerätebeschreibung
+ * (Board-DT) und über ep_device_type/ch_num im Treiber führt.
+ */
+struct gs101_pcie_kanal {
+	int ch;
+	const char *debugfs;
+	resource_size_t phys[GS101_PCIE_RG_COUNT];	/* Basen im I/A-Ablauf */
+	const struct gs101_pcie_seq *phy_config;
+	const struct gs101_pcie_seq *ia;
+	const struct gs101_pcie_cfg_seq *l1ss_ein;
+	const struct gs101_pcie_cfg_seq *l1ss_aus;
+	unsigned int perst_ms;		/* Wartezeit nach PERST# frei */
+	bool phy_isol;			/* use-phy-isol-en: PHY bei Link aus isolieren */
+	/*
+	 * Modem: kein Link beim Probe (das Modem lädt erst seinen Starter über
+	 * SPI), MSI statt INTx, cache-kohärent, Geschwindigkeit je Aufbau.
+	 */
+	bool modem;
+};
+
 struct gs101_pcie {
 	struct dw_pcie pci;
+	const struct gs101_pcie_kanal *k;
 	struct device *dev;
 	void __iomem *base[GS101_PCIE_RG_COUNT];	/* ELBI, PHY, PCS; I/A nur wenn im DT */
-	void __iomem *cmu;
+	void __iomem *cmu;		/* nur WLAN */
 	struct regmap *pmu;
 	u32 pmu_off;
+	struct regmap *sysreg;		/* nur Modem: Shareability (IOCC) */
+	u32 sysreg_off;
 	struct clk_bulk_data *clks;
 	int num_clks;			/* ohne die I/A-Takte */
 	struct clk_bulk_data *ia_clks;	/* DT: am Ende der Liste, Namen „ia…“; nur mit L1ss an */
 	int num_ia_clks;
 	struct regulator *vdd18;
 	struct regulator *vdd085;
-	struct regulator *vpcie;			/* WL_REG_ON (regulator-fixed) */
+	struct regulator *vpcie;			/* WL_REG_ON (regulator-fixed), nur WLAN */
 	struct gpio_desc *perst;
 	int irq;
 	bool irq_requested;
@@ -61,7 +86,7 @@ struct gs101_pcie {
 	/*
 	 * ASPM L1 / L1-Substates wie Android (Schalter pcie_gs101.l1ss, Plan
 	 * docs/wlan/2026-11-24-pcie-l1ss-portierungsplan.md); alles unter
-	 * gs101_pcie_pm_lock bzw. im Probe.
+	 * der Kanalsperre (pcie-gs101-exynos.c) bzw. im Probe.
 	 */
 	bool ia_ok;			/* Bereich „ia“, I/A-Takt und Basen wie erwartet */
 	bool l1ss_link;			/* dieser Link wurde für L1ss aufgebaut (I/A, LNKCAP, 0xB44) */
@@ -81,6 +106,14 @@ struct gs101_pcie {
 	u32 last_ltssm;
 	u32 last_speed;
 	bool pll, cdr, oc;
+	unsigned int msis;		/* MSI-Interrupts (Modem) */
+
+	/*
+	 * Modem: Störung erkannt (Android sudden_linkdown/cpl_timeout_recovery).
+	 * Gesetzt vom IRQ oder von cpif, gelöscht beim nächsten Link-Aufbau.
+	 */
+	bool linkdown;
+	bool cto;
 
 	/* C.2: Kompatibilitätsschicht (pcie-gs101-exynos.c) */
 	struct pci_saved_state *rp_state;	/* Root-Port-Konfiguration während „aus“ */
@@ -102,6 +135,8 @@ struct gs101_pcie {
 #define ELBI_STATE_HISTORY_CHECK	0xc00
 
 /* pcie-gs101-drv.c */
+void gs101_pcie_abschuetteln(struct gs101_pcie *p);	/* PERST# an, LTSSM aus (Störung) */
+void gs101_pcie_melden(struct gs101_pcie *p);		/* Zustand ins Protokoll */
 int gs101_pcie_bring_up(struct gs101_pcie *p);
 void gs101_pcie_link_off(struct gs101_pcie *p);		/* Link aus, Chip bleibt versorgt */
 int gs101_pcie_chip_power(struct gs101_pcie *p, bool on);	/* WL_REG_ON */
@@ -111,6 +146,7 @@ int gs101_pcie_compat_init(struct gs101_pcie *p);	/* Probe, vor dw_pcie_host_ini
 void gs101_pcie_compat_attach(struct gs101_pcie *p);	/* Probe, nach dw_pcie_host_init() */
 void gs101_pcie_compat_detach(struct gs101_pcie *p);	/* Remove, vor dw_pcie_host_deinit() */
 void gs101_pcie_compat_release(struct gs101_pcie *p);	/* Remove, nach dw_pcie_host_deinit() */
+void gs101_pcie_rp_sichern(struct gs101_pcie *p);	/* Root-Port-Konfiguration vor „aus“ */
 void gs101_pcie_event_raise(struct gs101_pcie *p, u32 event);	/* aus dem IRQ */
 bool gs101_pcie_l1ss_schalter(void);			/* Modulparameter l1ss */
 

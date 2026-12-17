@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * gs101-PCIe, Kanal 1 (WLAN): Ausführer für die Registerabläufe aus
+ * gs101-PCIe (Modem und WLAN): Ausführer für die Registerabläufe aus
  * pcie-gs101-cal.c sowie LTSSM-Namen und Wiederholungsentscheidung. Rein
  * genug für KUnit (pcie-gs101-seq-test.c), dort mit Speicher statt MMIO.
  * Phase C.1.
@@ -92,7 +92,7 @@ enum gs101_pcie_next gs101_pcie_next_step(u32 ltssm, u32 speed, u32 max_speed,
 
 int gs101_pcie_compat_ch(int ch)
 {
-	return ch == GS101_PCIE_WLAN_CH ? 0 : -ENODEV;
+	return ch >= 0 && ch < GS101_PCIE_KANAELE ? 0 : -ENODEV;
 }
 
 unsigned int gs101_pcie_resume_action(bool an, bool ep_da)
@@ -227,11 +227,52 @@ const struct gs101_pcie_cfg_seq gs101_pcie_l1ss_aus = {
 	gs101_pcie_l1ss_aus_ops, ARRAY_SIZE(gs101_pcie_l1ss_aus_ops)
 };
 
+/*
+ * Modem (EP_SAMSUNG_MODEM), Android exynos_pcie_rc_set_l1ss: andere
+ * Reihenfolge und Werte als beim WLAN. DEVCTL2 und das Port-Logic-Register
+ * 0x70C des Endgeräts spricht auch Android an festen Adressen an.
+ */
+#define TPOWERON_200US		0xa1		/* PORT_LINK_TPOWERON_200US */
+#define EP_ACK_F_ASPM		0x70c		/* PCIE_ACK_F_ASPM_CONTROL */
+#define L1_EINTRITT_64US	(0x7 << 27)	/* PCIE_L1_ENTERANCE_LATENCY(_64us) */
+#define CLKREQ_EN		0x100		/* PCI_EXP_LNKCTL_CLKREQ_EN */
+
+#define CFG_EXP(o, c, s)	{ .ep = 1, .basis = GS101_PCIE_CFG_EP_EXP, .off = (o), .clr = (c), .set = (s) }
+#define CFG_L1SS(o, c, s)	{ .ep = 1, .basis = GS101_PCIE_CFG_EP_L1SS, .off = (o), .clr = (c), .set = (s) }
+
+static const struct gs101_pcie_cfg_op gs101_pcie_l1ss_modem_ein_ops[] = {
+	CFG_RMW(0, RC_L1SS_CTL1, 0, RC_TCOMMON | L1SS_ALLE),
+	CFG_W(0, RC_L1SS_CTL2, TPOWERON_200US),
+	CFG_W(0, RC_DEVCTL2, LTR_EN),
+	CFG_RMW(1, RC_DEVCTL2, 0, LTR_EN),
+	{ .ep = 1, .voll = 1, .basis = GS101_PCIE_CFG_EP_L1SS, .off = 0xc, .clr = ~0U,
+	  .set = TPOWERON_200US },		/* PCI_L1SS_CTL2 */
+	CFG_RMW(1, EP_ACK_F_ASPM, L1_EINTRITT_64US, L1_EINTRITT_64US),
+	CFG_L1SS(0x8, 0, L1SS_ALLE),		/* PCI_L1SS_CTL1 */
+	CFG_RMW(0, RC_LNKCTL, ASPMC, CCC | ASPM_L1),
+	CFG_EXP(0x10, 0, CCC | CLKREQ_EN | ASPM_L1),	/* PCI_EXP_LNKCTL */
+};
+
+const struct gs101_pcie_cfg_seq gs101_pcie_l1ss_modem_ein = {
+	gs101_pcie_l1ss_modem_ein_ops, ARRAY_SIZE(gs101_pcie_l1ss_modem_ein_ops)
+};
+
+static const struct gs101_pcie_cfg_op gs101_pcie_l1ss_modem_aus_ops[] = {
+	CFG_EXP(0x10, ASPMC, 0),
+	CFG_RMW(0, RC_LNKCTL, ASPMC, 0),
+	CFG_L1SS(0x8, L1SS_ALLE, 0),
+	CFG_RMW(0, RC_L1SS_CTL1, L1SS_ALLE, 0),
+};
+
+const struct gs101_pcie_cfg_seq gs101_pcie_l1ss_modem_aus = {
+	gs101_pcie_l1ss_modem_aus_ops, ARRAY_SIZE(gs101_pcie_l1ss_modem_aus_ops)
+};
+
 int gs101_pcie_cfg_run(const struct gs101_pcie_cfg_seq *seq, const struct gs101_pcie_cfg_io *io,
-		       void *ctx, bool mit_ep)
+		       void *ctx, bool mit_ep, const u32 *basen)
 {
 	unsigned int i;
-	u32 val;
+	u32 val, off;
 	int ret;
 
 	for (i = 0; i < seq->n; i++) {
@@ -239,13 +280,19 @@ int gs101_pcie_cfg_run(const struct gs101_pcie_cfg_seq *seq, const struct gs101_
 
 		if (op->ep && !mit_ep)
 			continue;
+		off = op->off;
+		if (op->basis != GS101_PCIE_CFG_FEST) {
+			if (!basen || op->basis >= GS101_PCIE_CFG_BASEN || !basen[op->basis])
+				return -ENXIO;
+			off += basen[op->basis];
+		}
 		val = 0;
 		if (!op->voll) {
-			ret = io->rd(ctx, op->ep, op->off, &val);
+			ret = io->rd(ctx, op->ep, off, &val);
 			if (ret)
 				return ret;
 		}
-		ret = io->wr(ctx, op->ep, op->off, (val & ~op->clr) | op->set);
+		ret = io->wr(ctx, op->ep, off, (val & ~op->clr) | op->set);
 		if (ret)
 			return ret;
 	}

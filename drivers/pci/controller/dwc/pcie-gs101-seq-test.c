@@ -129,6 +129,42 @@ static void gs101_pcie_test_phy_config_shape(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, phy_w, 111U);	/* Android-CAL ohne Kommentare */
 }
 
+/*
+ * Kanal 0 (Modem): zwei Lanes. Jeder Schritt an Lane 1 steht mit demselben
+ * Wert 0x800 weiter; dazu kommt nur, was schon die eine Lane hat.
+ */
+static void gs101_pcie_test_phy_config_2l(struct kunit *test)
+{
+	const struct gs101_pcie_seq *s = &gs101_pcie_phy_config_2l;
+	struct fix *f1 = fix_new(test, 0);
+	struct fix *f2 = fix_new(test, 0);
+	unsigned int i, phy_w = 0, lane1 = 0;
+	u32 off;
+
+	for (i = 0; i < s->n; i++) {
+		if (s->ops[i].kind != GS101_PCIE_OP_WRITE || s->ops[i].rg != GS101_PCIE_RG_PHY)
+			continue;
+		phy_w++;
+		lane1 += s->ops[i].off >= 0x1000;
+	}
+	KUNIT_EXPECT_EQ(test, lane1, 85U);		/* Schleifenrumpf der CAL */
+	KUNIT_EXPECT_EQ(test, phy_w, 111U + 85U);
+
+	KUNIT_ASSERT_EQ(test, gs101_pcie_seq_run(f1->base, &gs101_pcie_phy_config), 0);
+	KUNIT_ASSERT_EQ(test, gs101_pcie_seq_run(f2->base, s), 0);
+	for (off = 0; off < 0x1000; off += 4)
+		KUNIT_EXPECT_EQ_MSG(test, reg(f2, GS101_PCIE_RG_PHY, off),
+				    reg(f1, GS101_PCIE_RG_PHY, off), "Lane 0, 0x%x", off);
+	/* 0xBF4 (AFC) setzt die CAL erst nach der Schleife, nur an Lane 0 */
+	for (off = 0x800; off < 0x1000; off += 4)
+		KUNIT_EXPECT_EQ_MSG(test, reg(f2, GS101_PCIE_RG_PHY, off + 0x800),
+				    off == 0xbf4 ? 0 : reg(f1, GS101_PCIE_RG_PHY, off),
+				    "Lane 1, 0x%x", off);
+	for (off = 0; off < 0x800; off += 4)
+		KUNIT_EXPECT_EQ_MSG(test, reg(f2, GS101_PCIE_RG_PCS, off + 0x800),
+				    reg(f1, GS101_PCIE_RG_PCS, off), "PCS 0x%x", off);
+}
+
 /* Vergiftungslauf: RMW setzt/löscht nur die vorgesehenen Bits; letzte Werte gelten */
 static void gs101_pcie_test_phy_config_poison(struct kunit *test)
 {
@@ -262,11 +298,11 @@ static void gs101_pcie_test_core_pre(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, reg(f, GS101_PCIE_RG_ELBI, 0x018), 0U);
 }
 
-/* C.2: Kompatibilitätsschicht für bcmdhd – nur Kanal 1 */
+/* Kompatibilitätsschicht: Kanal 0 (cpif) und 1 (bcmdhd), sonst nichts */
 static void gs101_pcie_test_compat_ch(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, gs101_pcie_compat_ch(1), 0);
-	KUNIT_EXPECT_EQ(test, gs101_pcie_compat_ch(0), -ENODEV);
+	KUNIT_EXPECT_EQ(test, gs101_pcie_compat_ch(0), 0);
 	KUNIT_EXPECT_EQ(test, gs101_pcie_compat_ch(2), -ENODEV);
 	KUNIT_EXPECT_EQ(test, gs101_pcie_compat_ch(-1), -ENODEV);
 }
@@ -515,7 +551,7 @@ static void gs101_pcie_test_l1ss_ein(struct kunit *test)
 	c->cfg[0][0x1a0 / 4] = 0xffffffff;	/* ganz überschrieben */
 	c->cfg[1][0x1b4 / 4] = 0xffffffff;
 
-	KUNIT_ASSERT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_ein, &cfg_fix_io, c, true), 0);
+	KUNIT_ASSERT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_ein, &cfg_fix_io, c, true, NULL), 0);
 	KUNIT_ASSERT_EQ(test, c->n_log, 10U);
 	KUNIT_EXPECT_EQ(test, c->n_rd, 6U);
 	EXPECT_LOG(test, c, 0, 0, 0x1a0, 0x00000069U);
@@ -540,7 +576,7 @@ static void gs101_pcie_test_l1ss_aus(struct kunit *test)
 	c->cfg[1][0x248 / 4] = 0x40a00a0f;
 	c->cfg[0][0x19c / 4] = 0x40a02a0f;
 
-	KUNIT_ASSERT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_aus, &cfg_fix_io, c, true), 0);
+	KUNIT_ASSERT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_aus, &cfg_fix_io, c, true, NULL), 0);
 	KUNIT_ASSERT_EQ(test, c->n_log, 4U);
 	EXPECT_LOG(test, c, 0, 1, 0x0bc, 0x10110140U);	/* CLKREQ-Freigabe und CCC bleiben */
 	EXPECT_LOG(test, c, 1, 0, 0x080, 0x10110040U);
@@ -548,19 +584,69 @@ static void gs101_pcie_test_l1ss_aus(struct kunit *test)
 	EXPECT_LOG(test, c, 3, 0, 0x19c, 0x40a02a00U);
 }
 
+/*
+ * Modem (EP_SAMSUNG_MODEM, :3887–3959 und :4137–4168): Lage der EP-
+ * Capabilities gesucht, DEVCTL2 und 0x70C fest; fehlt eine Capability, wird
+ * nichts mehr geschrieben.
+ */
+static void gs101_pcie_test_l1ss_modem(struct kunit *test)
+{
+	static const u32 basen[GS101_PCIE_CFG_BASEN] = {
+		[GS101_PCIE_CFG_EP_EXP] = 0x70, [GS101_PCIE_CFG_EP_L1SS] = 0x2a0,
+	};
+	static const u32 ohne[GS101_PCIE_CFG_BASEN] = { [GS101_PCIE_CFG_EP_EXP] = 0x70 };
+	struct cfg_fix *c = cfg_fix_new(test);
+
+	c->cfg[0][0x19c / 4] = 0x00000a00;
+	c->cfg[0][0x098 / 4] = 0x00000010;	/* ganz überschrieben */
+	c->cfg[1][0x098 / 4] = 0x00000010;	/* bleibt */
+	c->cfg[1][0x70c / 4] = 0x18ffff00;
+	c->cfg[0][0x080 / 4] = 0x10230001;
+	c->cfg[1][0x080 / 4] = 0x10230000;
+
+	KUNIT_ASSERT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_modem_ein, &cfg_fix_io, c,
+						 true, basen), 0);
+	KUNIT_ASSERT_EQ(test, c->n_log, 9U);
+	EXPECT_LOG(test, c, 0, 0, 0x19c, 0x00002a0fU);
+	EXPECT_LOG(test, c, 1, 0, 0x1a0, 0x000000a1U);
+	EXPECT_LOG(test, c, 2, 0, 0x098, 0x00000400U);
+	EXPECT_LOG(test, c, 3, 1, 0x098, 0x00000410U);
+	EXPECT_LOG(test, c, 4, 1, 0x2ac, 0x000000a1U);
+	EXPECT_LOG(test, c, 5, 1, 0x70c, 0x38ffff00U);
+	EXPECT_LOG(test, c, 6, 1, 0x2a8, 0x0000000fU);
+	EXPECT_LOG(test, c, 7, 0, 0x080, 0x10230042U);
+	EXPECT_LOG(test, c, 8, 1, 0x080, 0x10230142U);
+
+	c->n_log = 0;
+	KUNIT_ASSERT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_modem_aus, &cfg_fix_io, c,
+						 true, basen), 0);
+	KUNIT_ASSERT_EQ(test, c->n_log, 4U);
+	EXPECT_LOG(test, c, 0, 1, 0x080, 0x10230140U);
+	EXPECT_LOG(test, c, 1, 0, 0x080, 0x10230040U);
+	EXPECT_LOG(test, c, 2, 1, 0x2a8, 0x00000000U);
+	EXPECT_LOG(test, c, 3, 0, 0x19c, 0x00002a00U);
+
+	c = cfg_fix_new(test);
+	KUNIT_EXPECT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_modem_ein, &cfg_fix_io, c,
+						 true, ohne), -ENXIO);
+	KUNIT_EXPECT_EQ(test, c->n_log, 4U);
+	KUNIT_EXPECT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_modem_aus, &cfg_fix_io, c,
+						 true, NULL), -ENXIO);
+}
+
 /* ohne Endgerät nur die RC-Schritte; ein Fehler bricht ab und kommt zurück */
 static void gs101_pcie_test_cfg_run(struct kunit *test)
 {
 	struct cfg_fix *c = cfg_fix_new(test);
 
-	KUNIT_EXPECT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_aus, &cfg_fix_io, c, false), 0);
+	KUNIT_EXPECT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_aus, &cfg_fix_io, c, false, NULL), 0);
 	KUNIT_ASSERT_EQ(test, c->n_log, 2U);
 	KUNIT_EXPECT_EQ(test, (u32)c->log[0].ep, 0U);
 	KUNIT_EXPECT_EQ(test, (u32)c->log[1].ep, 0U);
 
 	c = cfg_fix_new(test);
 	c->fehler_ab = 3;
-	KUNIT_EXPECT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_ein, &cfg_fix_io, c, true), -EIO);
+	KUNIT_EXPECT_EQ(test, gs101_pcie_cfg_run(&gs101_pcie_l1ss_ein, &cfg_fix_io, c, true, NULL), -EIO);
 	KUNIT_EXPECT_EQ(test, c->n_log, 3U);
 }
 
@@ -590,6 +676,7 @@ static struct kunit_case gs101_pcie_cases[] = {
 	KUNIT_CASE(gs101_pcie_test_core_pre),
 	KUNIT_CASE(gs101_pcie_test_run),
 	KUNIT_CASE(gs101_pcie_test_phy_config_shape),
+	KUNIT_CASE(gs101_pcie_test_phy_config_2l),
 	KUNIT_CASE(gs101_pcie_test_phy_config_poison),
 	KUNIT_CASE(gs101_pcie_test_pwrdn_pair),
 	KUNIT_CASE(gs101_pcie_test_next_step),
@@ -604,6 +691,7 @@ static struct kunit_case gs101_pcie_cases[] = {
 	KUNIT_CASE(gs101_pcie_test_l1ss_step),
 	KUNIT_CASE(gs101_pcie_test_l1ss_ein),
 	KUNIT_CASE(gs101_pcie_test_l1ss_aus),
+	KUNIT_CASE(gs101_pcie_test_l1ss_modem),
 	KUNIT_CASE(gs101_pcie_test_cfg_run),
 	KUNIT_CASE(gs101_pcie_test_l1ss_offsets),
 	KUNIT_CASE(gs101_pcie_test_pm_state),

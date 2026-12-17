@@ -404,7 +404,7 @@ config PCI_EXYNOS
 	  functions to implement the driver.
 
 config PCIE_GS101
-	tristate "Google gs101 PCIe controller (Pixel 6, WLAN-Kanal, lokal)"
+	tristate "Google gs101 PCIe controller (Pixel 6, WLAN und Modem, lokal)"
 	depends on ARCH_EXYNOS || COMPILE_TEST
 	depends on PCI_MSI
 	select PCIE_DW_HOST
@@ -412,7 +412,7 @@ config PCIE_GS101
 	  PCIe-Kanal 1 (HSI2) des Google Tensor gs101 zum WLAN-Chip BCM4389
 	  im Pixel 6. Baut den Link beim Probe auf (x1 Gen2, INTx, ohne ASPM).
 	  Stellt außerdem die exynos_pcie_*-Funktionen für Googles bcmdhd
-	  bereit (Phase C.2).
+	  bereit (Phase C.2). Dazu Kanal 0 (HSI1) zum Modem für Googles cpif.
 	  Lokal für das Pixel 6, nicht für upstream.
 
 config PCIE_GS101_KUNIT_TEST

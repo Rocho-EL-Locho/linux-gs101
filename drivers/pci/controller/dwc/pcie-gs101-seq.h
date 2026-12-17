@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * gs101-PCIe, Kanal 1 (WLAN): Registerabläufe als Daten und ihr Ausführer,
+ * gs101-PCIe (Kanal 0 Modem, Kanal 1 WLAN): Registerabläufe als Daten und ihr Ausführer,
  * dazu die reinen Helfer für LTSSM-Namen und die Wiederholungsentscheidung.
  * Die PHY-Abläufe in pcie-gs101-cal.c erzeugt scripts/gen-pcie-gs101-cal.py
- * aus Googles pcie-exynos-gs101-rc-cal.c (num_lanes = 1). KUnit:
- * pcie-gs101-seq-test.c. Phase C.1.
+ * aus Googles pcie-exynos-gs101-rc-cal.c (Kanal 1: num_lanes = 1, Kanal 0: 2).
+ * KUnit: pcie-gs101-seq-test.c. Phase C.1, Kanal 0 ab Telefonie M.1.
  *
  * Lokal für das Pixel 6, nicht für upstream.
  */
@@ -14,10 +14,10 @@
 #include <linux/types.h>
 
 enum gs101_pcie_rg {
-	GS101_PCIE_RG_ELBI,	/* „elbi“ 0x14520000 */
-	GS101_PCIE_RG_PHY,	/* „phy“  0x14550000 */
-	GS101_PCIE_RG_PCS,	/* „pcs“  0x14540000 */
-	GS101_PCIE_RG_IA,	/* „ia“   0x14500000, nur mit L1ss (I/A-Sequenzer) */
+	GS101_PCIE_RG_ELBI,	/* „elbi“ 0x14520000 (Kanal 0: 0x11920000) */
+	GS101_PCIE_RG_PHY,	/* „phy“  0x14550000 (0x11950000) */
+	GS101_PCIE_RG_PCS,	/* „pcs“  0x14540000 (0x11940000) */
+	GS101_PCIE_RG_IA,	/* „ia“   0x14500000 (0x11900000), nur mit L1ss (I/A-Sequenzer) */
 	GS101_PCIE_RG_COUNT,
 };
 
@@ -30,6 +30,10 @@ enum gs101_pcie_rg {
 #define GS101_PCIE_ELBI_PHYS	0x14520000
 #define GS101_PCIE_PHY_PHYS	0x14550000
 #define GS101_PCIE_IA_PHYS	0x14500000
+/* dieselben Basen von Kanal 0 (Modem) */
+#define GS101_PCIE0_ELBI_PHYS	0x11920000
+#define GS101_PCIE0_PHY_PHYS	0x11950000
+#define GS101_PCIE0_IA_PHYS	0x11900000
 
 enum gs101_pcie_kind {
 	GS101_PCIE_OP_WRITE,	/* reg = val */
@@ -61,7 +65,9 @@ struct gs101_pcie_seq {
 extern const struct gs101_pcie_seq gs101_pcie_phy_config;	/* CAL pcie_phy_config */
 extern const struct gs101_pcie_seq gs101_pcie_phy_pwrdn;	/* CAL phy_all_pwrdn */
 extern const struct gs101_pcie_seq gs101_pcie_phy_pwrdn_clear;	/* CAL phy_all_pwrdn_clear */
+extern const struct gs101_pcie_seq gs101_pcie_phy_config_2l;	/* dasselbe, num_lanes = 2 (Kanal 0) */
 extern const struct gs101_pcie_seq gs101_pcie_ia;		/* exynos_pcie_rc_use_ia */
+extern const struct gs101_pcie_seq gs101_pcie_ia_ch0;		/* dasselbe mit den Basen von Kanal 0 */
 
 /* Vor dem PHY-Aufbau (Review C.1): LTSSM aus, alle ELBI-IRQ-Freigaben 0 */
 extern const struct gs101_pcie_seq gs101_pcie_core_pre;
@@ -115,7 +121,9 @@ enum gs101_pcie_next gs101_pcie_next_step(u32 ltssm, u32 speed, u32 max_speed,
  * Semantik wie Samsungs exynos_pcie_rc_poweron/poweroff: Aus/An lässt das
  * PCI-Gerät bestehen; nur ein Endgerät ohne Treiber (nach rmmod) wird entfernt.
  */
+#define GS101_PCIE_MODEM_CH		0	/* cpif: DT „pci_ch_num“ */
 #define GS101_PCIE_WLAN_CH		1	/* bcmdhd: DT „ch-num“ */
+#define GS101_PCIE_KANAELE		2
 
 #define GS101_PCIE_RES_AN		0x1U	/* Strom an, Link aufbauen */
 #define GS101_PCIE_RES_SCAN		0x2U	/* Bus 1 neu scannen */
@@ -155,11 +163,21 @@ enum gs101_pcie_l1ss_tun gs101_pcie_l1ss_step(u32 *maske, bool enable, u32 id, b
 /*
  * Konfigurationsregister von Root-Port (RC, über DBI) und Endgerät (EP):
  * reg = (reg & ~clr) | set; mit @voll ohne vorheriges Lesen reg = set. Alle
- * Zugriffe 32 Bit breit an Androids festen Offsets.
+ * Zugriffe 32 Bit breit an Androids festen Offsets. Beim Modem sucht Android
+ * die Capabilities des Endgeräts (exynos_pcie_rc_set_l1ss): dort zählt @off
+ * ab der Capability @basis.
  */
+enum gs101_pcie_cfg_basis {
+	GS101_PCIE_CFG_FEST,		/* @off ist die Adresse */
+	GS101_PCIE_CFG_EP_EXP,		/* ab der PCIe-Capability des EP */
+	GS101_PCIE_CFG_EP_L1SS,		/* ab der L1SS-Capability des EP */
+	GS101_PCIE_CFG_BASEN,
+};
+
 struct gs101_pcie_cfg_op {
 	u8 ep;			/* 0 = RC, 1 = EP */
 	u8 voll;
+	u8 basis;		/* enum gs101_pcie_cfg_basis */
 	u16 off;
 	u32 clr;
 	u32 set;
@@ -177,10 +195,16 @@ struct gs101_pcie_cfg_io {
 
 extern const struct gs101_pcie_cfg_seq gs101_pcie_l1ss_ein;	/* set_l1ss, enable */
 extern const struct gs101_pcie_cfg_seq gs101_pcie_l1ss_aus;	/* set_l1ss, disable */
+extern const struct gs101_pcie_cfg_seq gs101_pcie_l1ss_modem_ein;	/* EP_SAMSUNG_MODEM */
+extern const struct gs101_pcie_cfg_seq gs101_pcie_l1ss_modem_aus;
 
-/* Ohne @mit_ep (Endgerät fehlt) werden die EP-Schritte übersprungen; erster Fehler bricht ab */
+/*
+ * Ohne @mit_ep (Endgerät fehlt) werden die EP-Schritte übersprungen; erster
+ * Fehler bricht ab. @basen: Lage der Capabilities je enum gs101_pcie_cfg_basis
+ * (NULL, wenn die Folge nur feste Adressen hat; 0 = fehlt → -ENXIO).
+ */
 int gs101_pcie_cfg_run(const struct gs101_pcie_cfg_seq *seq, const struct gs101_pcie_cfg_io *io,
-		       void *ctx, bool mit_ep);
+		       void *ctx, bool mit_ep, const u32 *basen);
 
 /* Androids feste Lage der Capabilities (pcie-exynos-rc.h), vor dem Schreiben geprüft */
 #define GS101_PCIE_RC_EXP_CAP		0x70	/* PCIE_CAP_OFFSET */

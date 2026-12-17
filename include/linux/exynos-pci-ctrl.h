@@ -35,6 +35,7 @@ extern int exynos_pcie_deregister_event(struct exynos_pcie_register_event *reg);
 extern int gs101_pcie_wlan_power(int ch_num, int on);
 extern int gs101_pcie_link_an(int ch_num);
 /* Pixel 6 (Telefonie M.1): für Googles Modemtreiber cpif, nur Kanal 0 */
+extern int gs101_pcie_modem_schienen(int ch_num, bool an);
 extern int exynos_pcie_poweron(int ch_num, int spd);
 extern void exynos_pcie_poweroff(int ch_num);
 extern int exynos_pcie_rc_chk_link_status(int ch_num);

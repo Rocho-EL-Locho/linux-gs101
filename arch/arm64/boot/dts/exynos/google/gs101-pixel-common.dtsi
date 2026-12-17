@@ -387,8 +387,12 @@
 				regulator-name = "vdd085_pcie0";
 				regulator-min-microvolt = <725000>;
 				regulator-max-microvolt = <1300000>;
-				/* Lokal (Telefonie): wie Android, s. vdd085_pcie1 */
-				regulator-always-on;
+				/*
+				 * Lokal (Telefonie): Android hält die Schiene dauernd an,
+				 * weil das Modem dort immer läuft. Hier hält sie der PCIe-
+				 * Treiber, solange cpif das Modem eingeschaltet hat; sonst
+				 * zöge der ungenutzte PHY im Tiefschlaf 2 mW.
+				 */
 				google,opmode-suspend;
 			};
 
@@ -413,8 +417,12 @@
 				regulator-name = "vdd18_pcie0";
 				regulator-min-microvolt = <1600000>;
 				regulator-max-microvolt = <1950000>;
-				/* Lokal (Telefonie): wie Android, s. vdd085_pcie1 */
-				regulator-always-on;
+				/*
+				 * Lokal (Telefonie): Android hält die Schiene dauernd an,
+				 * weil das Modem dort immer läuft. Hier hält sie der PCIe-
+				 * Treiber, solange cpif das Modem eingeschaltet hat; sonst
+				 * zöge der ungenutzte PHY im Tiefschlaf 2 mW.
+				 */
 				google,opmode-suspend;
 			};
 

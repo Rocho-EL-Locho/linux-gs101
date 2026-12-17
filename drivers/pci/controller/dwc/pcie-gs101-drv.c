@@ -1065,6 +1065,8 @@ static int gs101_pcie_resume_noirq(struct device *dev)
 
 	if (READ_ONCE(p->state) == GS101_PCIE_AN || p->powered)
 		return 0;
+	if (p->k->modem && !p->schienen)	/* Modem aus: PHY ohne Strom, nichts abzuschalten */
+		return 0;
 	if (clk_bulk_prepare_enable(p->num_clks, p->clks)) {
 		dev_warn(dev, "resumed_phydown: Takte nicht an\n");
 		return 0;

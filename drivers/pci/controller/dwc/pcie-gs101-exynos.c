@@ -26,6 +26,7 @@
 #include <linux/moduleparam.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
+#include <linux/regulator/consumer.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -857,6 +858,40 @@ static struct gs101_pcie *gs101_pcie_modem_inst(int ch_num)
 	return ch_num == GS101_PCIE_MODEM_CH ? READ_ONCE(gs101_pcie_chs[ch_num].inst) : NULL;
 }
 
+/*
+ * Für cpif: Modem wird ein- (@an) bzw. ausgeschaltet. Solange es läuft, bleiben
+ * die PHY-Schienen wie bei Android auch ohne Link an (schneller Aufbau).
+ */
+int gs101_pcie_modem_schienen(int ch_num, bool an)
+{
+	struct gs101_pcie *p;
+	int ret = 0;
+
+	if (ch_num != GS101_PCIE_MODEM_CH)
+		return -EINVAL;
+	guard(mutex)(&gs101_pcie_chs[ch_num].lock);
+	p = gs101_pcie_chs[ch_num].inst;
+	if (!p)
+		return -ENODEV;
+	if (an == p->schienen)
+		return 0;
+	if (an) {
+		ret = regulator_enable(p->vdd18);
+		if (!ret) {
+			ret = regulator_enable(p->vdd085);
+			if (ret)
+				regulator_disable(p->vdd18);
+		}
+	} else {
+		regulator_disable(p->vdd085);
+		regulator_disable(p->vdd18);
+	}
+	if (!ret)
+		p->schienen = an;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(gs101_pcie_modem_schienen);
+
 int exynos_pcie_poweron(int ch_num, int spd)
 {
 	struct pci_dev *rp, *ep;
@@ -1037,8 +1072,9 @@ static int gs101_pcie_link_show(struct seq_file *s, void *data)
 		return 0;
 	rp = gs101_pcie_rp(p);
 	ep = gs101_pcie_ep(rp);
-	seq_printf(s, "Zustand    %s, An/Aus %u/%u\n",
-		   READ_ONCE(p->state) == GS101_PCIE_AN ? "an" : "aus", p->pm_ons, p->pm_offs);
+	seq_printf(s, "Zustand    %s, An/Aus %u/%u, Schienen %s\n",
+		   READ_ONCE(p->state) == GS101_PCIE_AN ? "an" : "aus", p->pm_ons, p->pm_offs,
+		   p->schienen ? "gehalten" : "nur mit Link");
 	if (ep)
 		seq_printf(s, "Endgerät   %04x:%04x, %s\n", ep->vendor, ep->device,
 			   ep->dev.driver ? ep->dev.driver->name : "ohne Treiber");

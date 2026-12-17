@@ -114,6 +114,7 @@ struct gs101_pcie {
 	 */
 	bool linkdown;
 	bool cto;
+	bool schienen;			/* PHY-Schienen für das laufende Modem gehalten */
 
 	/* C.2: Kompatibilitätsschicht (pcie-gs101-exynos.c) */
 	struct pci_saved_state *rp_state;	/* Root-Port-Konfiguration während „aus“ */

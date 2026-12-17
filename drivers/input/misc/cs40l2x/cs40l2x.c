@@ -35,6 +35,7 @@
 #include "../staging/android/timed_output.h"
 #else
 #include <linux/input.h>
+#include <linux/int_log.h>
 #include <linux/leds.h>
 #endif /* CONFIG_ANDROID_TIMED_OUTPUT */
 
@@ -8282,12 +8283,37 @@ static int cs40l2x_create_led(struct cs40l2x_private *cs40l2x)
 }
 
 /*
+ * Stärke wie Androids Vibrations-HAL (setEffectAmplitude): Dämpfung je
+ * Wiedergabe in 0,125-dB-Schritten, (int)(-20 * log10(Amplitude) * 8). Volle
+ * FF-Stärke entspricht "v_long" aus der Werkskalibrierung (ff_staerke_max in
+ * Prozent, Androids Vorgabe ohne Kalibrierung 70).
+ */
+static unsigned int ff_staerke_max = 70;
+module_param(ff_staerke_max, uint, 0644);
+MODULE_PARM_DESC(ff_staerke_max, "Spannung bei voller FF-Stärke in Prozent (1..100)");
+
+static unsigned int cs40l2x_ff_skala(u16 staerke)
+{
+	u32 voll = 65535 * 100;
+	u32 ist = (u32)staerke * clamp(READ_ONCE(ff_staerke_max), 1U, 100U);
+	u64 daempfung;
+
+	if (!ist)
+		return CS40L2X_DIG_SCALE_MAX;
+
+	/* intlog10() liefert log10 mit 24 Nachkommabits */
+	daempfung = (u64)(intlog10(voll) - intlog10(ist)) * 160;
+
+	return min_t(u64, daempfung >> 24, CS40L2X_DIG_SCALE_MAX);
+}
+
+/*
  * Force-Feedback für feedbackd (lokal, E.1): ff-memless meldet FF_RUMBLE und
  * bildet daraus FF_PERIODIC nach. Jede Wirkung ist hier „Dauerbrummen an/aus“
- * über Index 0 (wie LED mit cp_trigger_index 0), die Dauer misst ff-memless;
- * die Stärke wird nicht umgesetzt. Läuft auf der geordneten vibe_workqueue,
- * also nacheinander mit den LED-Aufträgen: cp_trailer_index wechselt dort nur
- * in den Start-/Stopp-Workern (oder auf IDLE durch das Ende-Ereignis).
+ * über Index 0 (wie LED mit cp_trigger_index 0), die Dauer misst ff-memless.
+ * Läuft auf der geordneten vibe_workqueue, also nacheinander mit den LED-
+ * Aufträgen: cp_trailer_index wechselt dort nur in den Start-/Stopp-Workern
+ * (oder auf IDLE durch das Ende-Ereignis).
  * Messungen und Wiedergabelisten (sysfs, root) stört FF nicht: gestartet wird
  * nur aus IDLE/VIBE, gestoppt nur VIBE.
  */
@@ -8295,26 +8321,37 @@ static void cs40l2x_ff_worker(struct work_struct *work)
 {
 	struct cs40l2x_private *cs40l2x =
 		container_of(work, struct cs40l2x_private, ff_work);
-	bool an = READ_ONCE(cs40l2x->ff_an);
+	u16 staerke = READ_ONCE(cs40l2x->ff_staerke);
+	bool an = staerke;
 	unsigned int trailer;
 	int ret = 0;
 
-	if (an == cs40l2x->ff_laeuft)
+	if (an == cs40l2x->ff_laeuft && staerke == cs40l2x->ff_staerke_ist)
 		return;
 
 	pm_runtime_get_sync(cs40l2x->dev);
 	mutex_lock(&cs40l2x->lock);
 	trailer = cs40l2x->cp_trailer_index;
 	if (an && (trailer == CS40L2X_INDEX_IDLE ||
-		   trailer == CS40L2X_INDEX_VIBE))
-		ret = cs40l2x_cp_trigger_index_impl(cs40l2x, CS40L2X_INDEX_VIBE);
+		   trailer == CS40L2X_INDEX_VIBE)) {
+		ret = cs40l2x_cp_dig_scale_set(cs40l2x,
+					       cs40l2x_ff_skala(staerke));
+		/* läuft schon: nur die Stärke ändert sich */
+		if (!ret && !cs40l2x->ff_laeuft)
+			ret = cs40l2x_cp_trigger_index_impl(cs40l2x,
+							    CS40L2X_INDEX_VIBE);
+	}
 	mutex_unlock(&cs40l2x->lock);
 	pm_runtime_mark_last_busy(cs40l2x->dev);
 	pm_runtime_put_autosuspend(cs40l2x->dev);
 
+	cs40l2x->ff_staerke_ist = staerke;
 	if (ret)
-		dev_err(cs40l2x->dev, "FF: Index 0 nicht wählbar: %d\n", ret);
-	else if (an && (trailer == CS40L2X_INDEX_IDLE ||
+		dev_err(cs40l2x->dev, "FF: Start gescheitert: %d\n", ret);
+	if (ret || (an && cs40l2x->ff_laeuft))
+		return;
+
+	if (an && (trailer == CS40L2X_INDEX_IDLE ||
 			trailer == CS40L2X_INDEX_VIBE))
 		cs40l2x_vibe_start_worker(&cs40l2x->vibe_start_work);
 	else if (!an && trailer == CS40L2X_INDEX_VIBE)
@@ -8333,8 +8370,8 @@ static int cs40l2x_ff_play(struct input_dev *input, void *data,
 {
 	struct cs40l2x_private *cs40l2x = input_get_drvdata(input);
 
-	WRITE_ONCE(cs40l2x->ff_an, effect->u.rumble.strong_magnitude ||
-				   effect->u.rumble.weak_magnitude);
+	WRITE_ONCE(cs40l2x->ff_staerke, max(effect->u.rumble.strong_magnitude,
+					    effect->u.rumble.weak_magnitude));
 	queue_work(cs40l2x->vibe_workqueue, &cs40l2x->ff_work);
 
 	return 0;

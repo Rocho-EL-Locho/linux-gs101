@@ -1529,7 +1529,8 @@ struct cs40l2x_private {
 	/* Force-Feedback für feedbackd (lokal, E.1) */
 	struct input_dev *ff_input;
 	struct work_struct ff_work;
-	bool ff_an;
+	u16 ff_staerke;
+	u16 ff_staerke_ist;
 	bool ff_laeuft;
 #endif /* CONFIG_ANDROID_TIMED_OUTPUT */
 	unsigned int autosuspend_delay;

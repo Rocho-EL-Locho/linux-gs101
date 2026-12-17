@@ -168,6 +168,14 @@ config INPUT_CS40L50_VIBRA
 	  To compile this driver as a module, choose M here: the
 	  module will be called cs40l50-vibra.
 
+config INPUT_GOODIX_FP
+	tristate "Goodix fingerprint sensor behind Trusty (Pixel 6)"
+	depends on OF && GPIOLIB && NET
+	help
+	  Reset line, interrupt, supply and clocks of the fingerprint sensor
+	  below the display of the Pixel 6 (local port, not for upstream).
+	  Images never reach Linux, the SPI bus belongs to Trusty.
+
 config HAPTICS_CS40L2X
 	tristate "Cirrus Logic CS40L25A haptics (Google driver, Pixel 6)"
 	depends on I2C && SYSFS && NEW_LEDS && LEDS_CLASS

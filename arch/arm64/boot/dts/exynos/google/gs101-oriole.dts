@@ -20,6 +20,28 @@
 		compatible = "simple-battery";
 		charge-full-design-microamp-hours = <4524000>;
 	};
+
+	/*
+	 * Fingerabdrucksensor (lokal): hängt an USI0 von PERIC1, der Bus
+	 * gehört Trusty (spi_0 und usi0 bleiben "disabled"). Android lässt
+	 * alle Takte an, hier hält sie der Treiber, solange er offen ist –
+	 * sonst greift Trusty auf einen stehenden Bus zu.
+	 */
+	fingerprint {
+		compatible = "goodix,fingerprint";
+		irq-gpios = <&gpa9 2 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpp4 3 GPIO_ACTIVE_LOW>;
+		avdd-supply = <&s2mpg10_ldo27m>;
+		clocks = <&cmu_peric1 CLK_GOUT_PERIC1_PERIC1_TOP0_PCLK_1>,
+			 <&cmu_peric1 CLK_GOUT_PERIC1_PERIC1_TOP0_IPCLK_1>,
+			 <&cmu_peric1 CLK_GOUT_PERIC1_CLK_PERIC1_USI0_USI_CLK>,
+			 <&cmu_misc CLK_GOUT_MISC_SPDMA_ACLK>,
+			 <&cmu_misc CLK_GOUT_MISC_QE_SPDMA_ACLK>,
+			 <&cmu_misc CLK_GOUT_MISC_QE_SPDMA_PCLK>,
+			 <&cmu_misc CLK_GOUT_MISC_SSMT_SPDMA_ACLK>,
+			 <&cmu_misc CLK_GOUT_MISC_SSMT_SPDMA_PCLK>;
+		wakeup-source;
+	};
 };
 
 &hsi2c_12 {

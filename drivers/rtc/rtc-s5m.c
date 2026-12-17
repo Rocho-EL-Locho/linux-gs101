@@ -708,6 +708,28 @@ static int s5m_rtc_restart_s2mpg10(struct sys_off_data *data)
 	return ret ? NOTIFY_BAD : NOTIFY_DONE;
 }
 
+/*
+ * Lokal (Pixel 6), wie Androids s2m_rtc_shutdown(): Beim Ausschalten die
+ * Wiederanlauf-Sicherung (WTSR, COLDRST, SMPL) abschalten. Bleibt COLDRST
+ * stehen, hält der Bootloader das spätere Einschalten durch das Ladegerät für
+ * einen Neustart und fährt hoch, statt nur die Ladeanzeige zu verlangen
+ * (androidboot.mode=charger). Beim Neustart setzt s5m_rtc_restart_s2mpg10()
+ * die Bits wieder.
+ */
+static int s5m_rtc_poweroff_s2mpg10(struct sys_off_data *data)
+{
+	struct s5m_rtc_info *info = data->cb_data;
+	int ret, ret2;
+
+	ret = regmap_clear_bits(info->regmap, S2MPG10_RTC_SMPL, BIT(0) /* SMPL_EN */);
+	ret2 = regmap_clear_bits(info->regmap, S2MPG10_RTC_WTSR,
+				 S2MPG10_WTSR_WTSR_EN | S2MPG10_WTSR_COLDRST);
+	if (ret || ret2)
+		dev_err(info->dev, "WTSR/SMPL nicht abgeschaltet: %d, %d\n", ret, ret2);
+
+	return NOTIFY_DONE;
+}
+
 static int s5m_rtc_probe(struct platform_device *pdev)
 {
 	struct sec_pmic_dev *s5m87xx = dev_get_drvdata(pdev->dev.parent);
@@ -822,6 +844,15 @@ static int s5m_rtc_probe(struct platform_device *pdev)
 		if (ret)
 			return dev_err_probe(&pdev->dev, ret,
 				       "Failed to register restart handler\n");
+
+		ret = devm_register_sys_off_handler(&pdev->dev,
+						    SYS_OFF_MODE_POWER_OFF_PREPARE,
+						    SYS_OFF_PRIO_DEFAULT,
+						    s5m_rtc_poweroff_s2mpg10,
+						    info);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret,
+				       "Failed to register power-off handler\n");
 	}
 
 	return devm_rtc_register_device(info->rtc_dev);

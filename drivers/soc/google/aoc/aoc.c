@@ -2096,7 +2096,7 @@ static char *aoc_devnode(const struct device *dev, umode_t *mode)
 		return NULL;
 
 	if (MAJOR(dev->devt) == aoc_major)
-		*mode = 0666;
+		*mode = 0600;	/* lokal: nur root (Google: 0666, ueventd stellt 0660 system) */
 
 	return kasprintf(GFP_KERNEL, "%s", dev_name(dev));
 }

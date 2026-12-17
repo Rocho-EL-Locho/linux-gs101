@@ -784,6 +784,11 @@ static int snd_aoc_pcm_mmap(struct snd_soc_component *component,
 			aoc_service_ring_base_phys_addr(alsa_stream->dev, dir, &ring_size);
 	}
 
+	/* lokal: nur den Ring abbilden, nie Speicher des AoC dahinter */
+	if (!aoc_ring_base || vma->vm_pgoff ||
+	    vma->vm_end - vma->vm_start > PAGE_ALIGN(ring_size))
+		return -EINVAL;
+
 	alsa_stream->vma = vma;
 
 	err = remap_pfn_range(vma, vma->vm_start, aoc_ring_base >> PAGE_SHIFT,

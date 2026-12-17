@@ -23,7 +23,7 @@
 };
 
 &hsi2c_12 {
-	fuel-gauge@36 {
+	fuel_gauge: fuel-gauge@36 {
 		monitored-battery = <&oriole_battery>;
 
 		/*
@@ -40,6 +40,38 @@
 		maxim,fg-data {
 			#include "gs101-oriole-battery-data.dtsi"
 		};
+	};
+
+	/*
+	 * Laden wie Android (lokal): Werte aus google,battery der Stock-dtbo
+	 * (CP3A.261005.002.A1), Alterung aus google,batt-id-3-lsn – Akku Lishen,
+	 * im Pack-EEPROM erkannt; Coslight (ID 2) hat dieselben Werte.
+	 * Ströme in Prozent der Nennkapazität, Temperatur in Zehntelgrad.
+	 */
+	pmic@66 {
+		google,fuel-gauge = <&fuel_gauge>;
+		google,chg-battery-capacity = <4520>;
+		google,chg-temp-limits = <0 100 200 420 460 480 550>;
+		google,chg-cv-limits = <4200000 4300000 4450000>;
+		google,chg-cc-limits = <
+			/* 4,20  4,30  4,45 V */
+			 30  10   0	/*  0-10 Grad */
+			 50  30  30	/* 10-20 */
+			100  70  50	/* 20-42 */
+			 80  50  50	/* 42-46 */
+			 50  50   0	/* 46-48 */
+			 30   0   0>;	/* 48-55 */
+		google,fv-uv-resolution = <10000>;
+		google,fv-uv-margin-dpct = <1025>;
+		google,cv-range-accuracy = <20000>;
+		google,cv-otv-margin = <25000>;
+		google,cv-debounce-cnt = <3>;
+		google,cv-tier-ov-cnt = <10>;
+		google,cv-tier-switch-cnt = <3>;
+		google,aafv-ref-cycles = <200 250 300 350 400 450 500 550 600
+					  650 700 750 800 850 900 950>;
+		google,aafv-ref-offset = <0 10 10 20 20 30 30 40 40
+					  50 50 60 60 70 80 90>;
 	};
 };
 

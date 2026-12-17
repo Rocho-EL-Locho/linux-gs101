@@ -861,11 +861,10 @@
 					VDO_CERT(0x0)
 					VDO_PRODUCT(0x4ee1, 0x0)>;
 			/*
-			 * Until bootloader is updated to set those two when
-			 * console is enabled, we disable PD here.
+			 * Lokal (Laden wie Android): USB-PD an. Upstream schaltet es
+			 * ab, weil der Bootloader bei eingeschalteter serieller
+			 * Konsole SBU/CC selbst braucht; die Konsole nutzen wir nicht.
 			 */
-			pd-disable;
-			typec-power-opmode = "default";
 
 			ports {
 				#address-cells = <1>;
@@ -1318,6 +1317,8 @@
 	usb-role-switch;
 	role-switch-default-mode = "peripheral";
 	maximum-speed = "super-speed-plus";
+	/* vom Rechner freigegebener Strom an maxim_bc12.c (wie Android) */
+	usb-psy-name = "usb";
 
 	status = "okay";
 

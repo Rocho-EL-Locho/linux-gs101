@@ -172,6 +172,22 @@ static int max17042_get_status(struct max17042_chip *chip, int *status)
 	}
 
 	/*
+	 * Lokal (Pixel 6): „voll“ und „Akku ruht“ (zu warm/zu kalt) weiß der Lader,
+	 * am Strom ist es nicht zu erkennen.
+	 */
+	if (chip->android) {
+		union power_supply_propval v;
+
+		if (!power_supply_get_property_from_supplier(chip->battery,
+							     POWER_SUPPLY_PROP_STATUS, &v) &&
+		    (v.intval == POWER_SUPPLY_STATUS_FULL ||
+		     v.intval == POWER_SUPPLY_STATUS_NOT_CHARGING)) {
+			*status = v.intval;
+			return 0;
+		}
+	}
+
+	/*
 	 * The MAX170xx has builtin end-of-charge detection and will update
 	 * FullCAP to match RepCap when it detects end of charging.
 	 *

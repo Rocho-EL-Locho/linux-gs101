@@ -91,6 +91,7 @@
 #define MAX77759_CHGR_REG_CHG_CNFG_00                  0xb9
 #define   MAX77759_CHGR_REG_CHG_CNFG_00_MODE           GENMASK(3, 0)
 #define MAX77759_CHGR_REG_CHG_CNFG_01                  0xba
+#define   MAX77759_CHGR_REG_CHG_CNFG_01_FCHGTIME       GENMASK(2, 0)
 #define MAX77759_CHGR_REG_CHG_CNFG_02                  0xbb
 #define   MAX77759_CHGR_REG_CHG_CNFG_02_CHGCC          GENMASK(5, 0)
 #define MAX77759_CHGR_REG_CHG_CNFG_03                  0xbc
@@ -111,6 +112,8 @@
 /* Setting this enables the CHGIN/USB input channel. */
 #define   MAX77759_CHGR_REG_CHG_CNFG_12_CHGINSEL       BIT(5)
 #define MAX77759_CHGR_REG_CHG_CNFG_13                  0xc6
+#define   MAX77759_CHGR_REG_CHG_CNFG_13_THM2_HW_CTRL   BIT(3)
+#define   MAX77759_CHGR_REG_CHG_CNFG_13_USB_TEMP       GENMASK(2, 0)
 #define MAX77759_CHGR_REG_CHG_CNFG_14                  0xc7
 #define MAX77759_CHGR_REG_CHG_CNFG_15                  0xc8
 #define MAX77759_CHGR_REG_CHG_CNFG_16                  0xc9
@@ -205,6 +208,7 @@ enum max77759_chgr_chg_dtls_states {
 
 enum max77759_chgr_mode {
 	MAX77759_CHGR_MODE_OFF = 0x0,
+	MAX77759_CHGR_MODE_BUCK_ON = 0x4,
 	MAX77759_CHGR_MODE_CHG_BUCK_ON = 0x5,
 	MAX77759_CHGR_MODE_OTG_BOOST_ON = 0xA,
 };

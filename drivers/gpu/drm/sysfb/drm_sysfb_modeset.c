@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/dma-mapping.h>
 #include <linux/export.h>
 #include <linux/slab.h>
 
@@ -12,6 +13,7 @@
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_panic.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
@@ -238,6 +240,57 @@ static drm_sysfb_blit_func drm_sysfb_get_blit_func(u32 dst_format, u32 src_forma
 	return NULL;
 }
 
+/*
+ * Lokal (Pixel 6): Eine nicht-kohärente GPU (panfrost) rendert in die hier
+ * angelegten Scanout-Puffer. Vor dem Kopieren in den Framebuffer die
+ * CPU-Cache-Zeilen der gelesenen Zeilen verwerfen, sonst liest die gecachte
+ * Abbildung veraltete Daten (Streifen). Die DMA-Abbildung dafür entsteht in
+ * begin_fb_access (dort ist die Reservierungssperre ohnehin üblich).
+ */
+static void drm_sysfb_prepare_sync(struct drm_device *dev, struct drm_gem_object *obj)
+{
+	struct sg_table *sgt;
+
+	if (!obj || drm_gem_is_imported(obj))
+		return;
+
+	sgt = drm_gem_shmem_get_pages_sgt(to_drm_gem_shmem_obj(obj));
+	if (IS_ERR(sgt))
+		drm_warn_once(dev, "sysfb: kein sg_table für Cache-Sync (%ld)\n", PTR_ERR(sgt));
+}
+
+static void drm_sysfb_sync_for_cpu(struct drm_device *dev, struct drm_gem_object *obj,
+				   size_t start, size_t end)
+{
+	struct sg_table *sgt;
+	struct scatterlist *sg;
+	size_t pos = 0;
+	unsigned int i;
+
+	if (!obj || drm_gem_is_imported(obj))
+		return;
+
+	sgt = to_drm_gem_shmem_obj(obj)->sgt;
+	if (!sgt)
+		return;
+
+	end = min(end, obj->size);
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		size_t len = sg_dma_len(sg);
+
+		if (pos >= end)
+			break;
+		if (pos + len > start) {
+			size_t s = max(start, pos);
+			size_t e = min(end, pos + len);
+
+			dma_sync_single_range_for_cpu(dev->dev, sg_dma_address(sg),
+						      s - pos, e - s, DMA_FROM_DEVICE);
+		}
+		pos += len;
+	}
+}
+
 int drm_sysfb_plane_helper_begin_fb_access(struct drm_plane *plane,
 					   struct drm_plane_state *plane_state)
 {
@@ -273,6 +326,8 @@ int drm_sysfb_plane_helper_begin_fb_access(struct drm_plane *plane,
 		goto err_drm_gem_end_shadow_fb_access;
 	}
 	sysfb_plane_state->blit_to_crtc = blit_to_crtc;
+
+	drm_sysfb_prepare_sync(dev, fb->obj[0]);
 
 	return 0;
 
@@ -358,6 +413,10 @@ void drm_sysfb_plane_helper_atomic_update(struct drm_plane *plane, struct drm_at
 
 		if (!drm_rect_intersect(&dst_clip, &damage))
 			continue;
+
+		drm_sysfb_sync_for_cpu(dev, fb->obj[0],
+				       fb->offsets[0] + damage.y1 * fb->pitches[0],
+				       fb->offsets[0] + damage.y2 * fb->pitches[0]);
 
 		iosys_map_incr(&dst, drm_fb_clip_offset(dst_pitch, dst_format, &dst_clip));
 		blit_to_crtc(&dst, &dst_pitch, shadow_plane_state->data, fb, &damage,

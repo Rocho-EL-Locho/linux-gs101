@@ -2,6 +2,7 @@
 
 #include <linux/aperture.h>
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
 #include <linux/minmax.h>
 #include <linux/of_address.h>
 #include <linux/of_clk.h>
@@ -29,6 +30,7 @@
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_of.h>
+#include <drm/drm_prime.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 
@@ -887,8 +889,85 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 
 DEFINE_DRM_GEM_FOPS(simpledrm_fops);
 
+/*
+ * Lokal (Pixel 6): Userspace-Abbildungen write-combined. Mesa (panfrost)
+ * liest importierte Puffer ohne Cache-Sync über deren mmap und setzt dabei
+ * WC voraus; gecacht kämen veraltete Zeilen (Blöcke in der App-Übersicht).
+ * Die Kernel-Abbildung zum Kopieren bleibt gecacht (Sync in drm_sysfb).
+ */
+static int simpledrm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
+{
+	int ret;
+
+	ret = drm_gem_shmem_object_mmap(obj, vma);
+	if (!ret && !drm_gem_is_imported(obj))
+		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+
+	return ret;
+}
+
+/*
+ * Lokal (Pixel 6): Beim Anheften (Export an panfrost) die CPU-Caches der
+ * Seiten zurückschreiben. Der Kernel nullt neue Seiten über den Cache; der
+ * Import bildet mit DMA_ATTR_SKIP_CPU_SYNC ab. Ohne Clean verdrängt die CPU
+ * später die schmutzigen Null-Zeilen über das GPU-Ergebnis (64-Byte-Lücken).
+ */
+static int simpledrm_gem_pin(struct drm_gem_object *obj)
+{
+	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
+	struct sg_table *sgt;
+	int ret;
+
+	ret = drm_gem_shmem_pin_locked(shmem);
+	if (ret || drm_gem_is_imported(obj))
+		return ret;
+
+	sgt = drm_prime_pages_to_sg(obj->dev, shmem->pages, obj->size >> PAGE_SHIFT);
+	if (IS_ERR(sgt)) {
+		drm_warn_once(obj->dev, "Cache-Clean: kein sg_table (%ld)\n", PTR_ERR(sgt));
+		return 0;
+	}
+
+	if (!dma_map_sgtable(obj->dev->dev, sgt, DMA_TO_DEVICE, 0))
+		dma_unmap_sgtable(obj->dev->dev, sgt, DMA_TO_DEVICE, DMA_ATTR_SKIP_CPU_SYNC);
+	else
+		drm_warn_once(obj->dev, "Cache-Clean: dma_map_sgtable fehlgeschlagen\n");
+
+	sg_free_table(sgt);
+	kfree(sgt);
+
+	return 0;
+}
+
+static const struct drm_gem_object_funcs simpledrm_gem_funcs = {
+	.free = drm_gem_shmem_object_free,
+	.print_info = drm_gem_shmem_object_print_info,
+	.pin = simpledrm_gem_pin,
+	.unpin = drm_gem_shmem_object_unpin,
+	.get_sg_table = drm_gem_shmem_object_get_sg_table,
+	.vmap = drm_gem_shmem_object_vmap,
+	.vunmap = drm_gem_shmem_object_vunmap,
+	.mmap = simpledrm_gem_mmap,
+	.vm_ops = &drm_gem_shmem_vm_ops,
+};
+
+static struct drm_gem_object *simpledrm_gem_create_object(struct drm_device *dev,
+							  size_t size)
+{
+	struct drm_gem_shmem_object *obj;
+
+	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
+	if (!obj)
+		return ERR_PTR(-ENOMEM);
+
+	obj->base.funcs = &simpledrm_gem_funcs;
+
+	return &obj->base;
+}
+
 static struct drm_driver simpledrm_driver = {
 	DRM_GEM_SHMEM_DRIVER_OPS,
+	.gem_create_object	= simpledrm_gem_create_object,
 	DRM_FBDEV_SHMEM_DRIVER_OPS,
 	.name			= DRIVER_NAME,
 	.desc			= DRIVER_DESC,
@@ -932,6 +1011,15 @@ static int simpledrm_probe(struct platform_device *pdev)
 		return PTR_ERR(sdev);
 	sysfb = &sdev->sysfb;
 	dev = &sysfb->dev;
+
+	/*
+	 * Lokal (Pixel 6): Die Puffer werden nur für den Cache-Sync per DMA-API
+	 * abgebildet. Mit der 32-Bit-Standardmaske landeten Seiten über 4 GiB in
+	 * swiotlb-Bounce-Puffern, deren Rückkopie die GPU-Daten überschriebe.
+	 */
+	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
+	if (ret)
+		drm_warn(dev, "64-Bit-DMA-Maske nicht gesetzt (%d)\n", ret);
 
 	ret = drm_dev_register(dev, 0);
 	if (ret)

@@ -383,10 +383,13 @@
 				regulator-always-on;
 			};
 
-			ldo16m {
+			vdd085_pcie0: ldo16m {
 				regulator-name = "vdd085_pcie0";
 				regulator-min-microvolt = <725000>;
 				regulator-max-microvolt = <1300000>;
+				/* Lokal (Telefonie): wie Android, s. vdd085_pcie1 */
+				regulator-always-on;
+				google,opmode-suspend;
 			};
 
 			vdd085_pcie1: ldo17m {
@@ -401,16 +404,18 @@
 				 * nicht der Treiber. Sonst nimmt das Regler-
 				 * Aufräumen nach deep sie wenige ms vor dem
 				 * Link-Training weg (kein Link, 2026-11-24).
-				 * PCIe0 (Modem, ungenutzt) bleibt abschaltbar.
 				 */
 				regulator-always-on;
 				google,opmode-suspend;
 			};
 
-			ldo18m {
+			vdd18_pcie0: ldo18m {
 				regulator-name = "vdd18_pcie0";
 				regulator-min-microvolt = <1600000>;
 				regulator-max-microvolt = <1950000>;
+				/* Lokal (Telefonie): wie Android, s. vdd085_pcie1 */
+				regulator-always-on;
+				google,opmode-suspend;
 			};
 
 			vdd18_pcie1: ldo19m {
@@ -425,7 +430,6 @@
 				 * nicht der Treiber. Sonst nimmt das Regler-
 				 * Aufräumen nach deep sie wenige ms vor dem
 				 * Link-Training weg (kein Link, 2026-11-24).
-				 * PCIe0 (Modem, ungenutzt) bleibt abschaltbar.
 				 */
 				regulator-always-on;
 				google,opmode-suspend;

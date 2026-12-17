@@ -2192,13 +2192,86 @@
 			};
 		};
 
+		cmu_hsi1: clock-controller@11800000 {
+			compatible = "google,gs101-cmu-hsi1";
+			reg = <0x11800000 0x10000>;
+			#clock-cells = <1>;
+			clocks = <&ext_24_5m>,
+				 <&cmu_top CLK_DOUT_CMU_HSI1_BUS>,
+				 <&cmu_top CLK_DOUT_CMU_HSI1_PCIE>;
+			clock-names = "oscclk", "bus", "pcie";
+			samsung,sysreg = <&sysreg_hsi1>;
+		};
+
+		sysreg_hsi1: syscon@11820000 {
+			compatible = "google,gs101-hsi1-sysreg", "syscon";
+			reg = <0x11820000 0x10000>;
+			clocks = <&cmu_hsi1 CLK_GOUT_HSI1_SYSREG_HSI1_PCLK>;
+		};
+
 		pinctrl_hsi1: pinctrl@11840000 {
 			compatible = "google,gs101-pinctrl";
 			reg = <0x11840000 0x00001000>;
-			/* TODO: update once support for this CMU exists */
-			clocks = <0>;
+			clocks = <&cmu_hsi1 CLK_GOUT_HSI1_GPIO_HSI1_PCLK>;
 			clock-names = "pclk";
 			interrupts = <GIC_SPI 471 IRQ_TYPE_LEVEL_HIGH 0>;
+		};
+
+		/*
+		 * PCIe-Kanal 0 (HSI1, „GEN4_0“, Instanz 003): Modem (Telefonie
+		 * M.1, lokal). Werte wie Androids gs101.dtsi (pcie_0) und das
+		 * Board-DT; „cmu“ (OSCCLK-Gating) fasst Android nur an Kanal 1 an.
+		 */
+		pcie_0: pcie@11920000 {
+			compatible = "google,gs101-pcie-modem";
+			use-sicd = "true";
+			reg = <0x11920000 0x2000>,
+			      <0x11950000 0x2000>,
+			      <0x11940000 0x1000>,
+			      <0x11c00000 0x301000>,
+			      <0x40ffe000 0x2000>,
+			      <0x11900000 0x1000>;
+			reg-names = "elbi", "phy", "pcs", "dbi", "config", "ia";
+			ranges = <0x82000000 0 0x40000000 0x40000000 0 0xff0000>;
+			bus-range = <0x00 0xff>;
+			device_type = "pci";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			num-lanes = <2>;
+			max-link-speed = <3>;
+			dma-coherent;
+			interrupts = <GIC_SPI 472 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN4_0_PCIE_003_PHY_REFCLK_IN>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN4_0_PCIE_003_DBI_ACLK_UG>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN4_0_PCIE_003_MSTR_ACLK_UG>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN4_0_PCIE_003_SLV_ACLK_UG>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN4_0_PCIE_003_I_DRIVER_APB_CLK>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN4_0_PCS_PMA_PHY_UDBG_I_APB_PCLK>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN4_0_PCS_PMA_PIPE_PAL_PCIE_I_APB_PCLK>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN4_0_PCS_PMA_PCIEPHY210X2_QCH_I_APB_PCLK>,
+				 <&cmu_hsi1 CLK_MOUT_HSI1_PCIE_USER>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_UASC_PCIE_GEN4A_DBI_0_ACLK>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_UASC_PCIE_GEN4A_DBI_0_PCLK>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_UASC_PCIE_GEN4A_SLV_0_ACLK>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_UASC_PCIE_GEN4A_SLV_0_PCLK>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_QE_PCIE_GEN4A_HSI1_ACLK>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_QE_PCIE_GEN4A_HSI1_PCLK>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_SSMT_PCIE_IA_GEN4A_0_ACLK>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_SSMT_PCIE_IA_GEN4A_0_PCLK>,
+				 /* I/A-Sequenzer am Ende, wie bei Kanal 1 */
+				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_IA_GEN4A_0_I_CLK>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_IA_GEN4B_0_I_CLK>;
+			clock-names = "phy_refclk", "dbi", "mstr", "slv", "apb",
+				      "pcs_udbg", "pcs_pipe", "pcs_qch", "pcie_user",
+				      "uasc_dbi_aclk", "uasc_dbi_pclk", "uasc_slv_aclk",
+				      "uasc_slv_pclk", "qe_aclk", "qe_pclk", "ssmt_aclk",
+				      "ssmt_pclk", "ia", "ia_b";
+			samsung,pmu-syscon = <&pmu_system_controller 0x3ec0>;
+			samsung,sysreg = <&sysreg_hsi1 0x704>;	/* Shareability (IOCC) */
+			pinctrl-names = "default";
+			pinctrl-0 = <&pcie0_clkreq &pcie0_perst>;
+			reset-gpios = <&gph0 0 GPIO_ACTIVE_LOW>;
+			status = "disabled";
 		};
 
 		cmu_hsi2: clock-controller@14400000 {

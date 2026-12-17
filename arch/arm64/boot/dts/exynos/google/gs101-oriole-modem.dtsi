@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Pixel 6 (oriole): Modem Exynos 5123 an PCIe-Kanal 0 (Telefonie M.1).
+ *
+ * Die Knoten „cpif“ und „cp_shmem“ sind wörtlich Androids Board-DT (Stock-
+ * dtbo, Fragment „modemif“) für Googles Modemtreiber cpif: Lage der Ringpuffer
+ * im gemeinsamen Speicher, Bits der Statuswörter und die Kanäle. Ohne „s2mpu“
+ * (Stufe-2-Schutz, bei uns ohne Treiber). Ohne geladenen cpif rührt sie
+ * niemand an, das Modem bleibt aus.
+ *
+ * Lokal für das Pixel 6, nicht für upstream.
+ */
+
+/ {
+	reserved-memory {
+		/* Adressen wie Android: das Modem bekommt sie als feste Fenster */
+		cp_rmem_1: cp-rmem-1@e8000000 {
+			reg = <0x0 0xe8000000 0x1c00000>;	/* Empfang (PKTPROC) */
+			rmem_index = <2>;
+		};
+
+		cp_rmem_2: cp-rmem-2@ee000000 {
+			reg = <0x0 0xee000000 0x400000>;	/* Senden (PKTPROC_UL) */
+			rmem_index = <3>;
+		};
+
+		cp_rmem: cp-rmem@f0000000 {
+			reg = <0x0 0xf0000000 0x800000>;	/* IPC */
+			rmem_index = <0>;
+		};
+
+		cp_msi_rmem: cp-msi-rmem@f6200000 {
+			reg = <0x0 0xf6200000 0x1000>;		/* Zieladresse der MSI */
+			rmem_index = <1>;
+		};
+	};
+
+	cpif {
+		compatible = "samsung,exynos-cp";
+		status = "okay";
+		pci_ch_num = <0x00>;
+		pci_db_addr = <0x40060000>;
+		cpboot_spi_bus_num = <0x09>;
+		mif,name = "s5123";
+		mif,cp_num = <0x00>;
+		mif,modem_type = <0x01>;
+		mif,protocol = <0x01>;
+		mif,ipc_version = <0x32>;
+		mif,link_type = <0x01>;
+		mif,link_name = "PCIE";
+		mif,link_attrs = <0xfc8>;
+		mif,interrupt_types = <0x01>;
+		mif,capability_check = <0x01>;
+		mif,int_ap2cp_msg = <0x00>;
+		mif,int_ap2cp_wakeup = <0x01>;
+		mif,int_ap2cp_status = <0x02>;
+		mif,int_ap2cp_active = <0x03>;
+		mif,int_ap2cp_lcd_status = <0x04>;
+		mif,int_ap2cp_pcie_link_ack = <0x0e>;
+		mif,int_ap2cp_uart_noti = <0x0f>;
+		mif,irq_cp2ap_msg = <0x00>;
+		mif,irq_cp2ap_status = <0x02>;
+		mif,irq_cp2ap_active = <0x03>;
+		mif,irq_cp2ap_wakelock = <0x08>;
+		mif,irq_cp2ap_ratmode = <0x09>;
+		legacy_fmt_head_tail_offset = <0x08>;
+		legacy_fmt_buffer_offset = <0x1000>;
+		legacy_fmt_txq_size = <0x1000>;
+		legacy_fmt_rxq_size = <0x1000>;
+		legacy_raw_head_tail_offset = <0x18>;
+		legacy_raw_buffer_offset = <0x3000>;
+		legacy_raw_txq_size = <0x1fd000>;
+		legacy_raw_rxq_size = <0x200000>;
+		legacy_raw_rx_buffer_cached = <0x00>;
+		offset_srinfo_offset = <0x64>;
+		offset_capability_offset = <0x70>;
+		offset_boot_indicator = <0x90>;
+		srinfo_offset = <0x300>;
+		srinfo_size = <0x400>;
+		capability_offset = <0xa0>;
+		ap_capability_0 = <0x00>;
+		ap_capability_1 = <0x00>;
+		ap2cp_msg = <0x02 0x800>;
+		cp2ap_msg = <0x02 0x804>;
+		ap2cp_united_status = <0x02 0x808>;
+		cp2ap_united_status = <0x02 0x80c>;
+		ap2cp_kerneltime = <0x02 0x824>;
+		ap2cp_handover_block_info = <0x02 0x82c>;
+		sbi_lcd_status_mask = <0x01>;
+		sbi_lcd_status_pos = <0x1b>;
+		sbi_crash_type_mask = <0x0f>;
+		sbi_crash_type_pos = <0x17>;
+		sbi_uart_noti_mask = <0x01>;
+		sbi_uart_noti_pos = <0x10>;
+		sbi_ds_det_mask = <0x03>;
+		sbi_ds_det_pos = <0x0e>;
+		sbi_pda_active_mask = <0x01>;
+		sbi_pda_active_pos = <0x05>;
+		sbi_ap_status_mask = <0x0f>;
+		sbi_ap_status_pos = <0x01>;
+		sbi_cp_rat_mode_mask = <0x3f>;
+		sbi_cp_rat_mode_pos = <0x1a>;
+		sbi_cp2ap_wakelock_mask = <0x01>;
+		sbi_cp2ap_wakelock_pos = <0x06>;
+		sbi_lte_active_mask = <0x01>;
+		sbi_lte_active_pos = <0x05>;
+		sbi_cp_status_mask = <0x0f>;
+		sbi_cp_status_pos = <0x01>;
+		sbi_ap2cp_kerneltime_sec_mask = <0xfff>;
+		sbi_ap2cp_kerneltime_sec_pos = <0x14>;
+		sbi_ap2cp_kerneltime_usec_mask = <0xfffff>;
+		sbi_ap2cp_kerneltime_usec_pos = <0x00>;
+		pktproc_use_36bit_addr = <0x00>;
+		pktproc_cp_base = <0x00 0x20000000>;
+		pktproc_dl_support = <0x01>;
+		pktproc_dl_version = <0x02>;
+		pktproc_dl_info_rgn_offset = <0x00>;
+		pktproc_dl_info_rgn_size = <0x1000>;
+		pktproc_dl_desc_rgn_offset = <0x1000>;
+		pktproc_dl_desc_rgn_size = <0xff000>;
+		pktproc_dl_buff_rgn_offset = <0x100000>;
+		pktproc_dl_buff_rgn_size = <0x1b00000>;
+		pktproc_dl_info_rgn_cached = <0x01>;
+		pktproc_dl_desc_rgn_cached = <0x01>;
+		pktproc_dl_buff_rgn_cached = <0x01>;
+		pktproc_dl_desc_mode = <0x01>;
+		pktproc_dl_num_queue = <0x01>;
+		pktproc_dl_use_exclusive_irq = <0x00>;
+		pktproc_dl_use_hw_iocc = <0x01>;
+		pktproc_dl_max_packet_size = <0x800>;
+		pktproc_dl_use_dedicated_baaw = <0x00>;
+		pktproc_ul_support = <0x01>;
+		pktproc_ul_info_rgn_offset = <0x6000000>;
+		pktproc_ul_info_rgn_size = <0x1000>;
+		pktproc_ul_desc_rgn_offset = <0x6001000>;
+		pktproc_ul_desc_rgn_size = <0x20000>;
+		pktproc_ul_buff_rgn_offset = <0x6021000>;
+		pktproc_ul_buff_rgn_size = <0x3df000>;
+		pktproc_ul_padding_required = <0x01>;
+		pktproc_ul_num_queue = <0x02>;
+		pktproc_ul_max_packet_size = <0x800>;
+		pktproc_ul_info_rgn_cached = <0x01>;
+		pktproc_ul_desc_rgn_cached = <0x01>;
+		pktproc_ul_buff_rgn_cached = <0x01>;
+		pktproc_ul_use_hw_iocc = <0x01>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&s5100_ap2cp_cp_pwr_on &s5100_ap2cp_cp_nreset_n
+			     &s5100_cp2ap_cp_ps_hold &s5100_ap2cp_wakeup
+			     &s5100_cp2ap_wakeup &s5100_ap2cp_dump_noti
+			     &s5100_ap2cp_pda_active &s5100_cp2ap_phone_active>;
+		gpio_ap2cp_wake_up = <&gph0 2 GPIO_ACTIVE_HIGH>;
+		gpio_ap2cp_dump_noti = <&gph0 3 GPIO_ACTIVE_HIGH>;
+		gpio_ap2cp_cp_pwr_on = <&gph1 0 GPIO_ACTIVE_HIGH>;
+		gpio_ap2cp_pda_active = <&gph1 1 GPIO_ACTIVE_HIGH>;
+		gpio_ap2cp_nreset_n = <&gph1 3 GPIO_ACTIVE_HIGH>;
+		gpio_cp2ap_wake_up = <&gpa8 4 GPIO_ACTIVE_HIGH>;
+		gpio_cp2ap_cp_ps_hold = <&gpa9 5 GPIO_ACTIVE_HIGH>;
+		gpio_cp2ap_phone_active = <&gpa8 5 GPIO_ACTIVE_HIGH>;
+
+		cpif_tpmon {
+			trigger_msec_min = <0x1f4>;
+			trigger_msec_max = <0x5dc>;
+			monitor_interval_msec = <0x3e8>;
+			monitor_hold_msec = <0xbb8>;
+			monitor_stop_mbps = <0x0f>;
+			boost_hold_msec = <0x1770>;
+
+			tpmon_rps {
+				boost_name = "RPS";
+				target = <0x00>;
+				extra_idx = <0x00>;
+				level = <0x03 0x30 0xc0>;
+
+				boost0 {
+					enable = <0x01>;
+					measure = <0x00>;
+					proto = <0x00>;
+					boost_threshold = <0xfa 0x640>;
+					unboost_threshold_mbps = <0x64 0x258>;
+				};
+			};
+
+			tpmon_gro_flush_time {
+				boost_name = "GRO";
+				target = <0x01>;
+				extra_idx = <0x00>;
+				level = <0x3d090 0x1e8480>;
+
+				boost0 {
+					enable = <0x01>;
+					measure = <0x00>;
+					proto = <0x00>;
+					boost_threshold = <0x64>;
+					unboost_threshold_mbps = <0x32>;
+				};
+			};
+
+			tpmon_mif {
+				boost_name = "MIF";
+				target = <0x02>;
+				extra_idx = <0x00>;
+				level = <0x00 0xf78f0>;
+
+				boost0 {
+					enable = <0x01>;
+					measure = <0x00>;
+					proto = <0x01>;
+					boost_threshold = <0x44c>;
+					unboost_threshold_mbps = <0x190>;
+				};
+			};
+
+			tpmon_cpu_cl0 {
+				boost_name = "CL0";
+				target = <0x09>;
+				extra_idx = <0x00>;
+				level = <0x00 0x104410 0x137090>;
+
+				boost0 {
+					enable = <0x00>;
+					measure = <0x00>;
+					proto = <0x01>;
+					boost_threshold = <0x64 0x12c>;
+					unboost_threshold_mbps = <0x28 0x78>;
+				};
+			};
+
+			tpmon_cpu_cl1 {
+				boost_name = "CL1";
+				target = <0x0a>;
+				extra_idx = <0x04>;
+				level = <0x00 0x196018>;
+
+				boost0 {
+					enable = <0x01>;
+					measure = <0x00>;
+					proto = <0x00>;
+					boost_threshold = <0x7d0>;
+					unboost_threshold_mbps = <0x320>;
+				};
+			};
+
+			tpmon_pcie_low_power {
+				boost_name = "PCIE_LP";
+				target = <0x03>;
+				extra_idx = <0x00>;
+				level = <0x01 0x00>;
+
+				boost0 {
+					enable = <0x01>;
+					measure = <0x00>;
+					proto = <0x00>;
+					boost_threshold = <0xbb8>;
+					unboost_threshold_mbps = <0x4b0>;
+				};
+			};
+
+			tpmon_irq_affinity_0 {
+				boost_name = "IRQ_0";
+				target = <0x05>;
+				extra_idx = <0x03>;
+				level = <0x04 0x20>;
+
+				boost0 {
+					enable = <0x00>;
+					measure = <0x00>;
+					proto = <0x00>;
+					boost_threshold = <0x1f4>;
+					unboost_threshold_mbps = <0xc8>;
+				};
+			};
+
+			tpmon_irq_dit {
+				boost_name = "IRQ_DIT";
+				target = <0x06>;
+				extra_idx = <0x00>;
+				level = <0x04 0x20>;
+
+				boost0 {
+					enable = <0x01>;
+					measure = <0x00>;
+					proto = <0x00>;
+					boost_threshold = <0xfa>;
+					unboost_threshold_mbps = <0x64>;
+				};
+
+				boost1 {
+					enable = <0x01>;
+					measure = <0x02>;
+					proto = <0x00>;
+					boost_threshold = <0x1770>;
+					unboost_threshold_mbps = <0x7d0>;
+				};
+
+				boost2 {
+					enable = <0x01>;
+					measure = <0x03>;
+					proto = <0x00>;
+					boost_threshold = <0x1b58>;
+					unboost_threshold_mbps = <0x7d0>;
+				};
+			};
+		};
+
+		iodevs {
+
+			io_device_0 {
+				iod,name = "umts_ipc";
+				iod,ch = <0xf5>;
+				iod,format = <0x00>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x2000>;
+				iod,ch_count = <0x02>;
+			};
+
+			io_device_1 {
+				iod,name = "umts_rfs0";
+				iod,ch = <0x29>;
+				iod,format = <0x01>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_2 {
+				iod,name = "umts_router";
+				iod,ch = <0x15>;
+				iod,format = <0x01>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_3 {
+				iod,name = "umts_dm0";
+				iod,ch = <0x51>;
+				iod,format = <0x01>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x4000>;
+			};
+
+			io_device_4 {
+				iod,name = "umts_loopback";
+				iod,ch = <0x52>;
+				iod,format = <0x01>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_5 {
+				iod,name = "rmnet";
+				iod,ch = <0xb5>;
+				iod,format = <0x01>;
+				iod,io_type = <0x02>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x2000>;
+				iod,ch_count = <0x1e>;
+			};
+
+			io_device_6 {
+				iod,name = "dummy";
+				iod,ch = <0xd3>;
+				iod,format = <0x01>;
+				iod,io_type = <0x02>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_7 {
+				iod,name = "multipdp";
+				iod,ch = <0x00>;
+				iod,format = <0x03>;
+				iod,io_type = <0x03>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_8 {
+				iod,name = "umts_boot0";
+				iod,ch = <0xf1>;
+				iod,format = <0x04>;
+				iod,io_type = <0x00>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x200>;
+			};
+
+			io_device_9 {
+				iod,name = "umts_rcs0";
+				iod,ch = <0x5b>;
+				iod,format = <0x00>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_10 {
+				iod,name = "umts_rcs1";
+				iod,ch = <0x5c>;
+				iod,format = <0x01>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_11 {
+				iod,name = "umts_wfc0";
+				iod,ch = <0x5d>;
+				iod,format = <0x00>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_12 {
+				iod,name = "umts_wfc1";
+				iod,ch = <0x5e>;
+				iod,format = <0x01>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_13 {
+				iod,name = "oem_ipc0";
+				iod,ch = <0x81>;
+				iod,format = <0x00>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_14 {
+				iod,name = "oem_ipc1";
+				iod,ch = <0x82>;
+				iod,format = <0x00>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_15 {
+				iod,name = "oem_ipc2";
+				iod,ch = <0x83>;
+				iod,format = <0x00>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_16 {
+				iod,name = "oem_ipc3";
+				iod,ch = <0x84>;
+				iod,format = <0x00>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_17 {
+				iod,name = "oem_ipc4";
+				iod,ch = <0x85>;
+				iod,format = <0x00>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_18 {
+				iod,name = "oem_ipc5";
+				iod,ch = <0x86>;
+				iod,format = <0x00>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_19 {
+				iod,name = "oem_ipc6";
+				iod,ch = <0x87>;
+				iod,format = <0x00>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+
+			io_device_20 {
+				iod,name = "oem_ipc7";
+				iod,ch = <0x88>;
+				iod,format = <0x00>;
+				iod,io_type = <0x01>;
+				iod,link_type = <0x01>;
+				iod,attrs = <0x00>;
+			};
+		};
+	};
+
+	cp_shmem {
+		compatible = "samsung,exynos-cp-shmem";
+		memory-region = <&cp_rmem>, <&cp_msi_rmem>,
+				<&cp_rmem_1>, <&cp_rmem_2>;
+		cp_num = <0x00>;
+		use_mem_map_on_cp = <0x00>;
+
+		regions {
+
+			ipc {
+				region,name = "IPC";
+				region,index = <0x03>;
+				region,rmem = <0x00>;
+				region,offset = <0x00>;
+				region,size = <0x400000>;
+				region,cached = <0x01>;
+			};
+
+			msi {
+				region,name = "MSI";
+				region,index = <0x0b>;
+				region,rmem = <0x01>;
+				region,offset = <0x00>;
+				region,size = <0x1000>;
+				region,cached = <0x00>;
+			};
+
+			pktproc {
+				region,name = "PKTPROC";
+				region,index = <0x07>;
+				region,rmem = <0x02>;
+				region,offset = <0x00>;
+				region,size = <0x1c00000>;
+			};
+
+			pktproc_ul {
+				region,name = "PKTPROC_UL";
+				region,index = <0x08>;
+				region,rmem = <0x03>;
+				region,offset = <0x00>;
+				region,size = <0x400000>;
+			};
+		};
+	};
+};
+
+&pcie_0 {
+	vdd085-supply = <&vdd085_pcie0>;
+	vdd18-supply = <&vdd18_pcie0>;
+	status = "okay";
+};
+
+/* Über SPI lädt der AP dem Modem den ersten Starter, alles Weitere geht über PCIe */
+&usi9 {
+	samsung,mode = <USI_MODE_SPI>;
+	status = "okay";
+};
+
+&spi_9 {
+	pinctrl-0 = <&spi9_bus &spi9_cs_func>;
+	status = "okay";
+
+	cpboot_spi@0 {
+		compatible = "samsung,exynos-cp-spi";
+		reg = <0>;
+		spi-max-frequency = <2150000>;
+
+		controller-data {
+			samsung,spi-feedback-delay = <0>;
+		};
+	};
+};
+
+&spi9_cs_func {
+	samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+	samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
+};
+
+&pinctrl_gpio_alive {
+	s5100_cp2ap_cp_ps_hold: s5100-cp2ap-cp-ps-hold-pins {
+		samsung,pins = "gpa9-5";
+		samsung,pin-function = <GS101_PIN_FUNC_EINT>;
+		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+	};
+};
+
+&pinctrl_far_alive {
+	s5100_cp2ap_wakeup: s5100-cp2ap-wakeup-pins {
+		samsung,pins = "gpa8-4";
+		samsung,pin-function = <GS101_PIN_FUNC_EINT>;
+		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+	};
+
+	s5100_cp2ap_phone_active: s5100-cp2ap-phone-active-pins {
+		samsung,pins = "gpa8-5";
+		samsung,pin-function = <GS101_PIN_FUNC_EINT>;
+		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+	};
+};
+
+&pinctrl_hsi1 {
+	s5100_ap2cp_cp_nreset_n: s5100-ap2cp-cp-nreset-n-pins {
+		samsung,pins = "gph1-3";
+		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+		samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
+	};
+
+	s5100_ap2cp_cp_pwr_on: s5100-ap2cp-cp-pwr-on-pins {
+		samsung,pins = "gph1-0";
+		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+		samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
+	};
+
+	s5100_ap2cp_pda_active: s5100-ap2cp-pda-active-pins {
+		samsung,pins = "gph1-1";
+		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+		samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
+	};
+
+	s5100_ap2cp_wakeup: s5100-ap2cp-wakeup-pins {
+		samsung,pins = "gph0-2";
+		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+		samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
+	};
+
+	s5100_ap2cp_dump_noti: s5100-ap2cp-dump-noti-pins {
+		samsung,pins = "gph0-3";
+		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+		samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
+	};
+};

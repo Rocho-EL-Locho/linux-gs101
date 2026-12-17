@@ -14,12 +14,15 @@
 #include <linux/backlight.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
 #include <linux/seq_file.h>
+#include <linux/workqueue.h>
 
 #include <drm/display/drm_dsc.h>
 #include <drm/drm_mipi_dsi.h>
@@ -29,9 +32,28 @@
 #include <drm/drm_connector.h>
 #include <video/mipi_display.h>
 
-#define S6E3FC3_BL_MAX		2047	/* Normalbereich; HBM (bis 4095) gesperrt */
+#define S6E3FC3_BL_MAX		2047	/* Normalbereich bis 500 Nits; darüber nur "sonne" */
 #define S6E3FC3_BL_MIN		4
 #define S6E3FC3_BL_DEFAULT	1023
+
+/* MIPI_DCS_WRITE_CONTROL_DISPLAY (0x53), Namen wie Android */
+#define S6E3FC3_WRCTRLD_DIMMING	0x08
+#define S6E3FC3_WRCTRLD_BCTRL	0x20
+#define S6E3FC3_WRCTRLD_HBM	0xc0
+
+/*
+ * Sonnenmodus (HBM, 550-800 Nits, Stufe 2048-4095) wie Android: nur bei 90 Hz und
+ * höchstens 5 Minuten in jeder halben Stunde, eingeschaltet nur mit mindestens einer
+ * Minute Rest (displayconfig highBrightnessMode, HighBrightnessModeController).
+ * Die Grenze steht hier und nicht im Userspace, weil sie das Panel schützt.
+ */
+#define S6E3FC3_HBM_MIN		2048
+#define S6E3FC3_HBM_MAX		4095
+#define S6E3FC3_HBM_FENSTER_MS	(1800 * 1000)
+#define S6E3FC3_HBM_ZEIT_MS	(300 * 1000)
+#define S6E3FC3_HBM_REST_MS	(60 * 1000)
+#define S6E3FC3_HBM_DIMMEN_MS	5000	/* kHbmDimmingTimeUs */
+#define S6E3FC3_HBM_ZEITEN	16
 
 struct s6e3fc3 {
 	struct drm_panel panel;
@@ -53,6 +75,17 @@ struct s6e3fc3 {
 	u8 id[3];		/* zuletzt gelesene Panel-ID */
 	u8 power_mode;		/* zuletzt gelesener Power-Mode */
 	const char *state_when;	/* wann gelesen („Übernahme“, „an“, „aus“) */
+
+	int sonne;		/* gewünschte HBM-Stufe, 0 = aus */
+	bool hbm;		/* das Panel steht im HBM */
+	bool dimmen;		/* DIMMING-Bit nach einem Wechsel noch gesetzt */
+	s64 dimmen_bis;
+	struct {
+		s64 von, bis;	/* ms seit dem Start, Schlaf zählt mit */
+	} hbm_zeit[S6E3FC3_HBM_ZEITEN];	/* HBM-Zeiten; die letzte läuft, solange hbm */
+	unsigned int hbm_n;
+	unsigned int hbm_zahl;
+	struct delayed_work hbm_work;
 };
 
 /*
@@ -129,6 +162,183 @@ static void s6e3fc3_reset(struct s6e3fc3 *ctx)
 	usleep_range(10000, 11000);
 }
 
+static s64 s6e3fc3_jetzt(void)
+{
+	return ktime_to_ms(ktime_get_boottime());
+}
+
+/* wie calculateRemainingTime(): noch erlaubte HBM-Zeit in der letzten halben Stunde */
+static s64 s6e3fc3_hbm_rest(struct s6e3fc3 *ctx, s64 jetzt)
+{
+	const s64 ab = jetzt - S6E3FC3_HBM_FENSTER_MS;
+	s64 summe = 0;
+	unsigned int i;
+
+	for (i = 0; i < ctx->hbm_n; i++) {
+		const bool laeuft = ctx->hbm && i == ctx->hbm_n - 1;
+		const s64 bis = laeuft ? jetzt : ctx->hbm_zeit[i].bis;
+
+		if (bis > ab)
+			summe += bis - max(ctx->hbm_zeit[i].von, ab);
+	}
+	return max(S6E3FC3_HBM_ZEIT_MS - summe, 0);
+}
+
+/* HBM-Zeit beginnen oder beenden */
+static void s6e3fc3_hbm_buchen(struct s6e3fc3 *ctx, bool an)
+{
+	const s64 jetzt = s6e3fc3_jetzt();
+
+	if (an == ctx->hbm)
+		return;
+	if (!an) {
+		ctx->hbm_zeit[ctx->hbm_n - 1].bis = jetzt;
+		ctx->hbm = false;
+		return;
+	}
+	if (ctx->hbm_n && ctx->hbm_zeit[0].bis < jetzt - S6E3FC3_HBM_FENSTER_MS) {
+		ctx->hbm_n--;
+		memmove(&ctx->hbm_zeit[0], &ctx->hbm_zeit[1],
+			ctx->hbm_n * sizeof(ctx->hbm_zeit[0]));
+	}
+	if (ctx->hbm_n == S6E3FC3_HBM_ZEITEN) {
+		/* kein Platz: die zwei ältesten zusammenfassen, die Pause zählt dann mit */
+		ctx->hbm_zeit[0].bis = ctx->hbm_zeit[1].bis;
+		ctx->hbm_n--;
+		memmove(&ctx->hbm_zeit[1], &ctx->hbm_zeit[2],
+			(ctx->hbm_n - 1) * sizeof(ctx->hbm_zeit[0]));
+	}
+	ctx->hbm_zeit[ctx->hbm_n].von = jetzt;
+	ctx->hbm_n++;
+	ctx->hbm_zahl++;
+	ctx->hbm = true;
+}
+
+/*
+ * Helligkeit ans Panel, nur Geändertes. HBM gilt nur, solange die normale
+ * Helligkeit ganz oben steht: Regelt der Nutzer oder der Compositor herunter,
+ * endet es von selbst. Beim Wechsel blendet das Panel über (DIMMING-Bit, 5 s).
+ */
+static int s6e3fc3_send_level(struct s6e3fc3 *ctx, int level)
+{
+	const bool hbm = ctx->sonne && level >= S6E3FC3_BL_MAX && ctx->hz == 90 &&
+			 (ctx->hbm ||
+			  s6e3fc3_hbm_rest(ctx, s6e3fc3_jetzt()) >= S6E3FC3_HBM_REST_MS);
+	u8 ctrl = S6E3FC3_WRCTRLD_BCTRL;
+	int ret;
+
+	if (hbm) {
+		level = ctx->sonne;
+		ctrl |= S6E3FC3_WRCTRLD_HBM;
+	}
+	if (hbm != ctx->hbm) {
+		ctrl |= S6E3FC3_WRCTRLD_DIMMING;
+		ret = mipi_dsi_dcs_write_buffer(ctx->dsi,
+						(u8[]){ MIPI_DCS_WRITE_CONTROL_DISPLAY, ctrl }, 2);
+		if (ret < 0)
+			return ret;
+		s6e3fc3_hbm_buchen(ctx, hbm);
+		ctx->dimmen = true;
+		ctx->dimmen_bis = s6e3fc3_jetzt() + S6E3FC3_HBM_DIMMEN_MS;
+		mod_delayed_work(system_freezable_wq, &ctx->hbm_work,
+				 msecs_to_jiffies(S6E3FC3_HBM_DIMMEN_MS));
+	}
+	/*
+	 * Gleichen Wert nicht erneut senden: drm_panel_enable() ruft direkt
+	 * nach dem Einschalten backlight_enable() – da ist TE schon an, aber
+	 * noch kein Bild übertragen, und der DSIM sperrt Befehle.
+	 */
+	if (level == ctx->bl_sent)
+		return 0;
+	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, level);
+	ctx->bl_sent = ret ? -1 : level;
+	return ret;
+}
+
+/* Überblenden beenden, Zeitgrenze durchsetzen */
+static void s6e3fc3_hbm_work(struct work_struct *work)
+{
+	struct s6e3fc3 *ctx = container_of(work, struct s6e3fc3, hbm_work.work);
+	s64 jetzt, rest, warte = S64_MAX;
+
+	guard(mutex)(&ctx->lock);
+	if (!ctx->on)
+		return;
+	jetzt = s6e3fc3_jetzt();
+
+	if (ctx->hbm) {
+		rest = s6e3fc3_hbm_rest(ctx, jetzt);
+		if (!rest || ctx->hz != 90) {
+			dev_info(&ctx->dsi->dev, "Sonnenmodus aus: %s\n",
+				 rest ? "Bildrate nicht 90 Hz" : "Zeit aufgebraucht");
+			ctx->sonne = 0;
+			if (s6e3fc3_send_level(ctx, s6e3fc3_user_level(ctx)))
+				dev_err(&ctx->dsi->dev, "Sonnenmodus: Ausschalten gescheitert\n");
+			return;	/* send_level hat die Arbeit für das Überblenden gestellt */
+		}
+		warte = rest;
+	}
+	if (ctx->dimmen) {
+		if (jetzt >= ctx->dimmen_bis) {
+			u8 ctrl = S6E3FC3_WRCTRLD_BCTRL | (ctx->hbm ? S6E3FC3_WRCTRLD_HBM : 0);
+
+			mipi_dsi_dcs_write_buffer(ctx->dsi,
+						  (u8[]){ MIPI_DCS_WRITE_CONTROL_DISPLAY, ctrl }, 2);
+			ctx->dimmen = false;
+		} else {
+			warte = min(warte, ctx->dimmen_bis - jetzt);
+		}
+	}
+	if (warte != S64_MAX)
+		mod_delayed_work(system_freezable_wq, &ctx->hbm_work, msecs_to_jiffies(warte) + 1);
+}
+
+/* lesen: Stufe und Restzeit in s; schreiben: 0 oder 2048-4095 */
+static ssize_t sonne_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct s6e3fc3 *ctx = dev_get_drvdata(dev);
+
+	guard(mutex)(&ctx->lock);
+	return sysfs_emit(buf, "%d %lld\n", ctx->hbm ? ctx->sonne : 0,
+			  div_s64(s6e3fc3_hbm_rest(ctx, s6e3fc3_jetzt()), 1000));
+}
+
+static ssize_t sonne_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct s6e3fc3 *ctx = dev_get_drvdata(dev);
+	unsigned int stufe;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &stufe);
+	if (ret)
+		return ret;
+	if (stufe && (stufe < S6E3FC3_HBM_MIN || stufe > S6E3FC3_HBM_MAX))
+		return -EINVAL;
+
+	guard(mutex)(&ctx->lock);
+	if (!stufe) {
+		ctx->sonne = 0;
+		if (!ctx->on)
+			return count;
+	} else {
+		if (!ctx->on || ctx->adopted)
+			return -EAGAIN;
+		if (!ctx->hbm && s6e3fc3_hbm_rest(ctx, s6e3fc3_jetzt()) < S6E3FC3_HBM_REST_MS)
+			return -EBUSY;
+		ctx->sonne = stufe;
+	}
+	ret = s6e3fc3_send_level(ctx, s6e3fc3_user_level(ctx));
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(sonne);
+
+static struct attribute *s6e3fc3_attrs[] = {
+	&dev_attr_sonne.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(s6e3fc3);
+
 /* Panel-ID und Power-Mode ins Log (Diagnose, Spec 4.3) */
 static void s6e3fc3_log_state(struct s6e3fc3 *ctx, const char *when)
 {
@@ -191,7 +401,8 @@ static int s6e3fc3_init(struct s6e3fc3 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi, 0xc2, 0x14);	/* PPS_MIC_OFF */
 	mipi_dsi_dcs_write_seq_multi(&dsi, 0x9d, 0x01);	/* PPS_DSC_EN */
 	/* Helligkeit (BCTRL), dann Bild an */
-	mipi_dsi_dcs_write_seq_multi(&dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
+	mipi_dsi_dcs_write_seq_multi(&dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY,
+				     S6E3FC3_WRCTRLD_BCTRL);
 	mipi_dsi_dcs_write_var_seq_multi(&dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
 					 level >> 8, level & 0xff);
 	mipi_dsi_dcs_set_display_on_multi(&dsi);
@@ -285,6 +496,10 @@ static int s6e3fc3_disable(struct drm_panel *panel)
 		return 0;
 	}
 	ctx->on = false;
+	/* der Sonnenmodus endet mit dem Display; die Init beginnt normal (0x53 = 0x20) */
+	s6e3fc3_hbm_buchen(ctx, false);
+	ctx->sonne = 0;
+	ctx->dimmen = false;
 	/* nach dem Aus folgt immer Reset + Init; die Init sendet die Bildrate neu */
 	ctx->hz_sent = 0;
 	mipi_dsi_dcs_set_display_off_multi(&dsi);
@@ -331,6 +546,10 @@ static int s6e3fc3_status_show(struct seq_file *s, void *data)
 		   ctx->bl->props.brightness);
 	seq_printf(s, "Bildrate    %u Hz gesendet, %u Hz eingestellt (Befehle %u, davon Leerlauf-Absenkungen %u, Fehler %u)\n",
 		   ctx->hz_sent, ctx->hz, ctx->hz_cmds, ctx->idle_lowers, ctx->hz_errors);
+	seq_printf(s, "Sonnenmodus %s, Stufe %d, %u-mal, Rest %lld s%s\n", ctx->hbm ? "an" : "aus",
+		   ctx->sonne, ctx->hbm_zahl,
+		   div_s64(s6e3fc3_hbm_rest(ctx, s6e3fc3_jetzt()), 1000),
+		   ctx->dimmen ? ", blendet über" : "");
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(s6e3fc3_status);
@@ -408,6 +627,9 @@ int s6e3fc3_set_refresh(struct drm_panel *panel, unsigned int hz)
 		return dsi.accum_err;
 	}
 	ctx->hz_sent = hz;
+	/* Android hält den Sonnenmodus auf 90 Hz: bei 60 Hz beenden */
+	if (ctx->hbm && hz != 90)
+		mod_delayed_work(system_freezable_wq, &ctx->hbm_work, 0);
 	return 1;
 }
 EXPORT_SYMBOL_GPL(s6e3fc3_set_refresh);
@@ -459,7 +681,7 @@ int s6e3fc3_idle_lower(struct drm_panel *panel, int min_dbv, bool *dark)
 	dsi.dsi = ctx->dsi;
 
 	guard(mutex)(&ctx->lock);
-	if (!ctx->on || ctx->hz != 90 || ctx->hz_sent != 90)
+	if (!ctx->on || ctx->hz != 90 || ctx->hz_sent != 90 || ctx->hbm)
 		return 0;
 	if (!s6e3fc3_idle_dbv_ok(ctx->bl_sent, min_dbv)) {
 		*dark = true;
@@ -499,21 +721,11 @@ static int s6e3fc3_bl_update_status(struct backlight_device *bl)
 	struct s6e3fc3 *ctx = bl_get_data(bl);
 	/* Werte < 4 als 4 (Spec 5a 4.3) – auch 0: das Panel kennt kein „aus“ per 0x51 */
 	int level = max(backlight_get_brightness(bl), S6E3FC3_BL_MIN);
-	int ret;
 
 	guard(mutex)(&ctx->lock);
 	if (!ctx->on)
 		return 0;	/* gemerkt, wird beim Einschalten gesetzt */
-	/*
-	 * Gleichen Wert nicht erneut senden: drm_panel_enable() ruft direkt
-	 * nach dem Einschalten backlight_enable() – da ist TE schon an, aber
-	 * noch kein Bild übertragen, und der DSIM sperrt Befehle.
-	 */
-	if (level == ctx->bl_sent)
-		return 0;
-	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, level);
-	ctx->bl_sent = ret ? -1 : level;
-	return ret;
+	return s6e3fc3_send_level(ctx, level);
 }
 
 static const struct backlight_ops s6e3fc3_bl_ops = {
@@ -538,6 +750,9 @@ static int s6e3fc3_probe(struct mipi_dsi_device *dsi)
 	ctx->dsi = dsi;
 	mipi_dsi_set_drvdata(dsi, ctx);
 	ret = devm_mutex_init(dev, &ctx->lock);
+	if (ret)
+		return ret;
+	ret = devm_delayed_work_autocancel(dev, &ctx->hbm_work, s6e3fc3_hbm_work);
 	if (ret)
 		return ret;
 
@@ -628,6 +843,7 @@ static struct mipi_dsi_driver s6e3fc3_driver = {
 	.driver = {
 		.name = "panel-samsung-s6e3fc3",
 		.of_match_table = s6e3fc3_of_match,
+		.dev_groups = s6e3fc3_groups,
 		.suppress_bind_attrs = true,
 	},
 };

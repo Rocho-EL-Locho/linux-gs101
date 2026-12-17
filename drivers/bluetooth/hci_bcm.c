@@ -1770,6 +1770,14 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
 			bcmdev->oper_speed = data->max_speed;
 	}
 
+	/*
+	 * BlueZ trennt beim Systemschlaf sonst alle Verbindungen. Unter Android
+	 * bleiben sie: Der Chip hält sie allein, HOST_WAKE weckt bei Daten, und
+	 * RTS hält sie im Schlaf zurück (samsung_tty).
+	 */
+	if (bcmdev->wie_android)
+		set_bit(HCI_UART_NO_SUSPEND_NOTIFIER, &bcmdev->serdev_hu.flags);
+
 	err = hci_uart_register_device(&bcmdev->serdev_hu, &bcm_proto);
 	if (err)
 		return err;

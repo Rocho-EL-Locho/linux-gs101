@@ -46,6 +46,11 @@
 #define BCM_TYPE52_SIZE 0
 
 #define BCM_AUTOSUSPEND_DELAY	5000 /* default autosleep delay */
+/*
+ * Android hat zwei Stufen: der HAL gibt 0,8 bis 1,6 s nach dem letzten Senden
+ * frei, nitrous wartet weitere 100 ms. Hier gibt es nur eine.
+ */
+#define BCM4389_AUTOSUSPEND_DELAY	1000
 
 #define BCM_NUM_SUPPLIES 2
 
@@ -57,6 +62,8 @@
  * @max_autobaud_speed: max baudrate supported by device in autobaud mode
  * @max_speed: max baudrate supported
  * @bdaddr_from_chosen: BD_ADDR from /chosen/config/bt_addr (Pixel bootloader)
+ * @wie_android: "Bluetooth aus" schaltet den Chip ab, Schlafparameter und
+ *	Zeitgrenze wie Androids nitrous und Bluetooth-HAL (lokal)
  */
 struct bcm_device_data {
 	bool	no_early_set_baudrate;
@@ -65,6 +72,7 @@ struct bcm_device_data {
 	u32	max_autobaud_speed;
 	u32	max_speed;
 	bool	bdaddr_from_chosen;
+	bool	wie_android;
 };
 
 /**
@@ -110,6 +118,9 @@ struct bcm_device_data {
  * @pcm_int_params: keep the initial PCM configuration
  * @use_autobaud_mode: start Bluetooth device in autobaud mode
  * @max_autobaud_speed: max baudrate supported by device in autobaud mode
+ * @bdaddr_from_chosen: BD_ADDR from /chosen/config/bt_addr (Pixel bootloader)
+ * @wie_android: siehe struct bcm_device_data
+ * @eingeschaltet: Chip läuft seit bcm_open(), der erste Setup steht noch aus
  */
 struct bcm_device {
 	/* Must be the first member, hci_serdev.c expects this. */
@@ -150,6 +161,8 @@ struct bcm_device {
 	bool			no_uart_clock_set;
 	bool			use_autobaud_mode;
 	bool			bdaddr_from_chosen;
+	bool			wie_android;
+	bool			eingeschaltet;	/* von bcm_open, erster Setup steht aus */
 	u8			pcm_int_params[5];
 	u32			max_autobaud_speed;
 };
@@ -363,7 +376,8 @@ static int bcm_request_irq(struct bcm_data *bcm)
 
 	device_init_wakeup(bdev->dev, true);
 
-	pm_runtime_set_autosuspend_delay(bdev->dev,
+	pm_runtime_set_autosuspend_delay(bdev->dev, bdev->wie_android ?
+					 BCM4389_AUTOSUSPEND_DELAY :
 					 BCM_AUTOSUSPEND_DELAY);
 	pm_runtime_use_autosuspend(bdev->dev);
 	pm_runtime_set_active(bdev->dev);
@@ -398,6 +412,12 @@ static int bcm_setup_sleep(struct hci_uart *hu)
 	struct bcm_set_sleep_mode sleep_params = default_sleep_params;
 
 	sleep_params.host_wake_active = !bcm->dev->irq_active_low;
+	if (bcm->dev->wie_android) {
+		/* Satz des Bluetooth-HAL für die UART am AP (lpm_setup) */
+		sleep_params.idle_host = 0x18;
+		sleep_params.idle_dev = 0x18;
+		sleep_params.pulsed_host_wake = 0;
+	}
 
 	skb = __hci_cmd_sync(hu->hdev, 0xfc27, sizeof(sleep_params),
 			     &sleep_params, HCI_INIT_TIMEOUT);
@@ -500,7 +520,8 @@ out:
 		/* If oper_speed is set, ldisc/serdev will set the baudrate
 		 * before calling setup()
 		 */
-		if (!bcm->dev->no_early_set_baudrate && !bcm->dev->use_autobaud_mode)
+		if (!bcm->dev->no_early_set_baudrate && !bcm->dev->use_autobaud_mode &&
+		    !bcm->dev->wie_android)
 			hu->oper_speed = bcm->dev->oper_speed;
 
 		err = bcm_gpio_set_power(bcm->dev, true);
@@ -510,6 +531,7 @@ out:
 
 		if (err)
 			goto err_unset_hu;
+		bcm->dev->eingeschaltet = true;
 	}
 
 	mutex_unlock(&bcm_device_lock);
@@ -523,6 +545,72 @@ err_unset_hu:
 	mutex_unlock(&bcm_device_lock);
 	hu->priv = NULL;
 	kfree(bcm);
+	return err;
+}
+
+static void bcm_irq_freigeben(struct bcm_device *bdev)
+{
+	if (IS_ENABLED(CONFIG_PM) && bdev->irq_acquired) {
+		devm_free_irq(bdev->dev, bdev->irq, bdev);
+		bdev->irq_acquired = false;
+		device_init_wakeup(bdev->dev, false);
+		pm_runtime_dont_use_autosuspend(bdev->dev);
+		pm_runtime_disable(bdev->dev);
+	}
+}
+
+/*
+ * "Bluetooth aus" wie nitrous_rfkill_set_power(): Weckleitung und Laufzeit-PM
+ * abgeben, Dev-Wake und danach BT_REG_ON wegnehmen. Die Schnittstelle schließt
+ * hci_uart_close() (HCI_QUIRK_NON_PERSISTENT_SETUP), damit ruhen auch ihre Takte.
+ */
+static int bcm_aus(struct hci_dev *hdev)
+{
+	struct hci_uart *hu = hci_get_drvdata(hdev);
+	struct bcm_device *bdev = serdev_device_get_drvdata(hu->serdev);
+	int err;
+
+	mutex_lock(&bcm_device_lock);
+	bcm_irq_freigeben(bdev);
+	bdev->set_device_wakeup(bdev, false);
+	err = bcm_gpio_set_power(bdev, false);
+	if (err)
+		bt_dev_err(hdev, "Failed to power down");
+	else
+		pm_runtime_set_suspended(bdev->dev);
+	bdev->eingeschaltet = false;
+#ifdef CONFIG_PM
+	bdev->is_suspended = false;
+#endif
+	mutex_unlock(&bcm_device_lock);
+
+	return err;
+}
+
+/* Wiedereinschalten: Chip neu starten (Normalmodus wie in bcm_open) */
+static int bcm_ein(struct hci_uart *hu)
+{
+	struct bcm_data *bcm = hu->priv;
+	struct bcm_device *bdev = bcm->dev;
+	int err = 0;
+
+	mutex_lock(&bcm_device_lock);
+	if (!bdev->eingeschaltet) {
+		bcm_irq_freigeben(bdev);
+		kfree_skb(bcm->rx_skb);
+		bcm->rx_skb = NULL;
+
+		hci_uart_set_flow_control(hu, true);
+		/* noch an, wenn der Kern das Ausschalten ausgelassen hat */
+		if (bdev->res_enabled)
+			err = bcm_gpio_set_power(bdev, false);
+		if (!err)
+			err = bcm_gpio_set_power(bdev, true);
+		hci_uart_set_flow_control(hu, false);
+	}
+	bdev->eingeschaltet = false;
+	mutex_unlock(&bcm_device_lock);
+
 	return err;
 }
 
@@ -547,12 +635,7 @@ static int bcm_close(struct hci_uart *hu)
 	}
 
 	if (bdev) {
-		if (IS_ENABLED(CONFIG_PM) && bdev->irq_acquired) {
-			devm_free_irq(bdev->dev, bdev->irq, bdev);
-			device_init_wakeup(bdev->dev, false);
-			pm_runtime_dont_use_autosuspend(bdev->dev);
-			pm_runtime_disable(bdev->dev);
-		}
+		bcm_irq_freigeben(bdev);
 
 		err = bcm_gpio_set_power(bdev, false);
 		if (err)
@@ -676,6 +759,22 @@ static int bcm_setup(struct hci_uart *hu)
 
 	hu->hdev->set_diag = bcm_set_diag;
 	hu->hdev->set_bdaddr = btbcm_set_bdaddr;
+
+	if (bcm->dev && bcm->dev->wie_android) {
+		err = bcm_ein(hu);
+		if (err)
+			return err;
+
+		/*
+		 * Die Umschaltung vor dem Firmware-Download macht sonst
+		 * hci_uart_setup(), dort ist der Chip aber noch aus.
+		 */
+		if (bcm->dev->oper_speed) {
+			err = bcm_set_baudrate(hu, bcm->dev->oper_speed);
+			if (!err)
+				host_set_baudrate(hu, bcm->dev->oper_speed);
+		}
+	}
 
 	err = btbcm_initialize(hu->hdev, &fw_load_done, use_autobaud_mode);
 	if (err)
@@ -926,6 +1025,10 @@ static int bcm_suspend(struct device *dev)
 	if (!bdev->hu)
 		goto unlock;
 
+	/* Chip aus, Schnittstelle geschlossen: nichts zu tun */
+	if (bdev->wie_android && !bdev->res_enabled)
+		goto unlock;
+
 	if (pm_runtime_active(dev))
 		bcm_suspend_device(dev);
 
@@ -959,6 +1062,11 @@ static int bcm_resume(struct device *dev)
 
 	if (!bdev->hu)
 		goto unlock;
+
+	if (bdev->wie_android && !bdev->res_enabled) {
+		mutex_unlock(&bcm_device_lock);
+		return 0;
+	}
 
 	if (device_may_wakeup(dev) && bdev->irq > 0) {
 		disable_irq_wake(bdev->irq);
@@ -1644,11 +1752,23 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
 		bcmdev->drive_rts_on_open = data->drive_rts_on_open;
 		bcmdev->no_uart_clock_set = data->no_uart_clock_set;
 		bcmdev->bdaddr_from_chosen = data->bdaddr_from_chosen;
+		bcmdev->wie_android = data->wie_android;
 		if (data->max_speed && bcmdev->oper_speed > data->max_speed)
 			bcmdev->oper_speed = data->max_speed;
 	}
 
-	return hci_uart_register_device(&bcmdev->serdev_hu, &bcm_proto);
+	err = hci_uart_register_device(&bcmdev->serdev_hu, &bcm_proto);
+	if (err)
+		return err;
+
+	if (bcmdev->wie_android) {
+		struct hci_dev *hdev = bcmdev->serdev_hu.hdev;
+
+		hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
+		hdev->shutdown = bcm_aus;
+	}
+
+	return 0;
 }
 
 static void bcm_serdev_remove(struct serdev_device *serdev)
@@ -1677,6 +1797,7 @@ static struct bcm_device_data cyw4373a0_device_data = {
 static struct bcm_device_data bcm4389_device_data = {
 	.drive_rts_on_open = true,
 	.bdaddr_from_chosen = true,
+	.wie_android = true,
 };
 
 static struct bcm_device_data cyw55572_device_data = {

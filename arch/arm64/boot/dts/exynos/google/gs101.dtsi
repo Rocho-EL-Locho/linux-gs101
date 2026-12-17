@@ -2225,6 +2225,7 @@
 		 */
 		pcie_0: pcie@11920000 {
 			compatible = "google,gs101-pcie-modem";
+			linux,pci-domain = <1>;		/* WLAN behält 0000 */
 			use-sicd = "true";
 			reg = <0x11920000 0x2000>,
 			      <0x11950000 0x2000>,
@@ -2305,6 +2306,7 @@
 		/* PCIe-Kanal 1 (HSI2, „GEN4_1“, Instanz 003): WLAN, Phase C.1 (lokal) */
 		pcie_1: pcie@14520000 {
 			compatible = "google,gs101-pcie";
+			linux,pci-domain = <0>;
 			/* Lokal: wie Android gs101-common.dtsi (pcie_1, WLAN) – Link an sperrt SICD */
 			use-sicd = "true";
 			reg = <0x14520000 0x2000>,

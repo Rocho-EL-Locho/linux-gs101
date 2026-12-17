@@ -128,15 +128,17 @@ static irqreturn_t gs101_csis_irq(int irq, void *data)
 	writel(fs, base + CSIS_FS_INT_SRC);
 	writel(fe, base + CSIS_FE_INT_SRC);
 
-	if ((fs & BIT(0)) && READ_ONCE(c->dma_stream))	/* Zeitstempel = SOE */
-		gs101_csis_video_frame_start(c, ktime_get_ns());
 	/*
 	 * Bildfehler im Dauerbetrieb: Die WDMA hat keine Zeilengrenze, ein
 	 * verlorenes FS/FE könnte über den Puffer hinaus schreiben – sofort
-	 * anhalten (Review K.3 I1, Versuch r135: keine Hardware-Grenze).
+	 * anhalten (Review K.3 I1, Versuch r135: keine Hardware-Grenze). Vor
+	 * dem Bildanfang auswerten: Kommen beide im selben Interrupt, gehört
+	 * der Fehler zum vorigen Bild, es darf nicht als fertig gelten (M1).
 	 */
 	if (src1 & CSIS_INT1_ERRORS)
 		gs101_csis_dma_fault(c);
+	if ((fs & BIT(0)) && READ_ONCE(c->dma_stream))	/* Zeitstempel = SOE */
+		gs101_csis_video_frame_start(c, ktime_get_ns());
 
 	spin_lock(&c->cnt_lock);
 	c->irqs++;
@@ -709,7 +711,7 @@ int gs101_csis_capture(struct gs101_csis *c)
 	int ret;
 
 	mutex_lock(&c->lock);
-	if (c->streaming || c->video_on) {
+	if (c->streaming || c->video_on || c->sleeping) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -817,7 +819,7 @@ int gs101_csis_stream(struct gs101_csis *c, bool on)
 	int ret = 0;
 
 	mutex_lock(&c->lock);
-	if (on && c->video_on)
+	if (on && (c->video_on || c->sleeping))
 		ret = -EBUSY;
 	else if (on && !c->streaming)
 		ret = gs101_csis_stream_on(c, NULL);
@@ -842,7 +844,13 @@ int gs101_csis_stream_video(struct gs101_csis *c, const struct v4l2_mbus_framefm
 		} else {
 			c->video_mfmt = *mf;
 			c->video_on = true;
-			ret = gs101_csis_stream_on(c, &c->video_mfmt);
+			c->dma_fault = false;
+			/*
+			 * STREAMON zwischen Suspend-Beginn und Einfrieren: erst
+			 * nach dem Aufwachen starten (M3, gs101_csis_video_resume)
+			 */
+			if (!c->sleeping)
+				ret = gs101_csis_stream_on(c, &c->video_mfmt);
 			if (ret)
 				c->video_on = false;
 		}
@@ -855,11 +863,27 @@ int gs101_csis_stream_video(struct gs101_csis *c, const struct v4l2_mbus_framefm
 	return ret;
 }
 
-/* Nach dem System-Suspend: Videostrom wieder aufnehmen (PM-Notifier) */
+/* Vor dem System-Suspend: Strom anhalten, bis zum Aufwachen keinen neuen starten */
+void gs101_csis_sleep(struct gs101_csis *c)
+{
+	mutex_lock(&c->lock);
+	c->sleeping = true;
+	if (c->streaming)
+		gs101_csis_stream_off(c);
+	mutex_unlock(&c->lock);
+}
+
+/*
+ * Nach dem System-Suspend: Videostrom wieder aufnehmen (PM-Notifier). Nicht
+ * nach einem Bildfehler: vb2 hat ihn schon gemeldet, die Anwendung muss neu
+ * starten (M6).
+ */
 void gs101_csis_video_resume(struct gs101_csis *c)
 {
 	mutex_lock(&c->lock);
-	if (c->video_on && !c->streaming && gs101_csis_stream_on(c, &c->video_mfmt)) {
+	c->sleeping = false;
+	if (c->video_on && !c->streaming && !c->dma_fault &&
+	    gs101_csis_stream_on(c, &c->video_mfmt)) {
 		dev_err(c->dev, "Videostrom nach dem Aufwachen nicht wieder gestartet\n");
 		vb2_queue_error(&c->queue);		/* DQBUF meldet -EIO */
 	}

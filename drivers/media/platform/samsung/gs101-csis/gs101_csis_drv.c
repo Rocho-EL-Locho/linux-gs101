@@ -482,7 +482,7 @@ static int gs101_csis_pm_notify(struct notifier_block *nb, unsigned long action,
 	struct gs101_csis *c = container_of(nb, struct gs101_csis, pm_nb);
 
 	if (action == PM_SUSPEND_PREPARE || action == PM_HIBERNATION_PREPARE)
-		gs101_csis_stream(c, false);	/* Videoknoten bleibt an (video_on) */
+		gs101_csis_sleep(c);		/* Videoknoten bleibt an (video_on) */
 	else if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION)
 		gs101_csis_video_resume(c);
 	return NOTIFY_DONE;

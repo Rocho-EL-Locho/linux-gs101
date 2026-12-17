@@ -124,7 +124,8 @@ struct gs101_csis {
 	struct completion dma_done;
 	bool capture_req, dma_armed, dma_storm, frame_complete;
 	bool dma_stream;			/* WDMA im Dauerbetrieb (Videoknoten) */
-	bool dma_fault;				/* nach Link-Bildfehler angehalten */
+	bool dma_fault;				/* nach Bildfehler angehalten (buf_lock) */
+	bool sleeping;				/* Suspend läuft, keinen Strom starten (lock) */
 
 	/* K.4 Videoknoten (gs101_csis_video.c) */
 	struct video_device vdev;
@@ -171,6 +172,7 @@ void gs101_csis_show_counters(struct gs101_csis *c, struct seq_file *s);
 int gs101_csis_reg_write(struct gs101_csis *c, u32 off, u32 val);
 int gs101_csis_capture(struct gs101_csis *c);
 int gs101_csis_stream_video(struct gs101_csis *c, const struct v4l2_mbus_framefmt *mf);
+void gs101_csis_sleep(struct gs101_csis *c);
 void gs101_csis_video_resume(struct gs101_csis *c);
 void gs101_csis_attach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd,
 			      unsigned int link, unsigned int lanes, bool cphy);

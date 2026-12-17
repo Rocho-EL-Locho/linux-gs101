@@ -138,6 +138,7 @@ static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
 {
 	struct gs101_csis *c = data;
 	void __iomem *b = gs101_csis_wdma_base(c);
+	bool storm = false;
 	unsigned long bits;
 	unsigned int n;
 	u32 src;
@@ -158,12 +159,17 @@ static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
 	}
 	if (++c->dma_win_irqs > GS101_CSIS_DMA_STORM && !c->dma_storm) {
 		c->dma_storm = true;
+		storm = true;
 		/* Ohne IRQ gäbe es kein FRAME_END-Stopp mehr: Kanäle sofort aus */
 		gs101_csis_dma_stop(c, b);
 		writel(0, b + DMA_INT_MSK);
 		disable_irq_nosync(irq);
 	}
 	spin_unlock(&c->cnt_lock);
+
+	/* Sonst lädt der nächste Bildanfang und schaltet die Kanäle wieder ein (M2) */
+	if (storm)
+		gs101_csis_dma_fault(c);
 
 	/*
 	 * Dauerbetrieb (Videoknoten): Die Adresse lädt der Link-IRQ beim
@@ -333,17 +339,26 @@ void gs101_csis_dma_next(struct gs101_csis *c, dma_addr_t addr)
 }
 
 /*
- * Aus dem Link-IRQ bei einem Bildfehler: Kanal sofort aus, vb2 meldet den
- * Fehler. Bis zum Stopp schreibt die DMA nichts mehr.
+ * Aus dem Link-IRQ bei einem Bildfehler oder dem DMA-IRQ bei einem Sturm:
+ * Kanal sofort aus, vb2 meldet den Fehler. Bis zum Stopp schreibt die DMA
+ * nichts mehr. Unter buf_lock, damit ein gleichzeitiger Bildanfang auf einem
+ * anderen Kern nicht wieder einschaltet.
  */
 void gs101_csis_dma_fault(struct gs101_csis *c)
 {
-	if (!READ_ONCE(c->dma_armed) || !c->dma_stream || c->dma_fault)
+	unsigned long flags;
+
+	spin_lock_irqsave(&c->buf_lock, flags);
+	if (!c->dma_armed || !c->dma_stream || c->dma_fault) {
+		spin_unlock_irqrestore(&c->buf_lock, flags);
 		return;
+	}
 	gs101_csis_dma_stop(c, gs101_csis_wdma_base(c));
-	WRITE_ONCE(c->dma_fault, true);
-	dev_err(c->dev, "Bildfehler auf dem Link: DMA angehalten\n");
+	c->dma_fault = true;
+	spin_unlock_irqrestore(&c->buf_lock, flags);
+
 	vb2_queue_error(&c->queue);
+	dev_err(c->dev, "Bildfehler oder Interrupt-Sturm: DMA angehalten\n");
 }
 
 /*

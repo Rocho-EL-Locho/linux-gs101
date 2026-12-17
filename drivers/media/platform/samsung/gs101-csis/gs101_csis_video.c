@@ -194,8 +194,13 @@ static int gs101_csis_queue_setup(struct vb2_queue *q, unsigned int *nbuffers,
 		q->non_coherent_mem = 1;
 
 	/* Schutzzone: kleine Überläufe bleiben im eigenen Puffer (Review K.3 I1) */
-	if (*nplanes)
-		return *nplanes != 1 || sizes[0] < gs101_csis_buf_size(&c->vfmt) ? -EINVAL : 0;
+	if (*nplanes) {
+		/* CREATE_BUFS mit sizeimage aus G_FMT: Schutzzone selbst zugeben (M5) */
+		if (*nplanes != 1 || sizes[0] < c->vfmt.sizeimage)
+			return -EINVAL;
+		sizes[0] = max(sizes[0], gs101_csis_buf_size(&c->vfmt));
+		return 0;
+	}
 	*nplanes = 1;
 	sizes[0] = gs101_csis_buf_size(&c->vfmt);
 	return 0;
@@ -514,7 +519,7 @@ int gs101_csis_video_register(struct gs101_csis *c)
 	q->ops = &gs101_csis_vb2_ops;
 	q->mem_ops = &vb2_dma_contig_memops;
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
-	q->min_queued_buffers = 1;
+	q->min_queued_buffers = 2;		/* ein Puffer allein käme nie zurück (M4) */
 	q->lock = &c->vlock;
 	q->dev = c->dev;
 	ret = vb2_queue_init(q);

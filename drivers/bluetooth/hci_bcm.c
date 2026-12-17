@@ -56,6 +56,7 @@
  * @no_uart_clock_set: UART clock set command for >3Mbps mode is unavailable
  * @max_autobaud_speed: max baudrate supported by device in autobaud mode
  * @max_speed: max baudrate supported
+ * @bdaddr_from_chosen: BD_ADDR from /chosen/config/bt_addr (Pixel bootloader)
  */
 struct bcm_device_data {
 	bool	no_early_set_baudrate;
@@ -63,6 +64,7 @@ struct bcm_device_data {
 	bool	no_uart_clock_set;
 	u32	max_autobaud_speed;
 	u32	max_speed;
+	bool	bdaddr_from_chosen;
 };
 
 /**
@@ -147,6 +149,7 @@ struct bcm_device {
 	bool			drive_rts_on_open;
 	bool			no_uart_clock_set;
 	bool			use_autobaud_mode;
+	bool			bdaddr_from_chosen;
 	u8			pcm_int_params[5];
 	u32			max_autobaud_speed;
 };
@@ -578,6 +581,89 @@ static int bcm_flush(struct hci_uart *hu)
 	return 0;
 }
 
+/* Pixel-Bootloader: /chosen/config/bt_addr = "00:11:22:33:44:55" (lokal).
+ * Die Adresse setzt der Kern nach dem Setup (HCI_QUIRK_USE_BDADDR_PROPERTY);
+ * ohne gültige Adresse bleibt der Controller unkonfiguriert statt mit der
+ * Platzhalteradresse des Chips zu laufen.
+ */
+static void bcm_get_chosen_bdaddr(struct hci_dev *hdev)
+{
+	struct device_node *np;
+	const char *s;
+	bdaddr_t ba;
+	u8 a[6];
+	int i;
+
+	np = of_find_node_by_path("/chosen/config");
+	if (np && !of_property_read_string(np, "bt_addr", &s) &&
+	    sscanf(s, "%2hhx:%2hhx:%2hhx:%2hhx:%2hhx:%2hhx", &a[0], &a[1],
+		   &a[2], &a[3], &a[4], &a[5]) == 6) {
+		for (i = 0; i < 6; i++)
+			ba.b[i] = a[5 - i];
+		if (bacmp(&ba, BDADDR_ANY) && bacmp(&ba, BDADDR_NONE)) {
+			bacpy(&hdev->public_addr, &ba);
+			hci_set_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
+			bt_dev_info(hdev, "BCM: BD_ADDR %pMR from /chosen/config",
+				    &ba);
+			of_node_put(np);
+			return;
+		}
+	}
+	of_node_put(np);
+
+	bt_dev_warn(hdev, "BCM: no valid /chosen/config/bt_addr");
+	hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
+}
+
+/* Fast Download (btbcm, BCM4389C1): Write/Launch RAM liegen evtl. noch in der
+ * Sendewarteschlange. Warten, solange es vorangeht, dann die Startzeit des
+ * Patches (Android wartet ebenso); erst danach die Baudrate zurücksetzen.
+ * Ohne ausstehende Daten (normaler Patch) sofort zurück.
+ */
+static int bcm_wait_patch_sent(struct hci_uart *hu)
+{
+	struct bcm_data *bcm = hu->priv;
+	unsigned long last = jiffies;
+	u32 qlen, prev = U32_MAX;
+	bool waited = false;
+
+	for (;;) {
+		qlen = skb_queue_len_lockless(&bcm->txq);
+		if (!qlen && !READ_ONCE(hu->tx_skb) &&
+		    !test_bit(HCI_UART_SENDING, &hu->tx_state))
+			break;
+		waited = true;
+		if (qlen != prev) {
+			prev = qlen;
+			last = jiffies;
+		} else if (time_after(jiffies, last + 2 * HZ)) {
+			bt_dev_err(hu->hdev, "BCM: patch transfer stalled (%u left)",
+				   qlen);
+			/* Sendepfad ruhigstellen, bevor der Kern flusht
+			 * (hci_uart_flush gibt tx_skb ohne Abgleich frei).
+			 */
+			cancel_work_sync(&hu->write_work);
+			kfree_skb(hu->tx_skb);
+			hu->tx_skb = NULL;
+			skb_queue_purge(&bcm->txq);
+			if (hu->serdev)
+				serdev_device_write_flush(hu->serdev);
+			clear_bit(HCI_UART_TX_WAKEUP, &hu->tx_state);
+			clear_bit(HCI_UART_SENDING, &hu->tx_state);
+			return -ETIMEDOUT;
+		}
+		msleep(20);
+	}
+
+	if (!waited)
+		return 0;
+
+	if (hu->serdev)
+		serdev_device_wait_until_sent(hu->serdev, msecs_to_jiffies(500));
+	msleep(250);
+	return 0;
+}
+
 static int bcm_setup(struct hci_uart *hu)
 {
 	struct bcm_data *bcm = hu->priv;
@@ -597,6 +683,10 @@ static int bcm_setup(struct hci_uart *hu)
 
 	if (!fw_load_done)
 		return 0;
+
+	err = bcm_wait_patch_sent(hu);
+	if (err)
+		return err;
 
 	/* Init speed if any */
 	if (bcm->dev && bcm->dev->init_speed)
@@ -638,6 +728,9 @@ static int bcm_setup(struct hci_uart *hu)
 	err = btbcm_finalize(hu->hdev, &fw_load_done, use_autobaud_mode);
 	if (err)
 		return err;
+
+	if (bcm->dev && bcm->dev->bdaddr_from_chosen)
+		bcm_get_chosen_bdaddr(hu->hdev);
 
 	/* Some devices ship with the controller default address.
 	 * Allow the bootloader to set a valid address through the
@@ -1550,6 +1643,7 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
 		bcmdev->no_early_set_baudrate = data->no_early_set_baudrate;
 		bcmdev->drive_rts_on_open = data->drive_rts_on_open;
 		bcmdev->no_uart_clock_set = data->no_uart_clock_set;
+		bcmdev->bdaddr_from_chosen = data->bdaddr_from_chosen;
 		if (data->max_speed && bcmdev->oper_speed > data->max_speed)
 			bcmdev->oper_speed = data->max_speed;
 	}
@@ -1577,6 +1671,14 @@ static struct bcm_device_data cyw4373a0_device_data = {
 	.no_uart_clock_set = true,
 };
 
+/* Pixel 6 (lokal): Normalmodus beim Einschalten, Adresse vom Bootloader
+ * (Fast Download entscheidet btbcm nach der Subversion, gewartet wird immer)
+ */
+static struct bcm_device_data bcm4389_device_data = {
+	.drive_rts_on_open = true,
+	.bdaddr_from_chosen = true,
+};
+
 static struct bcm_device_data cyw55572_device_data = {
 	.max_autobaud_speed = 921600,
 };
@@ -1593,6 +1695,7 @@ static const struct of_device_id bcm_bluetooth_of_match[] = {
 	{ .compatible = "brcm,bcm4349-bt", .data = &bcm43438_device_data },
 	{ .compatible = "brcm,bcm43540-bt", .data = &bcm4354_device_data },
 	{ .compatible = "brcm,bcm4335a0" },
+	{ .compatible = "brcm,bcm4389-bt", .data = &bcm4389_device_data },
 	{ .compatible = "cypress,cyw4373a0-bt", .data = &cyw4373a0_device_data },
 	{ .compatible = "infineon,cyw55572-bt", .data = &cyw55572_device_data },
 	{ },

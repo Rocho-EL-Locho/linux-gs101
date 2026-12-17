@@ -208,7 +208,13 @@ int btbcm_write_pcm_int_params(struct hci_dev *hdev,
 }
 EXPORT_SYMBOL_GPL(btbcm_write_pcm_int_params);
 
-int btbcm_patchram(struct hci_dev *hdev, const struct firmware *fw)
+/* BCM4389C1 (Pixel 6, lokal): ROM bestätigt Write/Launch RAM im Minidriver-
+ * Modus nicht („Fast Download“) – siehe btbcm_patchram_mode().
+ */
+#define BCM4389C1_SUBVER	0x6209
+
+static int btbcm_patchram_mode(struct hci_dev *hdev, const struct firmware *fw,
+			       bool fast)
 {
 	const struct hci_command_hdr *cmd;
 	const u8 *fw_ptr;
@@ -251,6 +257,19 @@ int btbcm_patchram(struct hci_dev *hdev, const struct firmware *fw)
 
 		opcode = le16_to_cpu(cmd->opcode);
 
+		/* Fast Download: ohne Command Complete senden; der Aufrufer
+		 * wartet, bis alles hinaus ist (hci_bcm: bcm_wait_patch_sent).
+		 */
+		if (fast && (opcode == 0xfc4c || opcode == 0xfc4e)) {
+			err = __hci_cmd_send(hdev, opcode, cmd->plen, cmd_param);
+			if (err) {
+				bt_dev_err(hdev, "BCM: Patch command %04x failed (%d)",
+					   opcode, err);
+				return err;
+			}
+			continue;
+		}
+
 		skb = __hci_cmd_sync(hdev, opcode, cmd->plen, cmd_param,
 				     HCI_INIT_TIMEOUT);
 		if (IS_ERR(skb)) {
@@ -266,6 +285,11 @@ int btbcm_patchram(struct hci_dev *hdev, const struct firmware *fw)
 	msleep(250);
 
 	return 0;
+}
+
+int btbcm_patchram(struct hci_dev *hdev, const struct firmware *fw)
+{
+	return btbcm_patchram_mode(hdev, fw, false);
 }
 EXPORT_SYMBOL(btbcm_patchram);
 
@@ -491,6 +515,7 @@ struct bcm_subver_table {
 };
 
 static const struct bcm_subver_table bcm_uart_subver_table[] = {
+	{ BCM4389C1_SUBVER, "BCM4389C1" },	/* 003.002.009, Pixel 6 */
 	{ 0x1111, "BCM4362A2"	},	/* 000.017.017 */
 	{ 0x4103, "BCM4330B1"	},	/* 002.001.003 */
 	{ 0x410d, "BCM4334B0"	},	/* 002.001.013 */
@@ -678,11 +703,21 @@ int btbcm_initialize(struct hci_dev *hdev, bool *fw_load_done, bool use_autobaud
 	}
 
 	if (*fw_load_done) {
-		err = btbcm_patchram(hdev, fw);
+		bool fast = hdev->bus == HCI_UART && subver == BCM4389C1_SUBVER;
+
+		err = btbcm_patchram_mode(hdev, fw, fast);
 		if (err)
 			bt_dev_info(hdev, "BCM: Patch failed (%d)", err);
 
 		release_firmware(fw);
+
+		/* Abgebrochener Fast Download lässt den Chip im Minidriver
+		 * zurück – anders als beim normalen Patch kein Weiter mit ROM.
+		 */
+		if (err && fast) {
+			kfree(fw_name);
+			return err;
+		}
 	} else {
 		bt_dev_err(hdev, "BCM: firmware Patch file not found, tried:");
 		for (i = 0; i < fw_name_count; i++)

@@ -574,7 +574,9 @@
 		compatible = "simple-bus";
 		#address-cells = <1>;
 		#size-cells = <1>;
-		ranges = <0x0 0x0 0x0 0x40000000>;
+		/* zweiter Eintrag: Config-/MEM-Fenster von PCIe-Kanal 1 (Phase C.1, lokal) */
+		ranges = <0x0 0x0 0x0 0x40000000>,
+			 <0x60000000 0x0 0x60000000 0x1000000>;
 
 		efuse@10000000 {
 			compatible = "google,gs101-otp";
@@ -1747,6 +1749,56 @@
 			interrupts = <GIC_SPI 503 IRQ_TYPE_LEVEL_HIGH 0>;
 		};
 
+		/* PCIe-Kanal 1 (HSI2, „GEN4_1“, Instanz 003): WLAN, Phase C.1 (lokal) */
+		pcie_1: pcie@14520000 {
+			compatible = "google,gs101-pcie";
+			reg = <0x14520000 0x2000>,
+			      <0x14550000 0x2000>,
+			      <0x14540000 0x1000>,
+			      <0x14800000 0x301000>,
+			      <0x60ffe000 0x2000>,
+			      <0x14400800 0x4>;
+			reg-names = "elbi", "phy", "pcs", "dbi", "config", "cmu";
+			ranges = <0x82000000 0 0x60000000 0x60000000 0 0xff0000>;
+			bus-range = <0x00 0xff>;
+			device_type = "pci";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			num-lanes = <1>;
+			max-link-speed = <2>;
+			interrupts = <GIC_SPI 509 IRQ_TYPE_LEVEL_HIGH 0>;
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 0>;
+			interrupt-map = <0 0 0 0 &gic GIC_SPI 509 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN4_1_PCIE_003_PHY_REFCLK_IN>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN4_1_PCIE_003_DBI_ACLK_UG>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN4_1_PCIE_003_MSTR_ACLK_UG>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN4_1_PCIE_003_SLV_ACLK_UG>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN4_1_PCIE_003_I_DRIVER_APB_CLK>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN4_1_PCS_PMA_PHY_UDBG_I_APB_PCLK>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN4_1_PCS_PMA_PIPE_PAL_PCIE_I_APB_PCLK>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN4_1_PCS_PMA_PCIEPHY210X2_QCH_I_APB_PCLK>,
+				 <&cmu_hsi2 CLK_MOUT_HSI2_PCIE_USER>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_UASC_PCIE_GEN4A_DBI_1_ACLK>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_UASC_PCIE_GEN4A_DBI_1_PCLK>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_UASC_PCIE_GEN4A_SLV_1_ACLK>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_UASC_PCIE_GEN4A_SLV_1_PCLK>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_QE_PCIE_GEN4A_HSI2_ACLK>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_QE_PCIE_GEN4A_HSI2_PCLK>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_SSMT_PCIE_IA_GEN4A_1_ACLK>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_SSMT_PCIE_IA_GEN4A_1_PCLK>;
+			clock-names = "phy_refclk", "dbi", "mstr", "slv", "apb",
+				      "pcs_udbg", "pcs_pipe", "pcs_qch", "pcie_user",
+				      "uasc_dbi_aclk", "uasc_dbi_pclk", "uasc_slv_aclk",
+				      "uasc_slv_pclk", "qe_aclk", "qe_pclk", "ssmt_aclk",
+				      "ssmt_pclk";
+			samsung,pmu-syscon = <&pmu_system_controller 0x3ec4>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&pcie1_clkreq &pcie1_perst>;
+			reset-gpios = <&gph2 0 GPIO_ACTIVE_LOW>;
+			status = "disabled";
+		};
+
 		ufs_0: ufs@14700000 {
 			compatible = "google,gs101-ufs";
 			reg = <0x14700000 0x200>,
@@ -1804,6 +1856,9 @@
 		pmu_system_controller: system-controller@17460000 {
 			compatible = "google,gs101-pmu";
 			reg = <0x17460000 0x10000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0x0 0x17460000 0x10000>;
 			google,pmu-intr-gen-syscon = <&pmu_intr_gen>;
 
 			poweroff: syscon-poweroff {
@@ -1829,6 +1884,156 @@
 				mode-rescue = <0xf9>;
 				mode-shutdown-thermal = <0x51>;
 				mode-shutdown-thermal-battery = <0x51>;
+			};
+
+			/*
+			 * Lokal (Phase 5d.1): Energiedomänen ohne Linux-Nutzer.
+			 * genpd schaltet sie nach sync_state ab; der Treiber ruft
+			 * vor dem Aus/nach dem An den TZPC-SMC (samsung,dtzpc).
+			 * Alle übrigen Domänen stehen bewusst nicht im DT und
+			 * bleiben, wie der Bootloader sie lässt, an.
+			 */
+
+			/*
+			 * Lokal (Phase 5d.2): Anzeige. DPU hängt an DISP; Verbraucher
+			 * DECON, DPP, DSIM und cmu_dpu (Runtime-PM). Bei Display aus
+			 * geben alle ab, genpd schaltet beide ab.
+			 */
+			/*
+			 * Lokal (Phase S.2.1): Shader-Kerne der GPU („cores“ bei
+			 * Android). panfrost schaltet sie per Runtime-PM ab, wenn
+			 * die GPU ruht. Ohne Eltern: G3D (top, mit CMU_G3D) bleibt
+			 * an wie vom Bootloader – Android sichert für top ~45
+			 * CMU-Register, das fehlt hier noch.
+			 */
+			pd_embedded_g3d: power-domain@2000 {
+				compatible = "google,gs101-pd";
+				reg = <0x2000 0x80>;
+				#power-domain-cells = <0>;
+				label = "embedded_g3d";
+			};
+
+			pd_dpu: power-domain@2200 {
+				compatible = "google,gs101-pd";
+				reg = <0x2200 0x80>;
+				#power-domain-cells = <0>;
+				power-domains = <&pd_disp>;
+				label = "dpu";
+				samsung,dtzpc = <&dtzpc_dpu>;
+			};
+
+			pd_disp: power-domain@2280 {
+				compatible = "google,gs101-pd";
+				reg = <0x2280 0x80>;
+				#power-domain-cells = <0>;
+				label = "disp";
+				samsung,dtzpc = <&dtzpc_disp>;
+			};
+
+			pd_g2d: power-domain@2300 {
+				compatible = "google,gs101-pd";
+				reg = <0x2300 0x80>;
+				#power-domain-cells = <0>;
+				label = "g2d";
+				samsung,dtzpc = <&dtzpc_g2d>;
+			};
+
+			pd_mfc: power-domain@2380 {
+				compatible = "google,gs101-pd";
+				reg = <0x2380 0x80>;
+				#power-domain-cells = <0>;
+				label = "mfc";
+				samsung,dtzpc = <&dtzpc_mfc>;
+			};
+
+			pd_csis: power-domain@2400 {
+				compatible = "google,gs101-pd";
+				reg = <0x2400 0x80>;
+				#power-domain-cells = <0>;
+				label = "csis";
+				samsung,dtzpc = <&dtzpc_csis>;
+			};
+
+			pd_pdp: power-domain@2480 {
+				compatible = "google,gs101-pd";
+				reg = <0x2480 0x80>;
+				#power-domain-cells = <0>;
+				label = "pdp";
+				samsung,dtzpc = <&dtzpc_pdp>;
+			};
+
+			pd_dns: power-domain@2500 {
+				compatible = "google,gs101-pd";
+				reg = <0x2500 0x80>;
+				#power-domain-cells = <0>;
+				power-domains = <&pd_itp>;
+				label = "dns";
+				samsung,dtzpc = <&dtzpc_dns>;
+			};
+
+			pd_g3aa: power-domain@2580 {
+				compatible = "google,gs101-pd";
+				reg = <0x2580 0x80>;
+				#power-domain-cells = <0>;
+				label = "g3aa";
+				samsung,dtzpc = <&dtzpc_g3aa>;
+			};
+
+			pd_ipp: power-domain@2600 {
+				compatible = "google,gs101-pd";
+				reg = <0x2600 0x80>;
+				#power-domain-cells = <0>;
+				power-domains = <&pd_pdp>;
+				label = "ipp";
+				samsung,dtzpc = <&dtzpc_ipp>;
+			};
+
+			pd_itp: power-domain@2680 {
+				compatible = "google,gs101-pd";
+				reg = <0x2680 0x80>;
+				#power-domain-cells = <0>;
+				label = "itp";
+				samsung,dtzpc = <&dtzpc_itp>;
+			};
+
+			pd_mcsc: power-domain@2700 {
+				compatible = "google,gs101-pd";
+				reg = <0x2700 0x80>;
+				#power-domain-cells = <0>;
+				label = "mcsc";
+				samsung,dtzpc = <&dtzpc_mcsc>;
+			};
+
+			pd_gdc: power-domain@2780 {
+				compatible = "google,gs101-pd";
+				reg = <0x2780 0x80>;
+				#power-domain-cells = <0>;
+				label = "gdc";
+				samsung,dtzpc = <&dtzpc_gdc>;
+			};
+
+			pd_tnr: power-domain@2800 {
+				compatible = "google,gs101-pd";
+				reg = <0x2800 0x80>;
+				#power-domain-cells = <0>;
+				label = "tnr";
+				samsung,dtzpc = <&dtzpc_tnr>;
+			};
+
+			pd_bo: power-domain@2880 {
+				compatible = "google,gs101-pd";
+				reg = <0x2880 0x80>;
+				#power-domain-cells = <0>;
+				label = "bo";
+				samsung,dtzpc = <&dtzpc_bo>;
+			};
+
+			pd_tpu: power-domain@2900 {
+				compatible = "google,gs101-pd";
+				reg = <0x2900 0x80>;
+				#power-domain-cells = <0>;
+				label = "tpu";
+				samsung,dtzpc = <&dtzpc_tpu>;
 			};
 		};
 
@@ -1863,6 +2068,39 @@
 			};
 		};
 
+		usi16: usi@175b00c0 {
+			compatible = "google,gs101-usi", "samsung,exynos850-usi";
+			reg = <0x175b00c0 0x20>;
+			ranges;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			clocks = <&cmu_apm CLK_GOUT_APM_APM_USI1_UART_PCLK>,
+				 <&cmu_apm CLK_GOUT_APM_APM_USI1_UART_IPCLK>;
+			clock-names = "pclk", "ipclk";
+			samsung,sysreg = <&sysreg_apm 0x4e4>;
+			samsung,mode = <USI_MODE_UART>;
+
+			status = "disabled";
+
+			/* APM_USI1_UART im ALIVE-Block, beim Pixel 6 Bluetooth (Phase C.3, lokal) */
+			serial_16: serial@175b0000 {
+				compatible = "google,gs101-uart";
+				reg = <0x175b0000 0xc0>;
+				clocks = <&cmu_apm CLK_GOUT_APM_APM_USI1_UART_PCLK>,
+					 <&cmu_apm CLK_GOUT_APM_APM_USI1_UART_IPCLK>;
+				clock-names = "uart", "clk_uart_baud0";
+				interrupts = <GIC_SPI 69 IRQ_TYPE_LEVEL_HIGH 0>;
+				pinctrl-0 = <&uart16_bus>;
+				pinctrl-names = "default";
+				samsung,uart-fifosize = <256>;
+				/* 393,216 MHz / 2 wie Bootloader – 3 Mbaud +0,8 % (samsung_tty: max. 3 M) (C.3) */
+				assigned-clocks = <&cmu_apm CLK_DOUT_APM_USI1_UART>;
+				assigned-clock-rates = <196608000>;
+
+				status = "disabled";
+			};
+		};
+
 		ap2apm_mailbox: mailbox@17610000 {
 			compatible = "google,gs101-mbox";
 			reg = <0x17610000 0x1000>;
@@ -1890,6 +2128,52 @@
 			status = "disabled";
 		};
 
+		/* Lokal (Phase 5d.1): DTZPC-Adressen für den TZPC-SMC der Energiedomänen */
+		dtzpc_csis: dtzpc@1a410000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1a410000 0x10000>;
+		};
+
+		dtzpc_g3aa: dtzpc@1a810000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1a810000 0x10000>;
+		};
+
+		dtzpc_pdp: dtzpc@1aa10000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1aa10000 0x10000>;
+		};
+
+		dtzpc_ipp: dtzpc@1ac10000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1ac10000 0x10000>;
+		};
+
+		dtzpc_dns: dtzpc@1b010000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1b010000 0x10000>;
+		};
+
+		dtzpc_itp: dtzpc@1b410000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1b410000 0x10000>;
+		};
+
+		dtzpc_mcsc: dtzpc@1b710000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1b710000 0x10000>;
+		};
+
+		dtzpc_gdc: dtzpc@1ba10000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1ba10000 0x10000>;
+		};
+
+		dtzpc_tnr: dtzpc@1bc10000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1bc10000 0x10000>;
+		};
+
 		cmu_dpu: clock-controller@1c000000 {
 			compatible = "google,gs101-cmu-dpu";
 			reg = <0x1c000000 0x10000>;
@@ -1899,12 +2183,109 @@
 				 <&cmu_top CLK_DOUT_CMU_DPU_BUS>;
 			clock-names = "oscclk", "bus";
 			samsung,sysreg = <&sysreg_dpu>;
+			/* Lokal (Phase 5d.2): Register über Runtime-PM gesichert */
+			power-domains = <&pd_dpu>;
 		};
 
+		/* Lokal (Phase 5d.2) */
+		dtzpc_dpu: dtzpc@1c010000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1c010000 0x10000>;
+		};
+
+		/*
+		 * Lokal (Phase 5d.2): ohne „clocks“ – sonst hält der Syscon
+		 * gout_dpu_sysreg_dpu_pclk dauerhaft vorbereitet, cmu_dpu bliebe
+		 * aktiv und pd_dpu nie aus. Das Gate läuft automatisch (HWACG).
+		 */
 		sysreg_dpu: syscon@1c020000 {
 			compatible = "google,gs101-dpu-sysreg", "syscon";
 			reg = <0x1c020000 0x10000>;
-			clocks = <&cmu_dpu CLK_GOUT_DPU_SYSREG_DPU_PCLK>;
+		};
+
+		dpp0: dpp@1c0b0000 {
+			compatible = "google,gs101-dpp";
+			reg = <0x1c0b0000 0x1000>, <0x1c0d0000 0x1000>;
+			reg-names = "dma", "dpp";
+			interrupts = <GIC_SPI 354 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 361 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupt-names = "dma", "dpp";
+			clocks = <&cmu_dpu CLK_GOUT_DPU_PCLK>,
+				 <&cmu_dpu CLK_GOUT_DPU_CLK_DPU_BUSP_CLK>,
+				 <&cmu_dpu CLK_GOUT_DPU_CLK_DPU_BUSD_CLK>,
+				 <&cmu_dpu CLK_GOUT_DPU_DPUF_ACLK_DMA>,
+				 <&cmu_dpu CLK_GOUT_DPU_DPUF_ACLK_DPP>;
+			clock-names = "pclk", "busp", "busd", "aclk_dma", "aclk_dpp";
+			power-domains = <&pd_dpu>;
+			status = "disabled";
+		};
+
+		/* Lokal (Phase 5d.2) */
+		dtzpc_disp: dtzpc@1c210000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1c210000 0x10000>;
+		};
+
+		/* DISP_DPU_MIPI_PHY_CON (+0x8): D-PHY-Reset, Android disp_ss */
+		sysreg_disp: syscon@1c221000 {
+			compatible = "google,gs101-disp-sysreg", "syscon";
+			reg = <0x1c221000 0x10>;
+		};
+
+		dsim0: dsi@1c2c0000 {
+			compatible = "google,gs101-dsim";
+			reg = <0x1c2c0000 0x300>, <0x1c2e0100 0x700>,
+			      <0x1c2e0000 0x100>;
+			reg-names = "dsi", "dphy", "dphy-bias";
+			interrupts = <GIC_SPI 345 IRQ_TYPE_LEVEL_HIGH 0>;
+			samsung,pmu-syscon = <&pmu_system_controller>;
+			samsung,disp-sysreg = <&sysreg_disp>;
+			power-domains = <&pd_dpu>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		decon0: display-controller@1c300000 {
+			compatible = "google,gs101-decon";
+			/* Lokal (Phase 5d.2): + CMU_DISP und SYSREG_DISP (Rückschreiben nach DISP-Aus) */
+			reg = <0x1c300000 0x6000>, <0x1c310000 0x6000>,
+			      <0x1c320000 0x10000>, <0x1c330000 0x6000>,
+			      <0x1c200000 0x4000>, <0x1c220000 0x1000>;
+			reg-names = "main", "win", "sub", "wincon", "cmu-disp", "sysreg-disp";
+			interrupts = <GIC_SPI 338 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 337 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 336 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupt-names = "frame_start", "frame_done", "extra";
+			clocks = <&cmu_dpu CLK_GOUT_DPU_PCLK>,
+				 <&cmu_dpu CLK_GOUT_DPU_CLK_DPU_BUSP_CLK>,
+				 <&cmu_dpu CLK_GOUT_DPU_CLK_DPU_BUSD_CLK>,
+				 <&cmu_dpu CLK_GOUT_DPU_DPUF_ACLK_DMA>,
+				 <&cmu_dpu CLK_GOUT_DPU_DPUF_ACLK_DPP>;
+			clock-names = "pclk", "busp", "busd", "aclk_dma", "aclk_dpp";
+			power-domains = <&pd_dpu>;
+			status = "disabled";
+		};
+
+		/* Lokal (Phase 5d.1): DTZPC-Adressen für den TZPC-SMC der Energiedomänen */
+		dtzpc_g2d: dtzpc@1c610000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1c610000 0x10000>;
+		};
+
+		dtzpc_mfc: dtzpc@1c810000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1c810000 0x10000>;
+		};
+
+		dtzpc_bo: dtzpc@1ca10000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1ca10000 0x10000>;
+		};
+
+		dtzpc_tpu: dtzpc@1cc10000 {
+			compatible = "google,gs101-dtzpc";
+			reg = <0x1cc10000 0x10000>;
 		};
 
 		cmu_top: clock-controller@1e080000 {
@@ -1919,6 +2300,7 @@
 		gpu: gpu@1c500000 {
 			compatible = "google,gs101-mali", "arm,mali-valhall-jm";
 			reg = <0x1c500000 0x5000>;
+			power-domains = <&pd_embedded_g3d>;
 			/*
 			 * Lokal (Pixel 6): Takte über ACPM statt des 24,5-MHz-
 			 * Oszillators. "core" = G3D (Shader-Kerne, per devfreq
@@ -1995,6 +2377,71 @@
 		   <GIC_PPI 11 (GIC_CPU_MASK_SIMPLE(8) | IRQ_TYPE_LEVEL_LOW) 0>,
 		   <GIC_PPI 10 (GIC_CPU_MASK_SIMPLE(8) | IRQ_TYPE_LEVEL_LOW) 0>,
 		   <GIC_PPI 12 (GIC_CPU_MASK_SIMPLE(8) | IRQ_TYPE_LEVEL_LOW) 0>;
+	};
+
+	/* Trusty TEE (SMC, kein MMIO) – für AoC-Start über hwmgr, E.2 */
+	trusty: trusty {
+		compatible = "android,trusty-smc-v1";
+
+		irq {
+			compatible = "android,trusty-irq-v1";
+			ipi-range = <8 15 8>;
+		};
+
+		log {
+			compatible = "android,trusty-log-v1";
+		};
+
+		virtio {
+			compatible = "android,trusty-virtio-v1";
+		};
+	};
+
+	/* AoC (Always-on Compute) – Audio/Sensoren, E.2 */
+	gsa: gsa {
+		compatible = "google,gs101-gsa-v1";
+	};
+
+	mbox_aoc: mbox@176a0000 {
+		compatible = "google,mailbox-whitechapel";
+		#address-cells = <2>;
+		#size-cells = <1>;
+		reg = <0x0 0x176a0000 0x1000>;
+		interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH 0>;
+		mbox-name = "aoc2ap";
+		#mbox-cells = <1>;
+		wc-mbox-non-wake-channels = <0x7000>;
+	};
+
+	aoc: aoc@19000000 {
+		compatible = "google,aoc";
+		reg = <0x0 0x19000000 0x01000000>,
+		      <0x0 0x175d0000 0x00001000>,
+		      <0x0 0x1a0b0000 0x00001000>,
+		      <0x0 0x1a060000 0x00005000>;
+		reg-names = "blk_aoc", "aoc_req", "aoc_s2mpu", "ssmt_aoc";
+		interrupts = <GIC_SPI 108 IRQ_TYPE_LEVEL_HIGH 0>;
+		interrupt-names = "watchdog";
+		gsa-enabled = "true";
+		memory-region = <&aoc_reserve>;
+		mbox-channels = <16>;
+		mbox-names = "aoc2ap";
+		mboxes = <&mbox_aoc 0 &mbox_aoc 1 &mbox_aoc 2 &mbox_aoc 3
+			  &mbox_aoc 4 &mbox_aoc 5 &mbox_aoc 6 &mbox_aoc 7
+			  &mbox_aoc 8 &mbox_aoc 9 &mbox_aoc 10 &mbox_aoc 11
+			  &mbox_aoc 12 &mbox_aoc 13 &mbox_aoc 14 &mbox_aoc 15>;
+		acpm-ipc-channel = <13>;
+		force-vnom = <0>;
+		gsa-device = <&gsa>;
+		pcu-base = <0xb00000>;
+		gpio-base = <0xb70000>;
+		pcu-db-set-offset = <0xd004>;
+		pcu-db-clr-offset = <0xd008>;
+		cp-aperture-start-offset = <0x5fdf80>;
+		cp-aperture-end-offset = <0x5fffff>;
+		clock-divider = <6>;
+		channel-max-pending-msgs = <128>;
+		block-channel-threshold = <64>;
 	};
 };
 

@@ -73,3 +73,29 @@
 	fts,x-max = <1080>;
 	fts,y-max = <2400>;
 };
+
+&decon0 {
+	status = "okay";
+};
+
+&dpp0 {
+	status = "okay";
+};
+
+&dsim0 {
+	status = "okay";
+	/* TE vom Panel: EINT bei Display an, Eingang bei Display aus (Android hw_te_on/off) */
+	pinctrl-names = "hw_te_on", "hw_te_off";
+	pinctrl-0 = <&disp_te_pri_on>;
+	pinctrl-1 = <&disp_te_pri_off>;
+
+	panel@0 {
+		compatible = "samsung,s6e3fc3";
+		reg = <0>;
+		reset-gpios = <&gpp24 1 GPIO_ACTIVE_LOW>;
+		vci-supply = <&s2mpg10_ldo22m>;
+		vddi-supply = <&s2mpg11_bucka>;
+	};
+};
+
+#include "gs101-oriole-audio.dtsi"

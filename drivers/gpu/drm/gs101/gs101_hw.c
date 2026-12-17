@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Hardware-unabhängige Helfer des gs101-Anzeigetreibers (siehe gs101_hw.h).
+ *
+ * Lokal für das Pixel 6, nicht für upstream.
+ */
+#include <linux/errno.h>
+#include <linux/minmax.h>
+#include <drm/drm_fourcc.h>
+#include <video/mipi_display.h>
+
+#include "gs101_hw.h"
+#include "gs101_regs.h"
+
+/* RDMA_SRC_SIZE/RDMA_IMG_SIZE: Höhe in Bit 31:16, Breite in Bit 15:0 */
+u32 gs101_rdma_size(u32 width, u32 height)
+{
+	return ((height & 0xffff) << 16) | (width & 0xffff);
+}
+
+/*
+ * TRIG_CON wie Android decon_reg_set_trigger() im Hardware-Trigger-Modus:
+ * entmaskiert = HW_TRIG_EN, maskiert = HW_TRIG_MASK_DECON. Übrige Bits
+ * (Polarität, Slave-Masken) bleiben wie vom Bootloader gesetzt.
+ */
+u32 gs101_trig_con(u32 cur, bool unmask)
+{
+	cur &= ~(TRIG_CON_HW_TRIG_EN | TRIG_CON_HW_TRIG_MASK_DECON);
+	return cur | (unmask ? TRIG_CON_HW_TRIG_EN : TRIG_CON_HW_TRIG_MASK_DECON);
+}
+
+/*
+ * Wächter (gs101_decon.c): Ist ein Bild gestartet, aber noch nicht fertig,
+ * liest der DPP womöglich noch – das Flip-Ereignis darf dann nicht raus,
+ * sonst gibt DRM den Puffer frei, während er gescannt wird. Erst nach
+ * GS101_WD_MAX_RETRIES Runden aufgeben.
+ */
+enum gs101_wd_action gs101_watchdog_action(bool frame_active, unsigned int retries)
+{
+	if (frame_active && retries < GS101_WD_MAX_RETRIES)
+		return GS101_WD_RETRY;
+	return GS101_WD_COMPLETE;
+}
+
+/*
+ * Zustand nach Display aus (CAL decon_reg_stop): erst per-frame stoppen,
+ * scheitert das, sofort. Zurückgesetzt wird nur nach einem gelungenen
+ * Stopp. @perframe, @instant, @reset sind die Ergebnisse der Abläufe;
+ * nicht gelaufene Abläufe zählen nicht (@instant 0, @reset -ECANCELED).
+ */
+enum gs101_decon_state gs101_decon_stop_state(int perframe, int instant, int reset)
+{
+	if (perframe && instant)
+		return GS101_DECON_OFF_NORESET;
+	return reset ? GS101_DECON_ERROR : GS101_DECON_OFF;
+}
+
+/*
+ * Start im Commit nur mit eingerichtetem DECON und fertiger Ebene: Nach
+ * einem Reset steht RDMA_BASEADDR_Y8 auf 0, ein halb eingerichteter
+ * DECON (fehler, aus-ohne-reset) würde Unbekanntes übertragen (Review 5c).
+ */
+bool gs101_decon_may_start(enum gs101_decon_state s, bool dpp_ready)
+{
+	return (s == GS101_DECON_ADOPTED || s == GS101_DECON_ON) && dpp_ready;
+}
+
+/*
+ * Den DPP (IDMA) erst zurücksetzen, wenn der DECON steht: Nach einem
+ * gescheiterten Stopp liest der DMA womöglich noch (Spec 5c 4.3, Review 5c).
+ */
+bool gs101_decon_may_reset_dpp(enum gs101_decon_state s)
+{
+	return s != GS101_DECON_OFF_NORESET;
+}
+
+/*
+ * Phase 5d.2: Der DECON gibt seine Runtime-PM-Referenz (und damit die
+ * Domänen DPU/DISP) nur ab, wenn er gestoppt und zurückgesetzt ist. Nach
+ * einem gescheiterten Stopp oder Reset könnte er noch laufen.
+ */
+bool gs101_decon_may_power_off(enum gs101_decon_state s)
+{
+	return s == GS101_DECON_OFF;
+}
+
+/*
+ * Phase 5d.2: Hat ein Aus der Domäne DISP CMU_DISP gelöscht? Dann steht der
+ * Bus-Takt-Mux auf OSCCLK (Reset 0) bzw. die Auto-Gating-Option auf 0
+ * (Vorab-Test 3). Bootloader-Werte: Mux 0x10, Option 0xF1000000.
+ */
+bool gs101_disp_needs_restore(u32 bus_user, u32 option)
+{
+	return bus_user != 0x00000010 || option != 0xF1000000;
+}
+
+/* CRTC an: was vor dem ersten Commit nötig ist (Spec 5c 4.4, Review 5c) */
+enum gs101_decon_enable_act gs101_decon_enable_act(enum gs101_decon_state s)
+{
+	switch (s) {
+	case GS101_DECON_ADOPTED:
+	case GS101_DECON_ON:
+		return GS101_DECON_ACT_KEEP;
+	case GS101_DECON_OFF:
+		return GS101_DECON_ACT_INIT;
+	case GS101_DECON_OFF_NORESET:
+		return GS101_DECON_ACT_STOP_RESET_INIT;
+	case GS101_DECON_ERROR:
+	default:
+		return GS101_DECON_ACT_RESET_INIT;
+	}
+}
+
+/* Shadow-Update für DECON (global + Kompression) und das Bootloader-Fenster */
+u32 gs101_shd_up_req(void)
+{
+	return SHD_REG_UP_REQ_GLOBAL | SHD_REG_UP_REQ_CMP |
+	       SHD_REG_UP_REQ_WIN(GS101_BOOT_WIN);
+}
+
+/*
+ * Formatcode für RDMA_IN_CTRL_0. Offen laut Spec 4.2: Der Bootloader nutzt 0
+ * mit korrekten Farben für a8r8g8b8 (= DRM ARGB8888), die Android-Tabelle
+ * nennt 3 bzw. 7. Vorgabe ist die Bootloader-Belegung; die Gegenprobe mit
+ * Testbild passiert in Aufgabe 5 (debugfs dpp_format_override).
+ */
+int gs101_dpp_format(u32 fourcc)
+{
+	switch (fourcc) {
+	case DRM_FORMAT_ARGB8888:
+		return 0;
+	case DRM_FORMAT_XRGB8888:
+		return 4;
+	default:
+		return -EINVAL;
+	}
+}
+
+/*
+ * Der DPP hat im genutzten Pfad kein Stride-Register: Die Pufferbreite samt
+ * Polsterung (pitch / 4) steht in RDMA_SRC_SIZE, der sichtbare Bereich in
+ * RDMA_IMG_SIZE. Verlangt wird ein Vollbild ab (0,0) ohne Skalierung.
+ */
+int gs101_dpp_check_layout(const struct gs101_layout *l)
+{
+	if (l->cpp != 4 || l->pitch % 4 || l->pitch < l->fb_width * 4)
+		return -EINVAL;
+	if (l->src_x || l->src_y || l->src_w != l->mode_w ||
+	    l->src_h != l->mode_h)
+		return -EINVAL;
+	if (l->fb_width < l->mode_w || l->fb_height < l->mode_h)
+		return -EINVAL;
+	if (l->pitch / 4 > 0xffff || l->fb_height > 0xffff)
+		return -EINVAL;
+	return 0;
+}
+
+/*
+ * RDMA_BASEADDR_Y8 hat 32 Bit: Der ganze Puffer muss unter 4 GiB liegen,
+ * sonst liest der DPP an einer abgeschnittenen Adresse. Geprüft wird im
+ * atomic_check, damit ein solcher Commit gar nicht erst ein Bild auslöst
+ * (sonst zeigte der DPP weiter den alten, danach freigegebenen Puffer).
+ */
+int gs101_dpp_check_addr(u64 addr, u64 size)
+{
+	if (!addr || !size || addr + size > 0x100000000ULL)
+		return -EINVAL;
+	return 0;
+}
+
+int gs101_decon_check_boot(const struct gs101_decon_boot *b, const char **why)
+{
+	const u32 need = GLOBAL_CON_DECON_EN | GLOBAL_CON_DECON_EN_F |
+			 GLOBAL_CON_OPERATION_MODE_CMD;
+
+	if ((b->global_con & need) != need) {
+		*why = "DECON0 aus oder nicht im Command-Mode";
+		return -ENODEV;
+	}
+	if (b->data_path != GS101_BOOT_DATA_PATH) {
+		*why = "Datenpfad ist nicht DSC0+DSC1 -> DSIM0";
+		return -ENODEV;
+	}
+	if (!(b->wincon & WIN_EN) || WIN_CHMAP_GET(b->wincon) != 0) {
+		*why = "Fenster 5 nicht aktiv auf Kanal 0";
+		return -ENODEV;
+	}
+	if (b->win_end != (((GS101_MODE_H - 1) << 16) | (GS101_MODE_W - 1))) {
+		*why = "Fenster 5 nicht im Vollbild";
+		return -ENODEV;
+	}
+	return 0;
+}
+
+int gs101_dpp_check_boot(u32 img_size, u32 base, const char **why)
+{
+	if (img_size != gs101_rdma_size(GS101_MODE_W, GS101_MODE_H)) {
+		*why = "Ebene L0 nicht 1080x2400";
+		return -ENODEV;
+	}
+	if (!base) {
+		*why = "Ebene L0 ohne Bildadresse";
+		return -ENODEV;
+	}
+	return 0;
+}
+
+int gs101_dsim_check_boot(u32 link_status1, const char **why)
+{
+	if (!(link_status1 & LINK_STATUS1_CMD_MODE)) {
+		*why = "DSIM0 nicht im Command-Mode";
+		return -ENODEV;
+	}
+	return 0;
+}
+
+/* DSIM_PKTHDR: Datentyp | Daten0 << 8 | Daten1 << 16 | BTA; ECC rechnet der DSIM */
+u32 gs101_dsi_hdr_word(const u8 *hdr, bool bta)
+{
+	return hdr[0] | (hdr[1] << 8) | (hdr[2] << 16) | (bta ? PKTHDR_BTA : 0);
+}
+
+/* Bis zu 4 Nutzdaten-Bytes ab @off, little endian, wie sie DSIM_PAYLOAD erwartet */
+u32 gs101_dsi_payload_word(const u8 *buf, size_t len, size_t off)
+{
+	u32 v = 0;
+	size_t i;
+
+	for (i = 0; i < 4 && off + i < len; i++)
+		v |= (u32)buf[off + i] << (8 * i);
+	return v;
+}
+
+/*
+ * Wertet das erste Wort aus DSIM_RXFIFO aus (wie Android dsim_read_data()).
+ * Kurze Antworten landen direkt in @buf (Rückgabe: Anzahl Bytes). Bei langen
+ * liefert @long_len die Nutzdatenlänge, begrenzt auf @rx_len; der Aufrufer
+ * holt sie wortweise mit gs101_dsi_rx_unpack() (Rückgabe 0).
+ */
+int gs101_dsi_rx_header(u32 word, u8 *buf, size_t rx_len, size_t *long_len)
+{
+	size_t n;
+
+	*long_len = 0;
+	switch (word & 0xff) {
+	case MIPI_DSI_RX_ACKNOWLEDGE_AND_ERROR_REPORT:
+		return -EIO;
+	case MIPI_DSI_RX_END_OF_TRANSMISSION:
+		return 0;
+	case MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_2BYTE:
+	case MIPI_DSI_RX_GENERIC_SHORT_READ_RESPONSE_2BYTE:
+		n = min_t(size_t, rx_len, 2);
+		break;
+	case MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_1BYTE:
+	case MIPI_DSI_RX_GENERIC_SHORT_READ_RESPONSE_1BYTE:
+		n = min_t(size_t, rx_len, 1);
+		break;
+	case MIPI_DSI_RX_DCS_LONG_READ_RESPONSE:
+	case MIPI_DSI_RX_GENERIC_LONG_READ_RESPONSE:
+		*long_len = min_t(size_t, rx_len, (word >> 8) & 0xffff);
+		return 0;
+	default:
+		return -EPROTO;
+	}
+	gs101_dsi_rx_unpack(word >> 8, buf, n);
+	return n;
+}
+
+void gs101_dsi_rx_unpack(u32 word, u8 *buf, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n && i < 4; i++)
+		buf[i] = (word >> (8 * i)) & 0xff;
+}

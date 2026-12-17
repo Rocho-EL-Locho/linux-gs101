@@ -1,0 +1,790 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * DECON0 – Display-Controller des gs101, in DRM die CRTC.
+ *
+ * Beim Boot übernimmt er den Bootloader-Zustand (Command-Mode, Hardware-
+ * Trigger per TE des Panels, Fenster 5 → DPP L0, DSC0+DSC1 → DSIM0). Ab dem
+ * ersten Display aus stoppt der Treiber DECON0, setzt ihn samt DSC zurück
+ * und baut beim Einschalten alles selbst wieder auf (Phase 5c, Abläufe in
+ * gs101_decon_seq.c). Übertragen wird nur bei Änderung (Spec 5a 4.2):
+ * Commit → Start + Shadow-Update + Trigger entmaskieren, IRQ Bildstart →
+ * Trigger maskieren, IRQ Bildende → Flip-Ereignis.
+ *
+ * Lokal für das Pixel 6, nicht für upstream.
+ */
+#include <linux/clk.h>
+#include <linux/component.h>
+#include <linux/debugfs.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/pm_domain.h>
+#include <linux/seq_file.h>
+#include <linux/spinlock.h>
+#include <linux/sysfs.h>
+#include <linux/workqueue.h>
+
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_crtc.h>
+#include <drm/drm_device.h>
+#include <drm/drm_modeset_helper_vtables.h>
+#include <drm/drm_plane.h>
+#include <drm/drm_vblank.h>
+
+#include "gs101_decon_seq.h"
+#include "gs101_drm.h"
+#include "gs101_hw.h"
+#include "gs101_regs.h"
+
+#define GS101_FRAME_TIMEOUT_MS	100
+
+static bool decon_keep;
+module_param(decon_keep, bool, 0644);
+MODULE_PARM_DESC(decon_keep, "DECON, DSC und DPP bei Display aus nie stoppen oder zurücksetzen (Verhalten 5b, Notschalter Spec 5c 4.5)");
+
+static const char * const gs101_decon_state_name[] = {
+	[GS101_DECON_ADOPTED] = "übernommen",
+	[GS101_DECON_ON] = "an",
+	[GS101_DECON_OFF] = "aus",
+	[GS101_DECON_OFF_NORESET] = "aus-ohne-reset",
+	[GS101_DECON_ERROR] = "fehler",
+};
+
+struct gs101_decon {
+	struct device *dev;
+	void __iomem *main;
+	void __iomem *win;
+	void __iomem *sub;
+	void __iomem *wincon;
+	phys_addr_t main_phys;
+	phys_addr_t win_phys;
+	phys_addr_t sub_phys;
+	phys_addr_t wincon_phys;
+	/* Phase 5d.2: Energiedomänen, CMU_DISP nach dem An zurückschreiben */
+	struct gs101_pd pd;
+	void __iomem *cmu_disp;
+	void __iomem *sysreg_disp;
+	struct gs101_seq_ctx pdseq;
+	struct gs101_seq_buf disp_restore_seq;
+	struct notifier_block pd_nb;
+	unsigned int disp_restores;
+	unsigned int disp_restore_errors;
+	bool irqs_off;			/* bei abgegebener Domäne: kein Registerzugriff im IRQ */
+	spinlock_t reg_lock;		/* TRIG_CON: Commit und IRQ */
+	struct drm_crtc crtc;
+	struct drm_pending_vblank_event *event;	/* unter drm->event_lock */
+	struct delayed_work watchdog;
+	unsigned int wd_retries;	/* Runden des Wächters für das laufende Bild */
+	bool frame_active;		/* Bildstart gesehen, Bildende noch nicht */
+	int irqs[3];
+	unsigned int frame_starts;
+	unsigned int frame_dones;
+	unsigned int timeouts;
+	unsigned int extra_irqs;	/* INT_PEND_EXTRA ≠ 0 (Review 5c: Dauerfeuer erkennen) */
+	u32 last_extra;
+	/*
+	 * Phase 5c: Zustand und Abläufe; geändert nur im Commit-Ablauf, den
+	 * DRM je CRTC der Reihe nach abarbeitet (Commit-Abhängigkeiten)
+	 */
+	struct gs101_seq_ctx seq;
+	enum gs101_decon_state state;
+	unsigned int inits;
+	unsigned int stops;
+	unsigned int inst_stops;
+	unsigned int resets;
+	unsigned int init_errors;
+	unsigned int start_errors;
+	struct gs101_seq_buf init_seq;
+	struct gs101_seq_buf irq_seq;
+	struct gs101_seq_buf start_seq;
+	struct gs101_seq_buf stop_seq;
+	struct gs101_seq_buf inst_seq;
+	struct gs101_seq_buf reset_seq;
+};
+
+static inline struct gs101_decon *to_decon(struct drm_crtc *crtc)
+{
+	return container_of(crtc, struct gs101_decon, crtc);
+}
+
+/* Bildzähler ohne root lesbar: steht er still, wird nichts übertragen */
+static ssize_t frame_count_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct gs101_decon *decon = dev_get_drvdata(dev);
+	u32 n = 0;
+
+	/* Domäne aus: Register nicht lesbar (SError), der Zähler steht ohnehin auf 0 */
+	if (gs101_pd_active(&decon->pd)) {
+		n = readl(decon->main + DECON_FRAME_COUNT);
+		gs101_pd_idle(&decon->pd);
+	}
+	return sysfs_emit(buf, "%u\n", n);
+}
+static DEVICE_ATTR_RO(frame_count);
+
+static struct attribute *gs101_decon_attrs[] = {
+	&dev_attr_frame_count.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(gs101_decon);
+
+static int gs101_decon_show(struct seq_file *s, void *data)
+{
+	struct gs101_decon *decon = dev_get_drvdata(s->private);
+
+	seq_printf(s, "Zustand        %s\n", gs101_decon_state_name[READ_ONCE(decon->state)]);
+	seq_printf(s, "Inits          %u (Fehler %u)\n", decon->inits, decon->init_errors);
+	seq_printf(s, "Stopps         %u (sofort %u, Resets %u)\n", decon->stops,
+		   decon->inst_stops, decon->resets);
+	seq_printf(s, "Starts ohne RUN %u\n", decon->start_errors);
+	seq_printf(s, "Domäne         %s (an %u, aus %u, pd_keep %d)\n",
+		   decon->pd.held ? "gehalten" : "abgegeben", decon->pd.ons,
+		   decon->pd.offs, READ_ONCE(gs101_pd_keep));
+	seq_printf(s, "CMU_DISP       %u× zurückgeschrieben (Fehler %u)\n",
+		   decon->disp_restores, decon->disp_restore_errors);
+	seq_printf(s, "frame_starts   %u\n", decon->frame_starts);
+	seq_printf(s, "frame_dones    %u\n", decon->frame_dones);
+	seq_printf(s, "timeouts       %u\n", decon->timeouts);
+	seq_printf(s, "EXTRA-IRQs     %u (zuletzt 0x%08x)\n", READ_ONCE(decon->extra_irqs),
+		   READ_ONCE(decon->last_extra));
+	seq_printf(s, "frame_active   %d\n", READ_ONCE(decon->frame_active));
+	if (!gs101_pd_active(&decon->pd)) {
+		seq_puts(s, "# Domäne aus: Register nicht gelesen\n");
+		return 0;
+	}
+	seq_printf(s, "FRAME_COUNT    %u\n", readl(decon->main + DECON_FRAME_COUNT));
+	seq_printf(s, "GLOBAL_CON     0x%08x\n", readl(decon->main + DECON_GLOBAL_CON));
+	seq_printf(s, "TRIG_CON       0x%08x\n", readl(decon->main + DECON_TRIG_CON));
+	seq_printf(s, "SHD_REG_UP_REQ 0x%08x\n", readl(decon->main + DECON_SHD_REG_UP_REQ));
+	seq_printf(s, "INT_EN         0x%08x\n", readl(decon->main + DECON_INT_EN));
+	seq_printf(s, "INT_PEND       0x%08x\n", readl(decon->main + DECON_INT_PEND));
+	seq_printf(s, "INT_PEND_EXTRA 0x%08x\n", readl(decon->main + DECON_INT_PEND_EXTRA));
+	gs101_pd_idle(&decon->pd);
+	return 0;
+}
+
+/* Bereiche wie scripts/dpu-regdump.py, dazu CLOCK_CON (Reset-Messung 5c) */
+static const struct gs101_reg_range gs101_decon_main_ranges[] = {
+	{ 0x0000, 0x0350 }, { 0x0800, 0x0B50 },
+	{ DECON_CLOCK_CON, DECON_CLOCK_CON + 4 },
+};
+static const struct gs101_reg_range gs101_decon_win_ranges[] = {
+	{ 0x0000, 0x0024 }, { 0x1000, 0x1024 }, { 0x2000, 0x2024 },
+	{ 0x3000, 0x3024 }, { 0x4000, 0x4024 }, { 0x5000, 0x5024 },
+};
+static const struct gs101_reg_range gs101_decon_wincon_ranges[] = {
+	{ 0x0000, 0x0010 }, { 0x1000, 0x1010 }, { 0x2000, 0x2010 },
+	{ 0x3000, 0x3010 }, { 0x4000, 0x4010 }, { 0x5000, 0x5010 },
+};
+static const struct gs101_reg_range gs101_decon_sub_ranges[] = {
+	{ 0x0000, 0x00A0 }, { 0x1000, 0x10A0 }, { 0x8000, 0x8040 }, { 0x9000, 0x9040 },
+};
+
+/* alle DECON-Register im Format der Dumps (Spec 5c 4.7) */
+static int gs101_decon_regs_show(struct seq_file *s, void *data)
+{
+	struct gs101_decon *decon = dev_get_drvdata(s->private);
+
+	if (!gs101_pd_active(&decon->pd)) {
+		seq_puts(s, "# Domäne aus: nicht gelesen\n");
+		return 0;
+	}
+	gs101_dump_ranges(s, "DECON0", decon->main, decon->main_phys,
+			  gs101_decon_main_ranges, ARRAY_SIZE(gs101_decon_main_ranges));
+	gs101_dump_ranges(s, "DECON_WIN", decon->win, decon->win_phys,
+			  gs101_decon_win_ranges, ARRAY_SIZE(gs101_decon_win_ranges));
+	gs101_dump_ranges(s, "DECON0_WINCON", decon->wincon, decon->wincon_phys,
+			  gs101_decon_wincon_ranges, ARRAY_SIZE(gs101_decon_wincon_ranges));
+	gs101_dump_ranges(s, "DECON_SUB", decon->sub, decon->sub_phys,
+			  gs101_decon_sub_ranges, ARRAY_SIZE(gs101_decon_sub_ranges));
+	gs101_pd_idle(&decon->pd);
+	return 0;
+}
+
+static void gs101_decon_set_trigger(struct gs101_decon *decon, bool unmask)
+{
+	unsigned long flags;
+	u32 v;
+
+	spin_lock_irqsave(&decon->reg_lock, flags);
+	v = readl(decon->main + DECON_TRIG_CON);
+	writel(gs101_trig_con(v, unmask), decon->main + DECON_TRIG_CON);
+	spin_unlock_irqrestore(&decon->reg_lock, flags);
+}
+
+static int gs101_decon_run(struct gs101_decon *decon, const struct gs101_seq_buf *b,
+			   const char *what)
+{
+	return gs101_seq_run(&decon->seq, b->ops, b->n, what, false);
+}
+
+/* Vorgemerktes Flip-Ereignis abschicken (IRQ Bildende, Wächter, Abschalten) */
+static bool gs101_decon_finish(struct gs101_decon *decon)
+{
+	struct drm_device *drm = decon->crtc.dev;
+	unsigned long flags;
+	bool sent = false;
+
+	if (!drm)
+		return false;
+	spin_lock_irqsave(&drm->event_lock, flags);
+	if (decon->event) {
+		drm_crtc_send_vblank_event(&decon->crtc, decon->event);
+		decon->event = NULL;
+		sent = true;
+	}
+	spin_unlock_irqrestore(&drm->event_lock, flags);
+	return sent;
+}
+
+static void gs101_decon_watchdog(struct work_struct *work)
+{
+	struct gs101_decon *decon = container_of(to_delayed_work(work),
+						 struct gs101_decon, watchdog);
+
+	if (gs101_watchdog_action(READ_ONCE(decon->frame_active),
+				  decon->wd_retries) == GS101_WD_RETRY) {
+		decon->wd_retries++;
+		mod_delayed_work(system_percpu_wq, &decon->watchdog,
+				 msecs_to_jiffies(GS101_FRAME_TIMEOUT_MS));
+		return;
+	}
+
+	gs101_decon_set_trigger(decon, false);
+	if (gs101_decon_finish(decon)) {
+		decon->timeouts++;
+		dev_warn_ratelimited(decon->dev,
+			"kein Bildende nach %u ms (TRIG_CON 0x%08x INT_PEND 0x%08x Bildzähler %u)\n",
+			(decon->wd_retries + 1) * GS101_FRAME_TIMEOUT_MS,
+			readl(decon->main + DECON_TRIG_CON),
+			readl(decon->main + DECON_INT_PEND),
+			readl(decon->main + DECON_FRAME_COUNT));
+	}
+}
+
+static irqreturn_t gs101_decon_irq(int irq, void *data)
+{
+	struct gs101_decon *decon = data;
+	u32 pend, extra;
+
+	pend = readl(decon->main + DECON_INT_PEND);
+	extra = readl(decon->main + DECON_INT_PEND_EXTRA);
+	if (!pend && !extra)
+		return IRQ_NONE;
+	writel(pend, decon->main + DECON_INT_PEND);
+	writel(extra, decon->main + DECON_INT_PEND_EXTRA);
+
+	if (pend & INT_PEND_FRAME_START) {
+		/* Einzelbild: sofort wieder maskieren (wie Android decon_reg_set_trigger) */
+		gs101_decon_set_trigger(decon, false);
+		WRITE_ONCE(decon->frame_active, true);
+		decon->frame_starts++;
+	}
+	if (pend & INT_PEND_FRAME_DONE) {
+		decon->frame_dones++;
+		WRITE_ONCE(decon->frame_active, false);
+		cancel_delayed_work(&decon->watchdog);
+		gs101_decon_finish(decon);
+	}
+	if (extra) {
+		WRITE_ONCE(decon->extra_irqs, decon->extra_irqs + 1);
+		WRITE_ONCE(decon->last_extra, extra);
+		dev_warn_ratelimited(decon->dev, "DECON-Fehler INT_PEND_EXTRA 0x%08x\n",
+				     extra);
+	}
+	return IRQ_HANDLED;
+}
+
+static enum drm_mode_status gs101_decon_mode_valid(struct drm_crtc *crtc,
+						   const struct drm_display_mode *mode)
+{
+	if (mode->hdisplay != GS101_MODE_W || mode->vdisplay != GS101_MODE_H)
+		return MODE_BAD;
+	return MODE_OK;
+}
+
+static int gs101_decon_atomic_check(struct drm_crtc *crtc,
+				    struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+
+	/* ohne Ebene würde DECON einen womöglich schon freigegebenen Puffer lesen */
+	if (cs->active && !(cs->plane_mask & drm_plane_mask(crtc->primary)))
+		return -EINVAL;
+	return 0;
+}
+
+/* DECON + DSC zurücksetzen; Zustand danach „aus“ bzw. „fehler“ */
+static int gs101_decon_reset(struct gs101_decon *decon)
+{
+	int ret = gs101_decon_run(decon, &decon->reset_seq, "DECON-Reset");
+
+	decon->resets++;
+	WRITE_ONCE(decon->state, ret ? GS101_DECON_ERROR : GS101_DECON_OFF);
+	return ret;
+}
+
+static void gs101_decon_log(struct gs101_decon *decon, const char *what, int ret)
+{
+	dev_info(decon->dev,
+		 "%s (%d): Zustand %s, GLOBAL_CON 0x%08x TRIG_CON 0x%08x DATA_PATH 0x%08x WINCON5 0x%08x DSC0 CONTROL_1 0x%08x\n",
+		 what, ret, gs101_decon_state_name[decon->state],
+		 readl(decon->main + DECON_GLOBAL_CON),
+		 readl(decon->main + DECON_TRIG_CON),
+		 readl(decon->main + DECON_DATA_PATH_CON_0),
+		 readl(decon->wincon + DECON_WIN_OFFSET(GS101_BOOT_WIN) + WINCON_CON_WIN),
+		 readl(decon->sub + DSC_OFFSET(0) + DSC_CONTROL_1));
+}
+
+/*
+ * Phase 5d.2: genpd meldet „DPU geht gleich an“ (PRE_ON). Das Elternteil
+ * DISP ist dann schon an und seine Zugriffsrechte sind hergestellt (EL3).
+ * Hat das Aus CMU_DISP gelöscht, hier zurückschreiben – wie Android vor dem
+ * An der DPU (pmucal disp_save). Kein Abbruch des Einschaltens.
+ */
+static int gs101_decon_pd_notify(struct notifier_block *nb, unsigned long action,
+				 void *data)
+{
+	struct gs101_decon *decon = container_of(nb, struct gs101_decon, pd_nb);
+	int ret;
+
+	if (action != GENPD_NOTIFY_PRE_ON)
+		return NOTIFY_OK;
+	if (!gs101_disp_needs_restore(readl(decon->cmu_disp + CMU_DISP_PLL_CON0_BUS_USER),
+				      readl(decon->cmu_disp + CMU_DISP_CONTROLLER_OPTION)))
+		return NOTIFY_OK;
+	ret = gs101_seq_run(&decon->pdseq, decon->disp_restore_seq.ops,
+			    decon->disp_restore_seq.n, "CMU_DISP zurückschreiben", false);
+	decon->disp_restores++;
+	if (ret)
+		decon->disp_restore_errors++;
+	if (decon->disp_restores == 1 || ret)
+		dev_info(decon->dev, "CMU_DISP zurückgeschrieben (%d): BUS_USER 0x%08x OPTION 0x%08x\n",
+			 ret, readl(decon->cmu_disp + CMU_DISP_PLL_CON0_BUS_USER),
+			 readl(decon->cmu_disp + CMU_DISP_CONTROLLER_OPTION));
+	return NOTIFY_OK;
+}
+
+/* devm: Notifier vor dem Freigeben von @decon abmelden (Probe-Fehler) */
+static void gs101_decon_pd_nb_remove(void *data)
+{
+	dev_pm_genpd_remove_notifier(data);
+}
+
+/*
+ * Phase 5d.2: Domänen abgeben, wenn der DECON steht und zurückgesetzt ist.
+ * Vorher die IRQs abschalten: Bei stromloser Domäne darf der Handler kein
+ * Register lesen.
+ */
+static void gs101_decon_power_off(struct gs101_decon *decon)
+{
+	unsigned int i;
+
+	if (!decon->pd.held || READ_ONCE(gs101_pd_keep) ||
+	    !gs101_decon_may_power_off(decon->state))
+		return;
+	for (i = 0; i < ARRAY_SIZE(decon->irqs); i++)
+		disable_irq(decon->irqs[i]);
+	decon->irqs_off = true;
+	gs101_pd_off(&decon->pd);
+}
+
+static int gs101_decon_power_on(struct gs101_decon *decon)
+{
+	unsigned int i;
+	int ret = gs101_pd_on(&decon->pd);
+
+	if (ret)
+		return ret;
+	if (decon->irqs_off) {
+		for (i = 0; i < ARRAY_SIZE(decon->irqs); i++)
+			enable_irq(decon->irqs[i]);
+		decon->irqs_off = false;
+	}
+	return 0;
+}
+
+/*
+ * CRTC an: vor Panel-prepare und DSIM-Init. Übernommen bzw. nicht
+ * gestoppt → nur IRQs an (wie 5b); sonst eigene Init nach decon_reg_init.
+ * Nach einem gescheiterten Stopp erst erneut stoppen: zurückgesetzt wird
+ * nur ein stehender DECON (CAL, Review 5c). Gestartet wird erst im
+ * Commit, wenn die Ebene steht (Spec 5c 4.4).
+ */
+static void gs101_decon_atomic_enable(struct drm_crtc *crtc,
+				      struct drm_atomic_commit *state)
+{
+	struct gs101_decon *decon = to_decon(crtc);
+	enum gs101_decon_enable_act act = gs101_decon_enable_act(decon->state);
+	int ret;
+
+	/* Phase 5d.2: erst Domänen und Takte, dann der erste Registerzugriff */
+	ret = gs101_decon_power_on(decon);
+	if (ret) {
+		WRITE_ONCE(decon->state, GS101_DECON_ERROR);
+		return;
+	}
+	gs101_decon_set_trigger(decon, false);
+	if (act == GS101_DECON_ACT_STOP_RESET_INIT) {
+		decon->inst_stops++;
+		ret = gs101_decon_run(decon, &decon->inst_seq, "DECON-Stopp sofort");
+		if (ret) {
+			/* steht noch nicht: kein Reset, keine Init, kein Start (bleibt aus-ohne-reset) */
+			gs101_decon_log(decon, "Einschalten ohne Init", ret);
+			return;
+		}
+	}
+	if (act == GS101_DECON_ACT_STOP_RESET_INIT || act == GS101_DECON_ACT_RESET_INIT)
+		ret = gs101_decon_reset(decon);
+	if (act != GS101_DECON_ACT_KEEP) {
+		if (!ret)
+			ret = gs101_decon_run(decon, &decon->init_seq, "DECON-Init");
+		decon->inits++;
+		if (ret)
+			decon->init_errors++;
+		WRITE_ONCE(decon->state, ret ? GS101_DECON_ERROR : GS101_DECON_ON);
+		if (decon->inits == 1 || ret)
+			gs101_decon_log(decon, "eigene Init", ret);
+	}
+	/* im Zustand fehler keine IRQs: es wird ohnehin nicht gestartet */
+	if (decon->state == GS101_DECON_ADOPTED || decon->state == GS101_DECON_ON)
+		gs101_decon_run(decon, &decon->irq_seq, "DECON-IRQ");
+}
+
+/*
+ * CRTC aus: nach DSIM-Stopp und Panel-unprepare. Stoppen wie
+ * decon_reg_stop (per-frame, sonst sofort), dann DECON + DSC zurücksetzen,
+ * zuletzt die Ebene (DPP-Reset, gs101_dpp.c) – aber nur, wenn der DECON
+ * steht: sonst liest der DMA womöglich noch (Spec 5c 4.3, Review 5c).
+ */
+static void gs101_decon_atomic_disable(struct drm_crtc *crtc,
+				       struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(state, crtc);
+	struct gs101_decon *decon = to_decon(crtc);
+	int pf, inst = 0, rst = -ECANCELED;
+	unsigned int i;
+
+	/*
+	 * Phase 5d.2, Review: Ist das Einschalten der Domäne gescheitert, hält
+	 * der DECON keine Referenz – die Domäne ist womöglich aus. Dann nur das
+	 * Ereignis abschließen; Zustand bleibt fehler, das nächste An versucht
+	 * es erneut (Reset + Init).
+	 */
+	if (!decon->pd.held) {
+		cancel_delayed_work_sync(&decon->watchdog);
+		gs101_decon_finish(decon);
+		WRITE_ONCE(decon->frame_active, false);
+		return;
+	}
+	gs101_decon_set_trigger(decon, false);
+	writel(readl(decon->main + DECON_INT_EN) & ~INT_EN_MASTER,
+	       decon->main + DECON_INT_EN);
+	/* ein schon angenommener Bildstart darf frame_active nicht danach setzen */
+	for (i = 0; i < ARRAY_SIZE(decon->irqs); i++)
+		synchronize_irq(decon->irqs[i]);
+	cancel_delayed_work_sync(&decon->watchdog);
+	gs101_decon_finish(decon);
+	/* das letzte Bild ist fertig oder verworfen; nichts läuft mehr (Ledger 5a) */
+	WRITE_ONCE(decon->frame_active, false);
+	if (decon_keep)
+		return;
+
+	pf = gs101_decon_run(decon, &decon->stop_seq, "DECON-Stopp");
+	if (pf) {
+		decon->inst_stops++;
+		inst = gs101_decon_run(decon, &decon->inst_seq, "DECON-Stopp sofort");
+	}
+	if (!pf || !inst) {
+		rst = gs101_decon_run(decon, &decon->reset_seq, "DECON-Reset");
+		decon->resets++;
+	}
+	decon->stops++;
+	WRITE_ONCE(decon->state, gs101_decon_stop_state(pf, inst, rst));
+	if (decon->stops == 1 || decon->state != GS101_DECON_OFF)
+		gs101_decon_log(decon, "Stopp", pf ?: inst ?: rst);
+
+	if (gs101_decon_may_reset_dpp(decon->state))
+		drm_atomic_helper_disable_planes_on_crtc(old, false);
+	/* Phase 5d.2: zuletzt, nach DPP und DSIM – das letzte Gerät schaltet ab */
+	gs101_decon_power_off(decon);
+}
+
+/*
+ * Vor dem DSIM-Stopp (gs101_dsim.c, Encoder-disable): kein neues Bild
+ * auslösen und ein laufendes zu Ende gehen lassen. Der CRTC selbst wird
+ * erst nach dem Encoder abgeschaltet (drm_atomic_helper_commit_modeset_disables).
+ */
+void gs101_decon_quiesce(struct drm_crtc *crtc)
+{
+	struct gs101_decon *decon = to_decon(crtc);
+	bool active;
+
+	/* Domäne nie angegangen (Einschalten gescheitert): kein Registerzugriff (Review 5d.2) */
+	if (!decon->pd.held)
+		return;
+	gs101_decon_set_trigger(decon, false);
+	if (read_poll_timeout(READ_ONCE, active, !active, 1000,
+			      GS101_FRAME_TIMEOUT_MS * 1000, false,
+			      decon->frame_active))
+		dev_warn(decon->dev, "Abschalten: Bild läuft nach %u ms noch (Bildzähler %u)\n",
+			 GS101_FRAME_TIMEOUT_MS, readl(decon->main + DECON_FRAME_COUNT));
+}
+
+unsigned int gs101_decon_frames(struct drm_crtc *crtc)
+{
+	return READ_ONCE(to_decon(crtc)->frame_dones);
+}
+
+static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
+				     struct drm_atomic_commit *state)
+{
+	struct gs101_decon *decon = to_decon(crtc);
+	struct drm_device *drm = crtc->dev;
+	bool ready;
+
+	spin_lock_irq(&drm->event_lock);
+	if (crtc->state->event) {
+		WARN_ON(decon->event);
+		decon->event = crtc->state->event;
+		crtc->state->event = NULL;
+	}
+	spin_unlock_irq(&drm->event_lock);
+
+	/*
+	 * Nach einem Reset steht RDMA_BASEADDR_Y8 auf 0, ein halb
+	 * eingerichteter DECON überträgt Unbekanntes: dann nicht starten
+	 */
+	ready = gs101_dpp_ready(crtc->primary);
+	if (!gs101_decon_may_start(decon->state, ready)) {
+		dev_warn_ratelimited(decon->dev, "kein Start (DECON %s, Ebene %s): kein Bild\n",
+				     gs101_decon_state_name[decon->state],
+				     ready ? "bereit" : "nicht eingerichtet");
+		gs101_decon_finish(decon);
+		return;
+	}
+	/* decon_reg_start(): EN|EN_F, Shadow-Update, RUN_STATUS; im Betrieb ohne Wirkung */
+	if (gs101_decon_run(decon, &decon->start_seq, "DECON-Start")) {
+		decon->start_errors++;
+		dev_warn_ratelimited(decon->dev, "Start: kein RUN_STATUS (GLOBAL_CON 0x%08x)\n",
+				     readl(decon->main + DECON_GLOBAL_CON));
+	}
+	/* genau ein Bild auslösen; kommt keins, schickt der Wächter das Ereignis */
+	decon->wd_retries = 0;
+	gs101_decon_set_trigger(decon, true);
+	mod_delayed_work(system_percpu_wq, &decon->watchdog,
+			 msecs_to_jiffies(GS101_FRAME_TIMEOUT_MS));
+}
+
+static const struct drm_crtc_helper_funcs gs101_decon_helper_funcs = {
+	.mode_valid = gs101_decon_mode_valid,
+	.atomic_check = gs101_decon_atomic_check,
+	.atomic_flush = gs101_decon_atomic_flush,
+	.atomic_enable = gs101_decon_atomic_enable,
+	.atomic_disable = gs101_decon_atomic_disable,
+};
+
+static const struct drm_crtc_funcs gs101_decon_crtc_funcs = {
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.destroy = drm_crtc_cleanup,
+	.reset = drm_atomic_helper_crtc_reset,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+};
+
+static int gs101_decon_bind(struct device *dev, struct device *master,
+			    void *data)
+{
+	struct gs101_decon *decon = dev_get_drvdata(dev);
+	struct drm_plane *primary = NULL, *plane;
+	struct drm_device *drm = data;
+	int ret;
+
+	drm_for_each_plane(plane, drm)
+		if (plane->type == DRM_PLANE_TYPE_PRIMARY)
+			primary = plane;
+	if (!primary)
+		return dev_err_probe(dev, -ENODEV, "keine Primärebene (DPP)\n");
+
+	ret = drm_crtc_init_with_planes(drm, &decon->crtc, primary, NULL,
+					&gs101_decon_crtc_funcs, NULL);
+	if (ret)
+		return ret;
+	drm_crtc_helper_add(&decon->crtc, &gs101_decon_helper_funcs);
+	primary->possible_crtcs = drm_crtc_mask(&decon->crtc);
+	return 0;
+}
+
+/*
+ * Nach dem Abmelden des DRM-Geräts dürfen weder IRQ noch Wächter es noch
+ * anfassen. (Praktisch unerreichbar: kein Entladen, suppress_bind_attrs.)
+ */
+static void gs101_decon_unbind(struct device *dev, struct device *master,
+			       void *data)
+{
+	struct gs101_decon *decon = dev_get_drvdata(dev);
+	unsigned int i;
+
+	if (decon->pd.held)
+		writel(readl(decon->main + DECON_INT_EN) & ~INT_EN_MASTER,
+		       decon->main + DECON_INT_EN);
+	for (i = 0; i < ARRAY_SIZE(decon->irqs); i++)
+		synchronize_irq(decon->irqs[i]);
+	cancel_delayed_work_sync(&decon->watchdog);
+	decon->event = NULL;
+}
+
+static const struct component_ops gs101_decon_component_ops = {
+	.bind = gs101_decon_bind,
+	.unbind = gs101_decon_unbind,
+};
+
+/* alle Abläufe einmal bauen (gs101_decon_seq.c) */
+static int gs101_decon_build(struct gs101_decon *d)
+{
+	return gs101_seq_fill(&d->init_seq,
+			      gs101_decon_init_seq(d->init_seq.ops, GS101_SEQ_MAX_OPS)) ?:
+	       gs101_seq_fill(&d->irq_seq,
+			      gs101_decon_irq_seq(d->irq_seq.ops, GS101_SEQ_MAX_OPS)) ?:
+	       gs101_seq_fill(&d->start_seq,
+			      gs101_decon_start_seq(d->start_seq.ops, GS101_SEQ_MAX_OPS)) ?:
+	       gs101_seq_fill(&d->stop_seq,
+			      gs101_decon_stop_seq(false, d->stop_seq.ops, GS101_SEQ_MAX_OPS)) ?:
+	       gs101_seq_fill(&d->inst_seq,
+			      gs101_decon_stop_seq(true, d->inst_seq.ops, GS101_SEQ_MAX_OPS)) ?:
+	       gs101_seq_fill(&d->reset_seq,
+			      gs101_decon_reset_seq(d->reset_seq.ops, GS101_SEQ_MAX_OPS));
+}
+
+static int gs101_decon_probe(struct platform_device *pdev)
+{
+	static const char * const irq_names[] = {
+		"frame_start", "frame_done", "extra",
+	};
+	struct device *dev = &pdev->dev;
+	struct gs101_decon_boot boot;
+	struct gs101_decon *decon;
+	const char *why;
+	phys_addr_t phys;
+	unsigned int i;
+	int ret;
+
+	decon = devm_kzalloc(dev, sizeof(*decon), GFP_KERNEL);
+	if (!decon)
+		return -ENOMEM;
+	decon->dev = dev;
+	spin_lock_init(&decon->reg_lock);
+	INIT_DELAYED_WORK(&decon->watchdog, gs101_decon_watchdog);
+	platform_set_drvdata(pdev, decon);
+
+	decon->main = gs101_map(pdev, "main", &decon->main_phys);
+	if (IS_ERR(decon->main))
+		return PTR_ERR(decon->main);
+	decon->win = gs101_map(pdev, "win", &decon->win_phys);
+	if (IS_ERR(decon->win))
+		return PTR_ERR(decon->win);
+	decon->sub = gs101_map(pdev, "sub", &decon->sub_phys);
+	if (IS_ERR(decon->sub))
+		return PTR_ERR(decon->sub);
+	decon->wincon = gs101_map(pdev, "wincon", &decon->wincon_phys);
+	if (IS_ERR(decon->wincon))
+		return PTR_ERR(decon->wincon);
+	/* Phase 5d.2: CMU_DISP/SYSREG_DISP nach einem Aus der Domäne DISP */
+	decon->cmu_disp = gs101_map(pdev, "cmu-disp", &phys);
+	if (IS_ERR(decon->cmu_disp))
+		return dev_err_probe(dev, PTR_ERR(decon->cmu_disp), "cmu-disp\n");
+	decon->sysreg_disp = gs101_map(pdev, "sysreg-disp", &phys);
+	if (IS_ERR(decon->sysreg_disp))
+		return dev_err_probe(dev, PTR_ERR(decon->sysreg_disp), "sysreg-disp\n");
+
+	gs101_seq_ctx_init(&decon->seq, dev);
+	decon->seq.base[GS101_RG_DECON] = decon->main;
+	decon->seq.base[GS101_RG_WIN] = decon->win;
+	decon->seq.base[GS101_RG_SUB] = decon->sub;
+	decon->seq.base[GS101_RG_WINCON] = decon->wincon;
+	ret = gs101_decon_build(decon) ?:
+	      gs101_seq_fill(&decon->disp_restore_seq,
+			     gs101_disp_restore_seq(decon->disp_restore_seq.ops,
+						    GS101_SEQ_MAX_OPS));
+	if (ret)
+		return dev_err_probe(dev, ret, "DECON-Abläufe\n");
+	gs101_seq_ctx_init(&decon->pdseq, dev);
+	decon->pdseq.base[GS101_RG_CMUDISP] = decon->cmu_disp;
+	decon->pdseq.base[GS101_RG_SYSREGDISP] = decon->sysreg_disp;
+
+	/*
+	 * Die Domänen sind an und die cmu_dpu-Takte laufen schon (Bootloader);
+	 * Runtime-PM „aktiv“ mit Referenz, Takte nur hochzählen (Phase 5d.2).
+	 */
+	ret = gs101_pd_init(&decon->pd, dev, true);
+	if (ret)
+		return ret;
+	decon->pd_nb.notifier_call = gs101_decon_pd_notify;
+	ret = dev_pm_genpd_add_notifier(dev, &decon->pd_nb);
+	if (ret)
+		dev_warn(dev, "keine Energiedomäne (%d): CMU_DISP wird nicht zurückgeschrieben, pd_keep empfohlen\n",
+			 ret);
+	else if ((ret = devm_add_action_or_reset(dev, gs101_decon_pd_nb_remove, dev)))
+		return ret;
+
+	boot.global_con = readl(decon->main + DECON_GLOBAL_CON);
+	boot.data_path = readl(decon->main + DECON_DATA_PATH_CON_0);
+	boot.wincon = readl(decon->wincon + DECON_WIN_OFFSET(GS101_BOOT_WIN) +
+			    WINCON_CON_WIN);
+	boot.win_end = readl(decon->win + DECON_WIN_OFFSET(GS101_BOOT_WIN) +
+			     WIN_END_POSITION);
+	ret = gs101_decon_check_boot(&boot, &why);
+	if (ret)
+		return dev_err_probe(dev, ret,
+			"Bootzustand passt nicht: %s (GLOBAL_CON 0x%08x DATA_PATH 0x%08x WINCON 0x%08x WIN_END 0x%08x) - simpledrm bleibt\n",
+			why, boot.global_con, boot.data_path, boot.wincon,
+			boot.win_end);
+	decon->state = GS101_DECON_ADOPTED;
+
+	/* INT_EN-Hauptschalter ist aus (Bootloader) – IRQs kommen erst nach atomic_enable */
+	BUILD_BUG_ON(ARRAY_SIZE(irq_names) != ARRAY_SIZE(decon->irqs));
+	for (i = 0; i < ARRAY_SIZE(irq_names); i++) {
+		int irq = platform_get_irq_byname(pdev, irq_names[i]);
+
+		if (irq < 0)
+			return irq;
+		decon->irqs[i] = irq;
+		ret = devm_request_irq(dev, irq, gs101_decon_irq, 0,
+				       dev_name(dev), decon);
+		if (ret)
+			return dev_err_probe(dev, ret, "IRQ %s\n", irq_names[i]);
+	}
+
+	dev_info(dev, "DECON0 Version 0x%08x übernommen (TRIG_CON 0x%08x, Bildzähler %u), Abläufe Init %d/Stopp %d/Reset %d Schritte\n",
+		 readl(decon->main + DECON_VERSION),
+		 readl(decon->main + DECON_TRIG_CON),
+		 readl(decon->main + DECON_FRAME_COUNT),
+		 decon->init_seq.n, decon->stop_seq.n, decon->reset_seq.n);
+	debugfs_create_devm_seqfile(dev, "decon", gs101_debugfs_root,
+				    gs101_decon_show);
+	debugfs_create_devm_seqfile(dev, "decon-regs", gs101_debugfs_root,
+				    gs101_decon_regs_show);
+	return component_add(dev, &gs101_decon_component_ops);
+}
+
+static const struct of_device_id gs101_decon_of_match[] = {
+	{ .compatible = "google,gs101-decon" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, gs101_decon_of_match);
+
+struct platform_driver gs101_decon_driver = {
+	.probe = gs101_decon_probe,
+	.driver = {
+		.name = "gs101-decon",
+		.of_match_table = gs101_decon_of_match,
+		.dev_groups = gs101_decon_groups,
+		.suppress_bind_attrs = true,
+	},
+};

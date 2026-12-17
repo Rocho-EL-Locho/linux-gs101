@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * KUnit-Tests der hardware-unabhängigen Helfer (gs101_hw.c).
+ * Erwartungswerte aus den Register-Dumps (Pixel6-Repo,
+ * docs/phase5/2026-10-13-regdump-*.txt) und der MIPI-DSI-Paketdefinition.
+ *
+ * Lokal für das Pixel 6, nicht für upstream.
+ */
+#include <kunit/test.h>
+#include <linux/errno.h>
+#include <drm/drm_fourcc.h>
+
+#include "gs101_hw.h"
+
+static void gs101_test_rdma_size(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_rdma_size(1080, 2400), 0x09600438U);
+	/* auf 64 Byte gepolsterte Zeile: 4352 / 4 = 1088 Pixel */
+	KUNIT_EXPECT_EQ(test, gs101_rdma_size(1088, 2400), 0x09600440U);
+}
+
+static void gs101_test_trig_con(struct kunit *test)
+{
+	/* 0x3061 = Hook 00-enable-fb.sh (Dauerübertragung), 0x3070 = maskiert */
+	KUNIT_EXPECT_EQ(test, gs101_trig_con(0x3061, false), 0x3070U);
+	KUNIT_EXPECT_EQ(test, gs101_trig_con(0x3070, true), 0x3061U);
+	KUNIT_EXPECT_EQ(test, gs101_trig_con(0x3061, true), 0x3061U);
+	KUNIT_EXPECT_EQ(test, gs101_trig_con(0x3070, false), 0x3070U);
+}
+
+static void gs101_test_shd_up_req(struct kunit *test)
+{
+	/* GLOBAL | CMP | Fenster 5 */
+	KUNIT_EXPECT_EQ(test, gs101_shd_up_req(), 0x80100020U);
+}
+
+static void gs101_test_dpp_format(struct kunit *test)
+{
+	/* Vorgabe = Bootloader-Belegung; Gegenprobe am Gerät in Aufgabe 5 */
+	KUNIT_EXPECT_EQ(test, gs101_dpp_format(DRM_FORMAT_ARGB8888), 0);
+	KUNIT_EXPECT_EQ(test, gs101_dpp_format(DRM_FORMAT_XRGB8888), 4);
+	KUNIT_EXPECT_EQ(test, gs101_dpp_format(DRM_FORMAT_RGB565), -EINVAL);
+}
+
+static void gs101_test_dpp_addr(struct kunit *test)
+{
+	/* CMA bei 0xf0800000 (r13): ganzer Puffer unter 4 GiB */
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_addr(0xf0800000, 4352 * 2400), 0);
+	/* Ende genau an der 4-GiB-Grenze ist noch erlaubt */
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_addr(0x100000000ULL - 4096, 4096), 0);
+	/* Start über 4 GiB bzw. Puffer über die Grenze: abgelehnt */
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_addr(0x100000000ULL, 4096), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_addr(0xfff00000, 4352 * 2400), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_addr(0, 4096), -EINVAL);
+}
+
+static void gs101_test_watchdog(struct kunit *test)
+{
+	/* kein Bild gestartet: Ereignis schicken ist sicher (Trigger ist maskiert) */
+	KUNIT_EXPECT_EQ(test, gs101_watchdog_action(false, 0), GS101_WD_COMPLETE);
+	/* Bild läuft (Bildstart ohne Bildende): weiter warten, Puffer noch in Benutzung */
+	KUNIT_EXPECT_EQ(test, gs101_watchdog_action(true, 0), GS101_WD_RETRY);
+	KUNIT_EXPECT_EQ(test, gs101_watchdog_action(true, GS101_WD_MAX_RETRIES - 1),
+			GS101_WD_RETRY);
+	/* nach 1 s aufgeben, damit der Compositor nicht ewig hängt */
+	KUNIT_EXPECT_EQ(test, gs101_watchdog_action(true, GS101_WD_MAX_RETRIES),
+			GS101_WD_COMPLETE);
+}
+
+static const struct gs101_layout gs101_full = {
+	.fb_width = 1080, .fb_height = 2400, .pitch = 4320, .cpp = 4,
+	.src_w = 1080, .src_h = 2400, .mode_w = 1080, .mode_h = 2400,
+};
+
+static void gs101_test_decon_stop_state(struct kunit *test)
+{
+	/* per-frame gelungen, Reset gelungen */
+	KUNIT_EXPECT_EQ(test, gs101_decon_stop_state(0, 0, 0), GS101_DECON_OFF);
+	/* per-frame gescheitert, sofort gelungen, Reset gelungen */
+	KUNIT_EXPECT_EQ(test, gs101_decon_stop_state(-ETIMEDOUT, 0, 0), GS101_DECON_OFF);
+	/* beide Stopps gescheitert: kein Reset (wie CAL), nicht „fehler“ */
+	KUNIT_EXPECT_EQ(test, gs101_decon_stop_state(-ETIMEDOUT, -ETIMEDOUT, -ECANCELED),
+			GS101_DECON_OFF_NORESET);
+	/* Reset-Bit löscht sich nicht */
+	KUNIT_EXPECT_EQ(test, gs101_decon_stop_state(0, 0, -ETIMEDOUT), GS101_DECON_ERROR);
+}
+
+/* Review 5c: Start, DPP-Reset und Einschalten hängen am DECON-Zustand */
+static void gs101_test_decon_decisions(struct kunit *test)
+{
+	/* Start nur eingerichtet und mit fertiger Ebene */
+	KUNIT_EXPECT_TRUE(test, gs101_decon_may_start(GS101_DECON_ADOPTED, true));
+	KUNIT_EXPECT_TRUE(test, gs101_decon_may_start(GS101_DECON_ON, true));
+	KUNIT_EXPECT_FALSE(test, gs101_decon_may_start(GS101_DECON_ON, false));
+	KUNIT_EXPECT_FALSE(test, gs101_decon_may_start(GS101_DECON_ERROR, true));
+	KUNIT_EXPECT_FALSE(test, gs101_decon_may_start(GS101_DECON_OFF_NORESET, true));
+	KUNIT_EXPECT_FALSE(test, gs101_decon_may_start(GS101_DECON_OFF, true));
+	/* DPP-Reset nur, wenn der DECON steht: nicht nach gescheitertem Stopp */
+	KUNIT_EXPECT_TRUE(test, gs101_decon_may_reset_dpp(GS101_DECON_OFF));
+	KUNIT_EXPECT_TRUE(test, gs101_decon_may_reset_dpp(GS101_DECON_ERROR));
+	KUNIT_EXPECT_FALSE(test, gs101_decon_may_reset_dpp(GS101_DECON_OFF_NORESET));
+	/* Einschalten: übernommen/an nichts, aus Init, fehler Reset + Init,
+	 * aus-ohne-reset erst erneut stoppen (CAL: Reset nur nach Stopp) */
+	KUNIT_EXPECT_EQ(test, gs101_decon_enable_act(GS101_DECON_ADOPTED), GS101_DECON_ACT_KEEP);
+	KUNIT_EXPECT_EQ(test, gs101_decon_enable_act(GS101_DECON_ON), GS101_DECON_ACT_KEEP);
+	KUNIT_EXPECT_EQ(test, gs101_decon_enable_act(GS101_DECON_OFF), GS101_DECON_ACT_INIT);
+	KUNIT_EXPECT_EQ(test, gs101_decon_enable_act(GS101_DECON_ERROR), GS101_DECON_ACT_RESET_INIT);
+	KUNIT_EXPECT_EQ(test, gs101_decon_enable_act(GS101_DECON_OFF_NORESET),
+			GS101_DECON_ACT_STOP_RESET_INIT);
+}
+
+/* Phase 5d.2: Domänen nur bei gestopptem und zurückgesetztem DECON abgeben */
+static void gs101_test_pd_decisions(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, gs101_decon_may_power_off(GS101_DECON_OFF));
+	KUNIT_EXPECT_FALSE(test, gs101_decon_may_power_off(GS101_DECON_ADOPTED));
+	KUNIT_EXPECT_FALSE(test, gs101_decon_may_power_off(GS101_DECON_ON));
+	KUNIT_EXPECT_FALSE(test, gs101_decon_may_power_off(GS101_DECON_OFF_NORESET));
+	KUNIT_EXPECT_FALSE(test, gs101_decon_may_power_off(GS101_DECON_ERROR));
+	/* CMU_DISP: Bootloader-Werte → nichts zu tun; Reset-Werte (Vorab-Test 3) → zurückschreiben */
+	KUNIT_EXPECT_FALSE(test, gs101_disp_needs_restore(0x10, 0xF1000000));
+	KUNIT_EXPECT_TRUE(test, gs101_disp_needs_restore(0, 0));
+	KUNIT_EXPECT_TRUE(test, gs101_disp_needs_restore(0, 0xF1000000));
+	KUNIT_EXPECT_TRUE(test, gs101_disp_needs_restore(0x10, 0));
+}
+
+static void gs101_test_layout(struct kunit *test)
+{
+	struct gs101_layout l = gs101_full;
+
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_layout(&l), 0);
+
+	l.pitch = 4352;		/* Polsterung durch panfrost */
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_layout(&l), 0);
+
+	l = gs101_full;
+	l.pitch = 4322;		/* kein Vielfaches von 4 */
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_layout(&l), -EINVAL);
+
+	l = gs101_full;
+	l.pitch = 4316;		/* kürzer als eine Zeile */
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_layout(&l), -EINVAL);
+
+	l = gs101_full;
+	l.cpp = 2;
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_layout(&l), -EINVAL);
+
+	l = gs101_full;
+	l.src_x = 8;
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_layout(&l), -EINVAL);
+
+	l = gs101_full;
+	l.src_w = 540;
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_layout(&l), -EINVAL);
+
+	l = gs101_full;
+	l.fb_height = 1200;
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_layout(&l), -EINVAL);
+}
+
+/* Bootloader-Werte aus regdump-1 */
+static const struct gs101_decon_boot gs101_boot = {
+	.global_con = 0x113, .data_path = 0xB1,
+	.wincon = 0x1, .win_end = 0x095F0437,
+};
+
+static void gs101_test_decon_boot(struct kunit *test)
+{
+	struct gs101_decon_boot b = gs101_boot;
+	const char *why = NULL;
+
+	KUNIT_EXPECT_EQ(test, gs101_decon_check_boot(&b, &why), 0);
+
+	b.global_con = 0x013;	/* Video-Mode */
+	KUNIT_EXPECT_EQ(test, gs101_decon_check_boot(&b, &why), -ENODEV);
+	KUNIT_EXPECT_NOT_NULL(test, why);
+
+	b = gs101_boot;
+	b.global_con = 0x110;	/* DECON aus */
+	KUNIT_EXPECT_EQ(test, gs101_decon_check_boot(&b, &why), -ENODEV);
+
+	b = gs101_boot;
+	b.data_path = 0xA1;
+	KUNIT_EXPECT_EQ(test, gs101_decon_check_boot(&b, &why), -ENODEV);
+
+	b = gs101_boot;
+	b.wincon = 0x11;	/* Kanal 1 */
+	KUNIT_EXPECT_EQ(test, gs101_decon_check_boot(&b, &why), -ENODEV);
+
+	b = gs101_boot;
+	b.wincon = 0x0;		/* Fenster aus */
+	KUNIT_EXPECT_EQ(test, gs101_decon_check_boot(&b, &why), -ENODEV);
+
+	b = gs101_boot;
+	b.win_end = 0x04AF0437;	/* halbe Höhe */
+	KUNIT_EXPECT_EQ(test, gs101_decon_check_boot(&b, &why), -ENODEV);
+}
+
+static void gs101_test_dpp_boot(struct kunit *test)
+{
+	const char *why = NULL;
+
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_boot(0x09600438, 0xFAC00000, &why), 0);
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_boot(0x09600438, 0, &why), -ENODEV);
+	KUNIT_EXPECT_EQ(test, gs101_dpp_check_boot(0x04B00438, 0xFAC00000, &why), -ENODEV);
+}
+
+static void gs101_test_dsim_boot(struct kunit *test)
+{
+	const char *why = NULL;
+
+	KUNIT_EXPECT_EQ(test, gs101_dsim_check_boot(0x06000351, &why), 0);
+	KUNIT_EXPECT_EQ(test, gs101_dsim_check_boot(0x02000351, &why), -ENODEV);
+}
+
+static void gs101_test_dsi_hdr(struct kunit *test)
+{
+	/* DCS-Long-Write mit 3 Byte (0x51 + 2 Byte Helligkeit) */
+	static const u8 wr[4] = { 0x39, 0x03, 0x00, 0x00 };
+	/* DCS-Read 0x0A (Power-Mode), mit Bus-Turnaround */
+	static const u8 rd[4] = { 0x06, 0x0a, 0x00, 0x00 };
+
+	KUNIT_EXPECT_EQ(test, gs101_dsi_hdr_word(wr, false), 0x00000339U);
+	KUNIT_EXPECT_EQ(test, gs101_dsi_hdr_word(rd, true), 0x01000a06U);
+}
+
+static void gs101_test_dsi_payload(struct kunit *test)
+{
+	static const u8 p[] = { 0x51, 0x03, 0xff, 0xaa, 0xbb };
+
+	KUNIT_EXPECT_EQ(test, gs101_dsi_payload_word(p, 5, 0), 0xAAFF0351U);
+	KUNIT_EXPECT_EQ(test, gs101_dsi_payload_word(p, 5, 4), 0x000000BBU);
+	KUNIT_EXPECT_EQ(test, gs101_dsi_payload_word(p, 3, 0), 0x00FF0351U);
+}
+
+static void gs101_test_dsi_rx(struct kunit *test)
+{
+	u8 buf[4] = { };
+	size_t ll = 99;
+
+	/* DCS-Short-Read, 1 Byte (Power-Mode 0x9C) */
+	KUNIT_EXPECT_EQ(test, gs101_dsi_rx_header(0x00009C21, buf, 1, &ll), 1);
+	KUNIT_EXPECT_EQ(test, buf[0], 0x9C);
+	KUNIT_EXPECT_EQ(test, ll, 0);
+
+	/* DCS-Short-Read, 2 Byte */
+	KUNIT_EXPECT_EQ(test, gs101_dsi_rx_header(0x00347A22, buf, 2, &ll), 2);
+	KUNIT_EXPECT_EQ(test, buf[0], 0x7A);
+	KUNIT_EXPECT_EQ(test, buf[1], 0x34);
+
+	/* DCS-Long-Read, Wortzahl 3 bzw. 16 (auf rx_len begrenzt) */
+	KUNIT_EXPECT_EQ(test, gs101_dsi_rx_header(0x0000031C, buf, 3, &ll), 0);
+	KUNIT_EXPECT_EQ(test, ll, 3);
+	KUNIT_EXPECT_EQ(test, gs101_dsi_rx_header(0x0000101C, buf, 3, &ll), 0);
+	KUNIT_EXPECT_EQ(test, ll, 3);
+
+	/* Acknowledge-and-Error-Report bzw. unbekannter Typ */
+	KUNIT_EXPECT_EQ(test, gs101_dsi_rx_header(0x00000002, buf, 1, &ll), -EIO);
+	KUNIT_EXPECT_EQ(test, gs101_dsi_rx_header(0x0000002F, buf, 1, &ll), -EPROTO);
+
+	gs101_dsi_rx_unpack(0x00C3B2A1, buf, 3);
+	KUNIT_EXPECT_EQ(test, buf[0], 0xA1);
+	KUNIT_EXPECT_EQ(test, buf[1], 0xB2);
+	KUNIT_EXPECT_EQ(test, buf[2], 0xC3);
+}
+
+static struct kunit_case gs101_hw_cases[] = {
+	KUNIT_CASE(gs101_test_rdma_size),
+	KUNIT_CASE(gs101_test_trig_con),
+	KUNIT_CASE(gs101_test_shd_up_req),
+	KUNIT_CASE(gs101_test_dpp_format),
+	KUNIT_CASE(gs101_test_layout),
+	KUNIT_CASE(gs101_test_dpp_addr),
+	KUNIT_CASE(gs101_test_watchdog),
+	KUNIT_CASE(gs101_test_decon_stop_state),
+	KUNIT_CASE(gs101_test_decon_decisions),
+	KUNIT_CASE(gs101_test_pd_decisions),
+	KUNIT_CASE(gs101_test_decon_boot),
+	KUNIT_CASE(gs101_test_dpp_boot),
+	KUNIT_CASE(gs101_test_dsim_boot),
+	KUNIT_CASE(gs101_test_dsi_hdr),
+	KUNIT_CASE(gs101_test_dsi_payload),
+	KUNIT_CASE(gs101_test_dsi_rx),
+	{ }
+};
+
+static struct kunit_suite gs101_hw_suite = {
+	.name = "gs101-drm-hw",
+	.test_cases = gs101_hw_cases,
+};
+kunit_test_suite(gs101_hw_suite);

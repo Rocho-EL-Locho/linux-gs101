@@ -1,0 +1,831 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * DSIM0 – MIPI-DSI-Controller des gs101, DSI-Host für das Panel.
+ * Befehle gehen wie bei Android im HS-Modus über die SFR-FIFOs
+ * (DSIM_PAYLOAD/DSIM_PKTHDR); der DSIM verschachtelt sie selbst mit den
+ * Bildübertragungen. Beim Boot wird der Bootloader-Zustand übernommen;
+ * ab dem ersten Aus/An stoppt und initialisiert der Treiber DSIM und
+ * D-PHY selbst (Phase 5b, Abläufe in gs101_dsim_seq.c). CMU_DISP hat
+ * keinen Mainline-Treiber; die Takte bleiben, wie der Bootloader sie
+ * gesetzt hat.
+ *
+ * Lokal für das Pixel 6, nicht für upstream.
+ */
+#include <linux/component.h>
+#include <linux/debugfs.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/mfd/syscon.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/pinctrl/consumer.h>
+#include <linux/platform_device.h>
+#include <linux/regmap.h>
+#include <linux/seq_file.h>
+#include <linux/workqueue.h>
+#include <linux/soc/samsung/exynos-pmu.h>
+#include <linux/soc/samsung/exynos-regs-pmu.h>
+
+#include <drm/drm_bridge.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_bridge_connector.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_encoder.h>
+#include <drm/drm_mipi_dsi.h>
+#include <drm/drm_modeset_lock.h>
+#include <drm/drm_modeset_helper_vtables.h>
+#include <drm/drm_simple_kms_helper.h>
+#include <drm/drm_panel.h>
+#include <video/mipi_display.h>
+
+#include "gs101_drm.h"
+#include "gs101_dsim_seq.h"
+#include "gs101_hw.h"
+#include "gs101_regs.h"
+
+/* wie Android MIPI_WR_TIMEOUT: reicht, um auf das erste Bild nach TE-an zu warten */
+#define GS101_DSIM_FIFO_TIMEOUT_US	80000
+#define GS101_DSIM_RX_TIMEOUT_US	100000
+
+/* Rettung nach DSI-Hänger (Spec 5b 4.5) */
+#define GS101_DSIM_RECOVER_GAP		(10 * HZ)
+#define GS101_DSIM_RECOVER_STREAK	3
+
+static bool lp_cmds;
+module_param(lp_cmds, bool, 0644);
+MODULE_PARM_DESC(lp_cmds, "DSI-Befehle im LP- statt HS-Modus senden (Notschalter, Spec 4.3)");
+
+static bool dsim_keep;
+module_param(dsim_keep, bool, 0644);
+MODULE_PARM_DESC(dsim_keep, "DSIM bei Display aus nie stoppen (Verhalten 5a, Notschalter Spec 5b 4.8)");
+
+enum gs101_dsim_state {
+	GS101_DSIM_ADOPTED,	/* Bootloader-Zustand übernommen (Boot) */
+	GS101_DSIM_ON,		/* selbst initialisiert */
+	GS101_DSIM_OFF,		/* gestoppt: PLL aus, PHY isoliert */
+	GS101_DSIM_ERROR,	/* Init gescheitert */
+};
+
+static const char * const gs101_dsim_state_name[] = {
+	[GS101_DSIM_ADOPTED] = "übernommen",
+	[GS101_DSIM_ON] = "an",
+	[GS101_DSIM_OFF] = "aus",
+	[GS101_DSIM_ERROR] = "fehler",
+};
+
+struct gs101_dsim {
+	struct device *dev;
+	void __iomem *regs;
+	void __iomem *dphy;
+	void __iomem *bias;
+	phys_addr_t regs_phys;
+	phys_addr_t dphy_phys;
+	phys_addr_t bias_phys;
+	struct regmap *pmu;		/* PHY-Isolation über SMC, optional */
+	struct regmap *sysreg;		/* D-PHY-Reset (SYSREG_DISP), optional */
+	struct pinctrl *pins;		/* TE-Pin, optional */
+	struct pinctrl_state *te_on;
+	struct pinctrl_state *te_off;
+	struct gs101_seq_ctx seq;	/* Bereiche DSIM, D-PHY, Bias, SYSREG */
+	struct mutex cmd_lock;		/* SFR-FIFOs, ESCMODE, Zustand, Abläufe */
+	enum gs101_dsim_state state;
+	bool phy_isolated;		/* PMU-Isolation an: D-PHY nicht lesen */
+	unsigned int inits;
+	unsigned int stops;
+	unsigned int init_errors;
+	struct work_struct recover_work;
+	struct dentry *recover_file;
+	struct gs101_pd pd;		/* Phase 5d.2: Domänen DPU/DISP */
+	unsigned long next_recover;	/* jiffies: frühestens wieder retten */
+	unsigned int recover_frames;	/* DECON-Bildende-Zähler bei der letzten Rettung */
+	unsigned int recover_streak;	/* Rettungen ohne Bild dazwischen */
+	unsigned int recoveries;
+	struct gs101_seq_op init_ops[GS101_SEQ_MAX_OPS];
+	struct gs101_seq_op stop_ops[GS101_SEQ_MAX_OPS];
+	int n_init;
+	int n_stop;
+	struct mipi_dsi_host host;
+	struct drm_panel *panel;
+	struct drm_encoder encoder;
+};
+
+static inline struct gs101_dsim *host_to_dsim(struct mipi_dsi_host *host)
+{
+	return container_of(host, struct gs101_dsim, host);
+}
+
+static inline struct gs101_dsim *encoder_to_dsim(struct drm_encoder *encoder)
+{
+	return container_of(encoder, struct gs101_dsim, encoder);
+}
+
+/* Ausführen unter cmd_lock; „best effort“ siehe gs101_seq_run() */
+static int gs101_dsim_run(struct gs101_dsim *dsim, const struct gs101_seq_op *ops,
+			  int n, const char *what, bool best_effort)
+{
+	lockdep_assert_held(&dsim->cmd_lock);
+	return gs101_seq_run(&dsim->seq, ops, n, what, best_effort);
+}
+
+static void gs101_dsim_te_pins(struct gs101_dsim *dsim, bool on)
+{
+	int ret;
+
+	if (!dsim->pins)
+		return;
+	ret = pinctrl_select_state(dsim->pins, on ? dsim->te_on : dsim->te_off);
+	if (ret)
+		dev_warn(dsim->dev, "TE-Pin %s: %d\n", on ? "an" : "aus", ret);
+}
+
+/*
+ * PMU MIPI_DCPHY_M4M4 Bit 0 (Android phy-exynos-mipi.c, ISO_BYPASS):
+ * 1 = PHY an, 0 = isoliert. Nur per regmap_update_bits – das läuft bei
+ * gs101 als SMC-RMW in EL3 ohne non-secure Lesezugriff auf die PMU.
+ * Liefert 0, wenn geschaltet wurde, -ENODEV ohne PMU (Review 5b: die
+ * Lesepfade hängen am Ergebnis, nicht am DSIM-Zustand).
+ */
+static int gs101_dsim_phy_power(struct gs101_dsim *dsim, bool on)
+{
+	int ret;
+
+	if (!dsim->pmu)
+		return -ENODEV;
+	ret = regmap_update_bits(dsim->pmu, GS101_PHY_CTRL_MIPI_DCPHY_M4M4,
+				 MIPI_PHY_ISO_BYPASS, on ? MIPI_PHY_ISO_BYPASS : 0);
+	if (ret)
+		dev_warn(dsim->dev, "PMU: PHY %s fehlgeschlagen: %d\n",
+			 on ? "einschalten" : "isolieren", ret);
+	return ret;
+}
+
+static int gs101_dsim_show(struct seq_file *s, void *data)
+{
+	struct gs101_dsim *dsim = dev_get_drvdata(s->private);
+	static const struct {
+		const char *name;
+		u32 reg;
+	} regs[] = {
+		{ "VERSION     ", DSIM_VERSION },
+		{ "LINK_STATUS0", DSIM_LINK_STATUS0 },
+		{ "LINK_STATUS1", DSIM_LINK_STATUS1 },
+		{ "LINK_STATUS2", DSIM_LINK_STATUS2 },
+		{ "LINK_STATUS3", DSIM_LINK_STATUS3 },
+		{ "MIPI_STATUS ", DSIM_MIPI_STATUS },
+		{ "DPHY_STATUS ", DSIM_DPHY_STATUS },
+		{ "CLK_CTRL    ", DSIM_CLK_CTRL },
+		{ "ESCMODE     ", DSIM_ESCMODE },
+		{ "CONFIG      ", DSIM_CONFIG },
+		{ "INTSRC      ", DSIM_INTSRC },
+		{ "FIFOCTRL    ", DSIM_FIFOCTRL },
+	};
+	unsigned int i;
+
+	guard(mutex)(&dsim->cmd_lock);
+	seq_printf(s, "Zustand      %s\n", gs101_dsim_state_name[dsim->state]);
+	seq_printf(s, "Inits        %u (Fehler %u)\n", dsim->inits, dsim->init_errors);
+	seq_printf(s, "Stopps       %u\n", dsim->stops);
+	seq_printf(s, "Rettungen    %u (in Folge %u)\n", dsim->recoveries, dsim->recover_streak);
+	seq_printf(s, "Abläufe      Init %d, Stopp %d Schritte\n", dsim->n_init, dsim->n_stop);
+	seq_printf(s, "PMU/SYSREG/TE %s/%s/%s\n", dsim->pmu ? "ja" : "nein",
+		   dsim->sysreg ? "ja" : "nein", dsim->pins ? "ja" : "nein");
+	seq_printf(s, "Domäne       %s (an %u, aus %u)\n",
+		   dsim->pd.held ? "gehalten" : "abgegeben", dsim->pd.ons, dsim->pd.offs);
+	seq_printf(s, "Panel        %s\n", dsim->panel ? "angemeldet" : "-");
+	if (!gs101_pd_active(&dsim->pd)) {
+		seq_puts(s, "# Domäne aus: Register nicht gelesen\n");
+		return 0;
+	}
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		seq_printf(s, "%s 0x%08x\n", regs[i].name,
+			   readl(dsim->regs + regs[i].reg));
+	/* isolierte PHY nicht lesen (Spec 5b 4.8, Review 5b) */
+	if (dsim->phy_isolated) {
+		seq_puts(s, "D-PHY        isoliert, nicht gelesen\n");
+	} else {
+		seq_printf(s, "PLL_CON0     0x%08x\n", readl(dsim->dphy + DPHY_PLL_CON(0)));
+		seq_printf(s, "PLL_STAT0    0x%08x\n", readl(dsim->dphy + DPHY_PLL_STAT0));
+	}
+	gs101_pd_idle(&dsim->pd);
+	return 0;
+}
+
+static void gs101_dsim_reg_line(struct seq_file *s, const char *blk,
+				phys_addr_t base, u32 off, u32 val)
+{
+	seq_printf(s, "%-14s 0x%08llX +0x%04X = 0x%08X\n", blk,
+		   (unsigned long long)base + off, off, val);
+}
+
+/*
+ * Alle DSIM- und D-PHY-Register im Zeilenformat von scripts/dpu-regdump.py,
+ * damit sie sich direkt mit docs/phase5/2026-10-13-regdump-2.txt
+ * vergleichen lassen. FIFOs (PKTHDR, PAYLOAD, RXFIFO) werden wie dort
+ * ausgelassen; RXFIFO zu lesen entnähme Daten.
+ */
+static int gs101_dsim_regs_show(struct seq_file *s, void *data)
+{
+	struct gs101_dsim *dsim = dev_get_drvdata(s->private);
+	u32 off;
+
+	guard(mutex)(&dsim->cmd_lock);
+	if (!gs101_pd_active(&dsim->pd)) {
+		seq_puts(s, "# Domäne aus: nicht gelesen\n");
+		return 0;
+	}
+	for (off = 0; off <= DSIM_REGS_END; off += 4) {
+		if (off == DSIM_PKTHDR || off == DSIM_PAYLOAD || off == DSIM_RXFIFO)
+			continue;
+		gs101_dsim_reg_line(s, "DSIM0", dsim->regs_phys, off,
+				    readl(dsim->regs + off));
+	}
+	if (dsim->phy_isolated) {
+		seq_puts(s, "# D-PHY isoliert: nicht gelesen\n");
+		gs101_pd_idle(&dsim->pd);
+		return 0;
+	}
+	for (off = 0; off < DPHY_BIAS_SIZE; off += 4)
+		gs101_dsim_reg_line(s, "DCPHY", dsim->bias_phys, off,
+				    readl(dsim->bias + off));
+	for (off = 0; off < DPHY_REGS_SIZE; off += 4)
+		gs101_dsim_reg_line(s, "DCPHY", dsim->bias_phys, DPHY_BIAS_SIZE + off,
+				    readl(dsim->dphy + off));
+	gs101_pd_idle(&dsim->pd);
+	return 0;
+}
+
+static int gs101_dsim_map(struct platform_device *pdev, const char *name,
+			  void __iomem **base, phys_addr_t *phys)
+{
+	struct resource *res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+
+	*base = devm_ioremap_resource(&pdev->dev, res);
+	if (IS_ERR(*base))
+		return PTR_ERR(*base);
+	*phys = res->start;
+	return 0;
+}
+
+/*
+ * DSI-Hänger: ein komplettes Aus/An wie Androids exynos_recovery, unter
+ * einem einzigen Satz Modeset-Sperren. Nicht per drm_atomic_helper_suspend/
+ * resume: resume ersetzt die Zustände ohne Sperren (drm_mode_config_reset)
+ * und liefe so in gleichzeitige Commits von phoc (Review 5b). Immer im
+ * Work-Item, nie im Commit selbst – der hält die Sperren schon.
+ */
+static void gs101_dsim_recover_work(struct work_struct *work)
+{
+	struct gs101_dsim *dsim = container_of(work, struct gs101_dsim, recover_work);
+	struct drm_device *drm = dsim->encoder.dev;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_atomic_commit *state;
+	bool done = false;
+	int ret;
+
+	if (!drm)
+		return;
+	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
+	/* unter den Sperren: weder beim Herunterfahren noch bei Display aus einschalten */
+	if (system_state != SYSTEM_RUNNING ||
+	    !drm_crtc_from_index(drm, 0)->state->active)
+		goto unlock;
+	dev_warn(dsim->dev, "Rettung: Anzeige aus und wieder an\n");
+	state = drm_atomic_helper_duplicate_state(drm, &ctx);
+	if (IS_ERR(state)) {
+		ret = PTR_ERR(state);
+		goto unlock;
+	}
+	ret = drm_atomic_helper_disable_all(drm, &ctx);
+	if (!ret)
+		ret = drm_atomic_helper_commit_duplicated_state(state, &ctx);
+	drm_atomic_commit_put(state);
+	done = true;
+unlock:
+	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
+
+	scoped_guard(mutex, &dsim->cmd_lock) {
+		if (done) {
+			dsim->recoveries++;
+		} else {
+			/* nichts gerettet: Abstand und Folgezähler nicht verbrauchen */
+			dsim->recover_streak = 0;
+			dsim->next_recover = jiffies;
+		}
+	}
+	if (done)
+		dev_info(dsim->dev, "Rettung fertig (%d)\n", ret);
+	else
+		dev_info(dsim->dev, "Rettung übersprungen: Anzeige aus oder Herunterfahren (%d)\n",
+			 ret);
+}
+
+/* cmd_lock gehalten; @forced (debugfs) umgeht Abstand und Folgezähler */
+static void gs101_dsim_request_recover(struct gs101_dsim *dsim, bool forced)
+{
+	struct drm_device *drm = dsim->encoder.dev;
+	unsigned int frames;
+
+	lockdep_assert_held(&dsim->cmd_lock);
+	if (!drm)
+		return;		/* noch nicht gebunden (Panel-Probe) */
+	frames = gs101_decon_frames(drm_crtc_from_index(drm, 0));
+	if (!forced) {
+		if (time_before(jiffies, dsim->next_recover))
+			return;
+		if (frames != dsim->recover_frames)
+			dsim->recover_streak = 0;
+		if (dsim->recover_streak >= GS101_DSIM_RECOVER_STREAK) {
+			dev_err_ratelimited(dsim->dev,
+				"%u Rettungen ohne Bild dazwischen: keine weitere\n",
+				dsim->recover_streak);
+			return;
+		}
+	}
+	/* erzwungene Rettungen (debugfs) verbrauchen kein Budget der automatischen */
+	if (!forced) {
+		dsim->recover_streak++;
+		dsim->recover_frames = frames;
+		dsim->next_recover = jiffies + GS101_DSIM_RECOVER_GAP;
+	}
+	schedule_work(&dsim->recover_work);
+}
+
+static ssize_t gs101_dsim_recover_write(struct file *file, const char __user *ubuf,
+					size_t len, loff_t *ppos)
+{
+	struct gs101_dsim *dsim = file->private_data;
+	bool go;
+	int ret;
+
+	ret = kstrtobool_from_user(ubuf, len, &go);
+	if (ret)
+		return ret;
+	if (go) {
+		guard(mutex)(&dsim->cmd_lock);
+		gs101_dsim_request_recover(dsim, true);
+	}
+	return len;
+}
+
+static const struct file_operations gs101_dsim_recover_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = gs101_dsim_recover_write,
+	.llseek = noop_llseek,
+};
+
+static void gs101_dsim_dump(struct gs101_dsim *dsim, const char *what)
+{
+	dev_err_ratelimited(dsim->dev,
+		"%s: INTSRC 0x%08x FIFOCTRL 0x%08x LINK_STATUS0-3 0x%08x 0x%08x 0x%08x 0x%08x\n",
+		what, readl(dsim->regs + DSIM_INTSRC),
+		readl(dsim->regs + DSIM_FIFOCTRL),
+		readl(dsim->regs + DSIM_LINK_STATUS0),
+		readl(dsim->regs + DSIM_LINK_STATUS1),
+		readl(dsim->regs + DSIM_LINK_STATUS2),
+		readl(dsim->regs + DSIM_LINK_STATUS3));
+}
+
+/* Wartet, bis in FIFOCTRL alle Bits aus @mask gesetzt (@set) bzw. gelöscht sind */
+static int gs101_dsim_wait_fifo(struct gs101_dsim *dsim, u32 mask, bool set)
+{
+	u32 v;
+
+	return readl_poll_timeout(dsim->regs + DSIM_FIFOCTRL, v,
+				  set ? (v & mask) == mask : !(v & mask),
+				  10, GS101_DSIM_FIFO_TIMEOUT_US);
+}
+
+/* Ein Paket über die SFR-FIFOs senden und warten, bis es den Link verlassen hat */
+static int gs101_dsim_send(struct gs101_dsim *dsim,
+			   const struct mipi_dsi_packet *pkt, bool bta)
+{
+	size_t off;
+	int ret;
+
+	writel(INTSRC_SFR_PH_FIFO_EMPTY | INTSRC_SFR_PL_FIFO_EMPTY,
+	       dsim->regs + DSIM_INTSRC);
+
+	for (off = 0; off < pkt->payload_length; off += 4) {
+		ret = gs101_dsim_wait_fifo(dsim, FIFOCTRL_FULL_PL_SFR, false);
+		if (ret)
+			goto err;
+		writel(gs101_dsi_payload_word(pkt->payload, pkt->payload_length, off),
+		       dsim->regs + DSIM_PAYLOAD);
+	}
+
+	ret = gs101_dsim_wait_fifo(dsim, FIFOCTRL_FULL_PH_SFR, false);
+	if (ret)
+		goto err;
+	writel(gs101_dsi_hdr_word(pkt->header, bta), dsim->regs + DSIM_PKTHDR);
+
+	ret = gs101_dsim_wait_fifo(dsim, FIFOCTRL_EMPTY_PH_SFR |
+				   FIFOCTRL_EMPTY_PL_SFR, true);
+	if (ret)
+		goto err;
+	return 0;
+
+err:
+	gs101_dsim_dump(dsim, "DSI-Senden hängt");
+	gs101_dsim_request_recover(dsim, false);
+	return ret;
+}
+
+static ssize_t gs101_dsim_read(struct gs101_dsim *dsim,
+			       const struct mipi_dsi_msg *msg,
+			       const struct mipi_dsi_packet *pkt)
+{
+	u8 max_size[2] = { msg->rx_len & 0xff, msg->rx_len >> 8 };
+	struct mipi_dsi_msg max_msg = {
+		.channel = msg->channel,
+		.type = MIPI_DSI_SET_MAXIMUM_RETURN_PACKET_SIZE,
+		.tx_len = sizeof(max_size),
+		.tx_buf = max_size,
+	};
+	struct mipi_dsi_packet max_pkt;
+	size_t long_len, got = 0;
+	u8 *buf = msg->rx_buf;
+	unsigned int i;
+	int ret;
+	u32 v;
+
+	ret = mipi_dsi_create_packet(&max_pkt, &max_msg);
+	if (ret)
+		return ret;
+
+	writel(INTSRC_RX_DATA_DONE, dsim->regs + DSIM_INTSRC);
+	ret = gs101_dsim_send(dsim, &max_pkt, false);
+	if (ret)
+		return ret;
+	ret = gs101_dsim_send(dsim, pkt, true);
+	if (ret)
+		return ret;
+
+	ret = readl_poll_timeout(dsim->regs + DSIM_INTSRC, v,
+				 v & INTSRC_RX_DATA_DONE, 50,
+				 GS101_DSIM_RX_TIMEOUT_US);
+	if (ret) {
+		gs101_dsim_dump(dsim, "keine DSI-Antwort");
+		return ret;
+	}
+
+	ret = gs101_dsi_rx_header(readl(dsim->regs + DSIM_RXFIFO), buf,
+				  msg->rx_len, &long_len);
+	if (ret > 0)
+		got = ret;
+	while (ret >= 0 && got < long_len) {
+		size_t n = min_t(size_t, 4, long_len - got);
+
+		gs101_dsi_rx_unpack(readl(dsim->regs + DSIM_RXFIFO), buf + got, n);
+		got += n;
+	}
+
+	/* Rest verwerfen (Prüfsumme, EoT, Polsterung) */
+	for (i = 0; i < 64 && !(readl(dsim->regs + DSIM_FIFOCTRL) & FIFOCTRL_EMPTY_RX); i++)
+		readl(dsim->regs + DSIM_RXFIFO);
+
+	if (ret < 0) {
+		dev_warn_ratelimited(dsim->dev, "DSI-Lesen 0x%02x fehlgeschlagen: %d\n",
+				     msg->tx_len ? ((const u8 *)msg->tx_buf)[0] : 0, ret);
+		return ret;
+	}
+	return got;
+}
+
+static ssize_t gs101_dsim_transfer(struct mipi_dsi_host *host,
+				   const struct mipi_dsi_msg *msg)
+{
+	struct gs101_dsim *dsim = host_to_dsim(host);
+	bool lp = lp_cmds || (msg->flags & MIPI_DSI_MSG_USE_LPM);
+	struct mipi_dsi_packet pkt;
+	ssize_t ret;
+
+	ret = mipi_dsi_create_packet(&pkt, msg);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&dsim->cmd_lock);
+	/* gestoppt bzw. Init gescheitert: sofort Fehler, kein Registerzugriff */
+	if (dsim->state == GS101_DSIM_OFF)
+		return -ENODEV;
+	if (dsim->state == GS101_DSIM_ERROR)
+		return -EIO;
+
+	if (lp)
+		writel(readl(dsim->regs + DSIM_ESCMODE) | ESCMODE_CMD_LPDT,
+		       dsim->regs + DSIM_ESCMODE);
+
+	if (msg->rx_len)
+		ret = gs101_dsim_read(dsim, msg, &pkt);
+	else
+		ret = gs101_dsim_send(dsim, &pkt, false) ?: msg->tx_len;
+
+	if (lp)
+		writel(readl(dsim->regs + DSIM_ESCMODE) & ~ESCMODE_CMD_LPDT,
+		       dsim->regs + DSIM_ESCMODE);
+	return ret;
+}
+
+static void gs101_dsim_log_stop(struct gs101_dsim *dsim, int ret)
+{
+	u32 pll = readl(dsim->dphy + DPHY_PLL_CON(0));
+	u32 stat = readl(dsim->dphy + DPHY_PLL_STAT0);
+	u32 mc = readl(dsim->dphy + DPHY_MC_GNR_CON0);
+
+	/* Nachweis „PLL und Lanes aus“, gelesen vor der Isolation (Abnahme 4) */
+	if (dsim->stops == 1 || ret)
+		dev_info(dsim->dev, "Stopp (%d): PLL_CON0 0x%08x PLL_STAT0 0x%08x MC_GNR_CON0 0x%08x\n",
+			 ret, pll, stat, mc);
+	else
+		dev_dbg(dsim->dev, "Stopp (%d): PLL_CON0 0x%08x PLL_STAT0 0x%08x MC_GNR_CON0 0x%08x\n",
+			ret, pll, stat, mc);
+}
+
+/*
+ * Encoder an: läuft nach Panel-prepare (nur Versorgung) und vor
+ * Panel-enable (Reset + Befehle), wie Androids dsim_encoder_enable.
+ */
+static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
+				      struct drm_atomic_commit *state)
+{
+	struct gs101_dsim *dsim = encoder_to_dsim(encoder);
+	int ret;
+
+	guard(mutex)(&dsim->cmd_lock);
+	/* übernommen: Hardware läuft schon (Handover, wie Android skip_init) */
+	if (dsim->state == GS101_DSIM_ADOPTED || dsim->state == GS101_DSIM_ON)
+		return;
+	/* Phase 5d.2: Domänen an, bevor ein DSIM-/D-PHY-Register angefasst wird */
+	ret = gs101_pd_on(&dsim->pd);
+	if (ret) {
+		dsim->init_errors++;
+		dsim->state = GS101_DSIM_ERROR;
+		return;
+	}
+	ret = gs101_dsim_phy_power(dsim, true);
+	if (ret == -ENODEV)
+		ret = 0;		/* ohne PMU: nie isoliert */
+	if (!ret) {
+		dsim->phy_isolated = false;
+		ret = gs101_dsim_run(dsim, dsim->init_ops, dsim->n_init, "Init", false);
+	}
+	dsim->inits++;
+	if (ret) {
+		dsim->init_errors++;
+		dsim->state = GS101_DSIM_ERROR;
+		gs101_dsim_dump(dsim, "Init fehlgeschlagen");
+		return;
+	}
+	gs101_dsim_te_pins(dsim, true);
+	dsim->state = GS101_DSIM_ON;
+	if (dsim->inits == 1)
+		dev_info(dsim->dev, "erste eigene Init: PLL_STAT0 0x%08x DPHY_STATUS 0x%08x CLK_CTRL 0x%08x\n",
+			 readl(dsim->dphy + DPHY_PLL_STAT0),
+			 readl(dsim->regs + DSIM_DPHY_STATUS),
+			 readl(dsim->regs + DSIM_CLK_CTRL));
+}
+
+/*
+ * Encoder aus: läuft nach Panel-disable (Sleep-In) und vor
+ * Panel-unprepare (Reset, VCI aus). Danach: PLL aus, PHY isoliert.
+ */
+static void gs101_dsim_encoder_disable(struct drm_encoder *encoder,
+				       struct drm_atomic_commit *state)
+{
+	struct gs101_dsim *dsim = encoder_to_dsim(encoder);
+	int ret;
+
+	if (dsim_keep)
+		return;
+	gs101_decon_quiesce(drm_crtc_from_index(encoder->dev, 0));
+
+	guard(mutex)(&dsim->cmd_lock);
+	if (dsim->state == GS101_DSIM_OFF)
+		return;
+	/* Phase 5d.2, Review: Einschalten der Domäne gescheitert – nichts anfassen */
+	if (!dsim->pd.held) {
+		gs101_dsim_te_pins(dsim, false);
+		dsim->state = GS101_DSIM_OFF;
+		return;
+	}
+	dsim->stops++;
+	if (dsim->phy_isolated) {
+		/* Einschalten der PHY scheiterte (fehler): die isolierte D-PHY nicht anfassen (Review 5c) */
+		dev_warn(dsim->dev, "Stopp: D-PHY isoliert, Ablauf übersprungen\n");
+	} else {
+		ret = gs101_dsim_run(dsim, dsim->stop_ops, dsim->n_stop, "Stopp", true);
+		gs101_dsim_log_stop(dsim, ret);
+		dsim->phy_isolated = !gs101_dsim_phy_power(dsim, false);
+	}
+	gs101_dsim_te_pins(dsim, false);
+	/* auch nach einem Fehler: die nächste Init beginnt mit Software-Reset */
+	dsim->state = GS101_DSIM_OFF;
+	/* Phase 5d.2: gestoppt, PHY isoliert – Referenz abgeben (DECON gibt zuletzt ab) */
+	gs101_pd_off(&dsim->pd);
+}
+
+static const struct drm_encoder_helper_funcs gs101_dsim_encoder_helpers = {
+	.atomic_enable = gs101_dsim_encoder_enable,
+	.atomic_disable = gs101_dsim_encoder_disable,
+};
+
+static int gs101_dsim_bind(struct device *dev, struct device *master,
+			   void *data)
+{
+	struct gs101_dsim *dsim = dev_get_drvdata(dev);
+	struct drm_device *drm = data;
+	struct drm_connector *connector;
+	struct drm_bridge *bridge;
+	int ret;
+
+	ret = drm_simple_encoder_init(drm, &dsim->encoder, DRM_MODE_ENCODER_DSI);
+	if (ret)
+		return ret;
+	dsim->encoder.possible_crtcs = drm_crtc_mask(drm_crtc_from_index(drm, 0));
+	drm_encoder_helper_add(&dsim->encoder, &gs101_dsim_encoder_helpers);
+
+	bridge = drmm_panel_bridge_add(drm, dsim->panel);
+	if (IS_ERR(bridge))
+		return PTR_ERR(bridge);
+	ret = drm_bridge_attach(&dsim->encoder, bridge, NULL,
+				DRM_BRIDGE_ATTACH_NO_CONNECTOR);
+	if (ret)
+		return ret;
+
+	connector = drm_bridge_connector_init(drm, &dsim->encoder);
+	if (IS_ERR(connector))
+		return PTR_ERR(connector);
+	return drm_connector_attach_encoder(connector, &dsim->encoder);
+}
+
+static const struct component_ops gs101_dsim_component_ops = {
+	.bind = gs101_dsim_bind,
+};
+
+static int gs101_dsim_attach(struct mipi_dsi_host *host,
+			     struct mipi_dsi_device *device)
+{
+	struct gs101_dsim *dsim = host_to_dsim(host);
+	struct drm_panel *panel;
+
+	panel = of_drm_find_panel(device->dev.of_node);
+	if (IS_ERR(panel))
+		return dev_err_probe(dsim->dev, PTR_ERR(panel),
+				     "Panel nicht gefunden\n");
+	dsim->panel = panel;
+	dev_info(dsim->dev, "Panel %s angemeldet (%u Lanes)\n",
+		 dev_name(&device->dev), device->lanes);
+	/* erst jetzt mitbinden: Das Panel hält VCI, bevor simpledrm verdrängt wird */
+	return component_add(dsim->dev, &gs101_dsim_component_ops);
+}
+
+static int gs101_dsim_detach(struct mipi_dsi_host *host,
+			     struct mipi_dsi_device *device)
+{
+	struct gs101_dsim *dsim = host_to_dsim(host);
+
+	component_del(dsim->dev, &gs101_dsim_component_ops);
+	dsim->panel = NULL;
+	return 0;
+}
+
+static const struct mipi_dsi_host_ops gs101_dsim_host_ops = {
+	.attach = gs101_dsim_attach,
+	.detach = gs101_dsim_detach,
+	.transfer = gs101_dsim_transfer,
+};
+
+/* devm: debugfs „recover“ entfernen, laufende Rettung abwarten (Review 5b) */
+static void gs101_dsim_cleanup(void *data)
+{
+	struct gs101_dsim *dsim = data;
+
+	debugfs_remove(dsim->recover_file);
+	cancel_work_sync(&dsim->recover_work);
+}
+
+static int gs101_dsim_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct gs101_dsim *dsim;
+	const char *why;
+	u32 status1;
+	int ret;
+
+	dsim = devm_kzalloc(dev, sizeof(*dsim), GFP_KERNEL);
+	if (!dsim)
+		return -ENOMEM;
+	dsim->dev = dev;
+	platform_set_drvdata(pdev, dsim);
+	INIT_WORK(&dsim->recover_work, gs101_dsim_recover_work);
+	dsim->next_recover = jiffies;
+	ret = devm_mutex_init(dev, &dsim->cmd_lock);
+	if (ret)
+		return ret;
+
+	ret = gs101_dsim_map(pdev, "dsi", &dsim->regs, &dsim->regs_phys);
+	if (!ret)
+		ret = gs101_dsim_map(pdev, "dphy", &dsim->dphy, &dsim->dphy_phys);
+	if (!ret)
+		ret = gs101_dsim_map(pdev, "dphy-bias", &dsim->bias, &dsim->bias_phys);
+	if (ret)
+		return dev_err_probe(dev, ret, "Registerbereiche\n");
+
+	dsim->pmu = exynos_get_pmu_regmap_by_phandle(dev->of_node, "samsung,pmu-syscon");
+	if (IS_ERR(dsim->pmu)) {
+		if (PTR_ERR(dsim->pmu) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		dev_warn(dev, "keine PMU (%pe): D-PHY wird bei Display aus nicht isoliert\n",
+			 dsim->pmu);
+		dsim->pmu = NULL;
+	}
+	dsim->sysreg = syscon_regmap_lookup_by_phandle_optional(dev->of_node,
+								 "samsung,disp-sysreg");
+	if (IS_ERR(dsim->sysreg))
+		return dev_err_probe(dev, PTR_ERR(dsim->sysreg), "SYSREG_DISP\n");
+
+	gs101_seq_ctx_init(&dsim->seq, dev);
+	dsim->seq.base[GS101_RG_DSIM] = dsim->regs;
+	dsim->seq.base[GS101_RG_DPHY] = dsim->dphy;
+	dsim->seq.base[GS101_RG_BIAS] = dsim->bias;
+	dsim->seq.sysreg = dsim->sysreg;
+
+	/* TE-Pin: Zustände heißen nicht „default“, also wählt der Kern beim Probe nichts */
+	dsim->pins = devm_pinctrl_get(dev);
+	if (!IS_ERR_OR_NULL(dsim->pins)) {
+		dsim->te_on = pinctrl_lookup_state(dsim->pins, "hw_te_on");
+		dsim->te_off = pinctrl_lookup_state(dsim->pins, "hw_te_off");
+	}
+	if (IS_ERR_OR_NULL(dsim->pins) || IS_ERR(dsim->te_on) || IS_ERR(dsim->te_off)) {
+		dev_warn(dev, "kein TE-pinctrl: TE-Pin bleibt, wie der Bootloader ihn gesetzt hat\n");
+		dsim->pins = NULL;
+	}
+
+	ret = gs101_dsim_init_seq(dsim->sysreg != NULL, dsim->init_ops,
+				  ARRAY_SIZE(dsim->init_ops));
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "Init-Ablauf\n");
+	dsim->n_init = ret;
+	ret = gs101_dsim_stop_seq(dsim->sysreg != NULL, dsim->stop_ops,
+				  ARRAY_SIZE(dsim->stop_ops));
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "Stopp-Ablauf\n");
+	dsim->n_stop = ret;
+
+	/* Domänen an (Bootloader): Runtime-PM „aktiv“ mit Referenz (Phase 5d.2) */
+	ret = gs101_pd_init(&dsim->pd, dev, false);
+	if (ret)
+		return ret;
+
+	status1 = readl(dsim->regs + DSIM_LINK_STATUS1);
+	ret = gs101_dsim_check_boot(status1, &why);
+	if (ret)
+		return dev_err_probe(dev, ret,
+			"Bootzustand passt nicht: %s (LINK_STATUS1 0x%08x) - simpledrm bleibt\n",
+			why, status1);
+
+	dsim->state = GS101_DSIM_ADOPTED;
+	/* SMC-Weg prüfen: Die PHY ist an (Bootloader), Bit 0 bleibt 1 */
+	gs101_dsim_phy_power(dsim, true);
+
+	dev_info(dev, "DSIM0 Version 0x%08x übernommen (Command-Mode), D-PHY %pa, PMU %s, SYSREG %s, TE-pinctrl %s, Init %d/Stopp %d Schritte\n",
+		 readl(dsim->regs + DSIM_VERSION), &dsim->dphy_phys,
+		 dsim->pmu ? "ja" : "nein", dsim->sysreg ? "ja" : "nein",
+		 dsim->pins ? "ja" : "nein", dsim->n_init, dsim->n_stop);
+	debugfs_create_devm_seqfile(dev, "dsim", gs101_debugfs_root,
+				    gs101_dsim_show);
+	debugfs_create_devm_seqfile(dev, "dsim-regs", gs101_debugfs_root,
+				    gs101_dsim_regs_show);
+	ret = devm_add_action_or_reset(dev, gs101_dsim_cleanup, dsim);
+	if (ret)
+		return ret;
+
+	/* legt das Panel (DT-Kind panel@0) als DSI-Gerät an */
+	dsim->host.dev = dev;
+	dsim->host.ops = &gs101_dsim_host_ops;
+	ret = mipi_dsi_host_register(&dsim->host);
+	if (ret)
+		return dev_err_probe(dev, ret, "DSI-Host nicht angemeldet\n");
+	/* erst jetzt: Eine Rettung braucht den angemeldeten Host (Review 5b) */
+	dsim->recover_file = debugfs_create_file("recover", 0200, gs101_debugfs_root,
+						 dsim, &gs101_dsim_recover_fops);
+	return 0;
+}
+
+static const struct of_device_id gs101_dsim_of_match[] = {
+	{ .compatible = "google,gs101-dsim" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, gs101_dsim_of_match);
+
+struct platform_driver gs101_dsim_driver = {
+	.probe = gs101_dsim_probe,
+	.driver = {
+		.name = "gs101-dsim",
+		.of_match_table = gs101_dsim_of_match,
+		.suppress_bind_attrs = true,
+	},
+};

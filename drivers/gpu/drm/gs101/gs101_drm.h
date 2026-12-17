@@ -1,0 +1,71 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Gemeinsame Deklarationen des gs101-Anzeigetreibers.
+ *
+ * Lokal für das Pixel 6, nicht für upstream.
+ */
+#ifndef __GS101_DRM_H__
+#define __GS101_DRM_H__
+
+#include <linux/platform_device.h>
+
+struct dentry;
+
+extern struct platform_driver gs101_decon_driver;
+extern struct platform_driver gs101_dpp_driver;
+extern struct platform_driver gs101_dsim_driver;
+
+/* debugfs-Verzeichnis „gs101-drm“, angelegt beim Laden des Moduls */
+extern struct dentry *gs101_debugfs_root;
+
+struct drm_crtc;
+struct drm_plane;
+struct seq_file;
+
+/* Trigger maskieren und ein laufendes Bild abwarten (vor dem DSIM-Stopp) */
+void gs101_decon_quiesce(struct drm_crtc *crtc);
+/* „Bildende“-Zähler (IRQ), für die Rettung im DSIM */
+unsigned int gs101_decon_frames(struct drm_crtc *crtc);
+/* Ebene L0 eingerichtet (nicht im Reset-Zustand): der DECON darf starten */
+bool gs101_dpp_ready(struct drm_plane *plane);
+
+/*
+ * Phase 5d.2: Energiedomänen DPU/DISP über Runtime-PM. Jedes Gerät (DECON,
+ * DPP, DSIM) hält seine Referenz und seine cmu_dpu-Takte, solange es läuft;
+ * gibt das letzte sie ab, schaltet genpd beide Domänen ab.
+ */
+struct clk_bulk_data;
+
+struct gs101_pd {
+	struct device *dev;
+	struct clk_bulk_data *clks;
+	int nclks;
+	bool held;		/* Referenz und Takte gehalten */
+	unsigned int ons;	/* abgegeben und wieder geholt */
+	unsigned int offs;	/* abgegeben */
+};
+
+/* Notschalter: Domänen nie abgeben (Verhalten 5d.1) */
+extern bool gs101_pd_keep;
+
+int gs101_pd_init(struct gs101_pd *pd, struct device *dev, bool clocks);
+int gs101_pd_on(struct gs101_pd *pd);
+void gs101_pd_off(struct gs101_pd *pd);
+/* Lesen bei Display aus: nur wenn die Domäne an ist; danach gs101_pd_idle() */
+bool gs101_pd_active(struct gs101_pd *pd);
+void gs101_pd_idle(struct gs101_pd *pd);
+
+/* Registerbereich mit Namen abbilden, physische Basis für debugfs merken */
+void __iomem *gs101_map(struct platform_device *pdev, const char *name,
+			phys_addr_t *phys);
+
+/* debugfs: Register im Zeilenformat von scripts/dpu-regdump.py */
+struct gs101_reg_range {
+	u32 from;
+	u32 to;		/* ausschließlich */
+};
+
+void gs101_dump_ranges(struct seq_file *s, const char *blk, void __iomem *base,
+		       phys_addr_t phys, const struct gs101_reg_range *r, size_t n);
+
+#endif

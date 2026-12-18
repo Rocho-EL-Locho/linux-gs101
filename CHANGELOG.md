@@ -1,5 +1,10 @@
 # Changelog
 
+## 7.3.9-r326 (2026-12-18)
+
+- UFS: `boot_lun_enabled` is writable (1 = boot LU A, 2 = boot LU B), like Google's ufs-pixel driver, so the A/B
+  slot can be switched from Linux the way Android's bootctrl does it (devinfo plus boot LU).
+
 ## 7.3.9-r324 (2026-12-18)
 
 - The kernel package of the main project is now built straight from this tag (together with the tags of

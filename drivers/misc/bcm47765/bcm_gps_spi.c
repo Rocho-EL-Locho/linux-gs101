@@ -56,8 +56,8 @@
 static void bcm_on_packet_received(
 		void *_priv, unsigned char *data, unsigned int size);
 
-/* Diagnose (lokal): Googles Steuerbefehl „SSI:DEBUG=1“ ist wegen fehlender
- * strcmp-Negation in bbd_control() nicht erreichbar */
+/* Diagnostics (local): Google's control command "SSI:DEBUG=1" is unreachable
+ * because of a missing strcmp negation in bbd_control() */
 static bool ssi_dbg;
 module_param(ssi_dbg, bool, 0644);
 MODULE_PARM_DESC(ssi_dbg, "SPI-Rohbytes protokollieren");

@@ -705,9 +705,9 @@ err_share_memory:
 }
 
 /*
- * 7.3-API: dma_map_ops nutzt map_phys/unmap_phys (phys_addr_t) statt
- * map_page/unmap_page (struct page + offset). Die tipc-Puffer sind linear
- * abgebildet, daher phys_to_virt() statt page_to_virt()+offset.
+ * 7.3 API: dma_map_ops uses map_phys/unmap_phys (phys_addr_t) instead of
+ * map_page/unmap_page (struct page + offset). The tipc buffers are linearly
+ * mapped, hence phys_to_virt() instead of page_to_virt()+offset.
  */
 static dma_addr_t trusty_virtio_dma_map_phys(struct device *dev,
 					     phys_addr_t phys, size_t size,

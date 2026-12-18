@@ -43,7 +43,7 @@ struct s2mps11_info {
 
 	enum sec_device_type dev_type;
 
-	/* Lokal (Pixel 6): Regmap für die DCTRLSEL-Umschaltung im Systemschlaf */
+	/* Local (Pixel 6): regmap for the DCTRLSEL switch during system sleep */
 	struct regmap *regmap;
 
 	/*
@@ -460,12 +460,11 @@ static int s2mpg10_of_parse_cb(struct device_node *np,
 		return 0;
 
 	/*
-	 * Lokal (Pixel 6, S.2.3): Androids regulator-initial-mode =
-	 * SEC_OPMODE_SUSPEND ohne Signalwahl – das Freigabefeld steht auf
-	 * „extern gesteuert“, PCTRLSEL bleibt, wie der Bootloader es
-	 * hinterlässt (Android schreibt PCTRLSEL nie). Für Schienen, deren
-	 * Signal nicht über samsung,ext-control gewählt werden soll
-	 * (LDO2S, AoC-Retention).
+	 * Local (Pixel 6, S.2.3): Android's regulator-initial-mode =
+	 * SEC_OPMODE_SUSPEND without signal selection - the enable field is set to
+	 * "externally controlled", PCTRLSEL stays as the bootloader left it
+	 * (Android never writes PCTRLSEL). For rails whose signal should not
+	 * be selected via samsung,ext-control (LDO2S, AoC retention).
 	 */
 	if (of_property_read_bool(np, "google,opmode-suspend")) {
 		s2mpg10_desc->desc.enable_val = S2MPG10_PMIC_CTRL_ENABLE_EXT;
@@ -570,11 +569,11 @@ static int s2mpg10_enable_ext_control(struct s2mps11_info *s2mps11,
 	}
 
 	/*
-	 * Lokal (Pixel 6, S.2.3): vorgefundene Signalwahl festhalten. Android
-	 * schreibt PCTRLSEL nie (regulator-initial-mode = SEC_OPMODE_SUSPEND
-	 * ohne Signalwahl), es gilt also der Wert, den der Bootloader
-	 * hinterlässt. Weicht samsung,ext-control davon ab, folgt die Schiene
-	 * einem anderen Signal als unter Android.
+	 * Local (Pixel 6, S.2.3): record the signal selection found. Android
+	 * never writes PCTRLSEL (regulator-initial-mode = SEC_OPMODE_SUSPEND
+	 * without signal selection), so the value the bootloader leaves
+	 * applies. If samsung,ext-control differs from it, the rail follows
+	 * a different signal than under Android.
 	 */
 	shift = ffs(s2mpg10_desc->pctrlsel_mask) - 1;
 	if (!regmap_read(rdev_get_regmap(rdev), s2mpg10_desc->pctrlsel_reg, &alt))
@@ -799,11 +798,11 @@ static const struct regulator_ops s2mpg10_reg_buck_ops[] = {
 	}
 
 /*
- * Lokal (Telefonie): Schienen in der Betriebsart SUSPEND schaltet Linux mit 01
- * ein, der Bootloader (auch der BL2-Warmstart nach Suspend-to-RAM) dagegen mit
- * 11. Wie Androids s2m_is_enabled() gilt jeder Wert ungleich 0 als "an", sonst
- * hält das Aufräumen eine Schiene für aus, die Strom zieht (LDO16M/LDO18M bei
- * ausgeschaltetem Modem: 44 mW).
+ * Local (telephony): Linux enables rails in operating mode SUSPEND with 01,
+ * the bootloader (including the BL2 warm boot after suspend-to-RAM) with 11.
+ * As in Android's s2m_is_enabled(), every value other than 0 counts as "on",
+ * otherwise the cleanup considers a rail off that draws current (LDO16M/LDO18M
+ * with the modem off: 44 mW).
  */
 static int s2mpg10_regulator_ldo_is_enabled(struct regulator_dev *rdev)
 {
@@ -2219,10 +2218,10 @@ static int s2mps11_handle_ext_control(struct s2mps11_info *s2mps11,
 }
 
 /*
- * Lokal (Pixel 6, S.2.3), wie Androids s2mpg10-/s2mpg11-regulator.c: die
- * Schienen LDO15M (VDD_SLC_M, S2MPG10 DCTRLSEL7[7:4]) und BUCK3S (Vorregler,
- * S2MPG11 DCTRLSEL2[3:0]) folgen im Betrieb AP_ACTIVE_N und im Systemschlaf
- * PWREN_MIF.
+ * Local (Pixel 6, S.2.3), as in Android's s2mpg10-/s2mpg11-regulator.c: the
+ * rails LDO15M (VDD_SLC_M, S2MPG10 DCTRLSEL7[7:4]) and BUCK3S (pre-regulator,
+ * S2MPG11 DCTRLSEL2[3:0]) follow AP_ACTIVE_N during operation and PWREN_MIF
+ * during system sleep.
  */
 #define S2MPG1X_DCTRLSEL_PWREN_MIF	0x3
 #define S2MPG1X_DCTRLSEL_AP_ACTIVE_N	0x5

@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * GPIO-Treiber fuer den Samsung S2MPG11 Sub-PMIC (Google Tensor gs101),
- * minimal ueber gpio-regmap. Wird u. a. fuer die CS-/Enable-Leitung des
- * Kamera-PMIC SLG51000 gebraucht (Kamera K.1b). Lokal (postmarketOS/pixel6),
- * NICHT upstream.
+ * GPIO driver for the Samsung S2MPG11 sub-PMIC (Google Tensor gs101),
+ * minimal via gpio-regmap. Needed among others for the CS/enable line of
+ * the camera PMIC SLG51000 (camera K.1b). Local (postmarketOS/pixel6),
+ * NOT upstream.
  *
- * Register (S2MPG11 PMIC-Block, je ein Bit pro GPIO, Bit = GPIO-Nummer):
+ * Registers (S2MPG11 PMIC block, one bit per GPIO, bit = GPIO number):
  *   GPIO_CTRL1  input data
  *   GPIO_CTRL2  output data
- *   GPIO_CTRL3  output enable (1 = Ausgang)
- * S2MPG11 hat GPIO0..5 (6 Stueck), S2MPG10 ebenso mit gleicher Anordnung
- * (dort: GPIO3/4 = Spannungswahl und Betriebsart des externen USB-Wandlers).
+ *   GPIO_CTRL3  output enable (1 = output)
+ * S2MPG11 has GPIO0..5 (6 of them), S2MPG10 likewise with the same layout
+ * (there: GPIO3/4 = voltage selection and mode of the external USB converter).
  */
 #include <linux/gpio/regmap.h>
 #include <linux/mfd/samsung/core.h>

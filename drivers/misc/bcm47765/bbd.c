@@ -849,9 +849,9 @@ exit:
 EXPORT_SYMBOL_GPL(bbd_init);
 
 /*
- * Lokal: bbd_init() setzt kein drvdata – dort liegt bcm_spi_priv des
- * SPI-Treibers. Das alte dev_get_drvdata(dev) lieferte beim Entladen einen
- * Fremdzeiger (Oops in device_destroy). Deshalb die bbd_device direkt.
+ * Local: bbd_init() sets no drvdata - the SPI driver's bcm_spi_priv
+ * lives there. The old dev_get_drvdata(dev) returned a foreign pointer
+ * on unload (oops in device_destroy). Hence the bbd_device directly.
  */
 void bbd_exit(struct bbd_device *bbd)
 {
@@ -861,9 +861,9 @@ void bbd_exit(struct bbd_device *bbd)
 		return;
 
 	/*
-	 * Lokal: bbd_init() meldet den PM-Notifier an, das Original meldet ihn
-	 * nie ab – nach rmmod sprang jeder Suspend in entladenen Code (Oops in
-	 * notifier_call_chain, Suspend-Spike 2026-10-16).
+	 * Local: bbd_init() registers the PM notifier, the original never
+	 * unregisters it - after rmmod every suspend jumped into unloaded code
+	 * (oops in notifier_call_chain, suspend spike 2026-10-16).
 	 */
 	unregister_pm_notifier(&bbd->notifier);
 

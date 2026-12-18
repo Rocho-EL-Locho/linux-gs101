@@ -8,13 +8,13 @@
 #ifndef __BCM_GPS_SPI_H__
 #define __BCM_GPS_SPI_H__
 
-#if IS_ENABLED(CONFIG_SSCOREDUMP)	/* Android-Coredump, unter pmOS nicht vorhanden */
+#if IS_ENABLED(CONFIG_SSCOREDUMP)	/* Android coredump, not available under pmOS */
 #include <linux/platform_data/sscoredump.h>
 #endif
 
 #define WORD_BURST_SIZE			4
-/* Mainline-s3c64xx tauscht bei 32-Bit-Wörtern keine Bytes zurück (Android:
- * swap-mode) – deshalb immer 8 Bit (Pixel 6, lokal) */
+/* Mainline s3c64xx does not swap bytes back for 32-bit words (Android:
+ * swap-mode) - hence always 8 bits (Pixel 6, local) */
 #define CONFIG_SPI_DMA_BYTES_PER_WORD	1
 #define CONFIG_SPI_DMA_BITS_PER_WORD	(CONFIG_SPI_DMA_BYTES_PER_WORD * 8)
 #define MIN_DMA_SIZE			64

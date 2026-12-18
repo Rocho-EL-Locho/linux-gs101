@@ -244,12 +244,12 @@ static int s5m8767_wait_for_udr_update(struct s5m_rtc_info *info)
 }
 
 /*
- * Pixel 6 (S.1): Der S2MPG10 übernimmt Zeit bzw. Wecker erst bei einer
- * steigenden Flanke an RUDR/WUDR/AUDR, und die Übernahme dauert. Android
- * (rtc-s2mpg10.c) löscht das Bit, wartet 50 µs, setzt es und wartet 1 ms.
- * Das bloße Setzen (schreibt nichts, wenn das Bit noch steht) mit sofortigem
- * Lesen lieferte zeitweise einen ~20 s alten Stand: Wecker zu früh, zu spät
- * oder als „in der Vergangenheit“ abgewiesen.
+ * Pixel 6 (S.1): the S2MPG10 only latches time or alarm on a rising edge
+ * of RUDR/WUDR/AUDR, and the update takes time. Android (rtc-s2mpg10.c)
+ * clears the bit, waits 50 µs, sets it and waits 1 ms. Merely setting it
+ * (writes nothing if the bit is still set) with an immediate read at times
+ * returned a ~20 s old state: alarm too early, too late or rejected as
+ * "in the past".
  */
 static int s2mpg10_rtc_udr_flanke(struct s5m_rtc_info *info, unsigned int mask)
 {
@@ -709,12 +709,12 @@ static int s5m_rtc_restart_s2mpg10(struct sys_off_data *data)
 }
 
 /*
- * Lokal (Pixel 6), wie Androids s2m_rtc_shutdown(): Beim Ausschalten die
- * Wiederanlauf-Sicherung (WTSR, COLDRST, SMPL) abschalten. Bleibt COLDRST
- * stehen, hält der Bootloader das spätere Einschalten durch das Ladegerät für
- * einen Neustart und fährt hoch, statt nur die Ladeanzeige zu verlangen
- * (androidboot.mode=charger). Beim Neustart setzt s5m_rtc_restart_s2mpg10()
- * die Bits wieder.
+ * Local (Pixel 6), like Android's s2m_rtc_shutdown(): on power-off disable
+ * the restart protection (WTSR, COLDRST, SMPL). If COLDRST stays set, the
+ * bootloader takes a later power-on by the charger for a reboot and boots
+ * up instead of only requesting the charging screen
+ * (androidboot.mode=charger). On reboot s5m_rtc_restart_s2mpg10() sets the
+ * bits again.
  */
 static int s5m_rtc_poweroff_s2mpg10(struct sys_off_data *data)
 {

@@ -75,13 +75,13 @@
 #define UNIPRO_MCLK_CTRL_EN	BIT(5)
 #define HCI_CORECLK_CTRL_EN	BIT(4)
 /*
- * Lokal (Pixel 6, S.2.3): weitere Freigaben aus Androids ufs-vs-regs.h
- * (HCI_FORCE_HCS). Ohne REFCLKOUT_STOP_EN bleibt REFCLKOUT_STOP in
- * HCI_CLKSTOP_CTRL wirkungslos und der Referenztakt zum UFS-Chip läuft in
- * Hibern8 weiter. UFSP_DRCG_EN = dynamisches Takt-Gating des UFSP (FMP).
- * MPHY_APBCLK_STOP_EN (Bit 10) setzt Android auch, nimmt es aber um jeden
- * PHY-Zugriff herum zurück (ufs_call_cal); der Mainline-PHY-Treiber greift
- * ohne dieses Wissen auf die PHY zu, deshalb bewusst nicht übernommen.
+ * Local (Pixel 6, S.2.3): further enables from Android's ufs-vs-regs.h
+ * (HCI_FORCE_HCS). Without REFCLKOUT_STOP_EN, REFCLKOUT_STOP in
+ * HCI_CLKSTOP_CTRL has no effect and the reference clock to the UFS chip keeps
+ * running in Hibern8. UFSP_DRCG_EN = dynamic clock gating of the UFSP (FMP).
+ * Android also sets MPHY_APBCLK_STOP_EN (bit 10), but clears it around every
+ * PHY access (ufs_call_cal); the mainline PHY driver accesses the PHY
+ * without this knowledge, hence deliberately not adopted.
  */
 #define REFCLKOUT_STOP_EN	BIT(11)
 #define UFSP_DRCG_EN		BIT(8)
@@ -253,14 +253,14 @@ static int gs101_ufs_drv_init(struct exynos_ufs *ufs)
 	hci_writel(ufs, reg & (~HCI_IOP_ACG_DISABLE_EN), HCI_IOP_ACG_DISABLE);
 
 	/*
-	 * gs101_ufs_suspend() zieht die Reset-Leitung des Speichers. Das passt
-	 * nur zu „Link aus“: Android setzt deshalb spm_lvl 5
-	 * (exynos_ufs_override_hba_params). Mit dem Kernstandard 3 (Hibern8)
-	 * scheitert jeder Hibern8-Exit nach dem System-Suspend.
+	 * gs101_ufs_suspend() asserts the reset line of the storage device. That only
+	 * fits "link off": Android therefore sets spm_lvl 5
+	 * (exynos_ufs_override_hba_params). With the core default 3 (Hibern8)
+	 * every Hibern8 exit after system suspend fails.
 	 */
 	hba->spm_lvl = UFS_PM_LVL_5;
 
-	/* Android exynos_ufs_probe: idle-ip anmelden (beschäftigt, die Takte laufen) */
+	/* Android exynos_ufs_probe: register idle-ip (busy, the clocks are running) */
 	ufs->idle_ip = exynos_get_idle_ip_index(dev_name(hba->dev));
 
 	return exynos_ufs_shareability(ufs);
@@ -555,7 +555,7 @@ static void exynos_ufs_ctrl_clkstop(struct exynos_ufs *ufs, bool en)
 	u32 misc = hci_readl(ufs, HCI_MISC);
 	u32 mask = CLK_CTRL_EN_MASK;
 
-	/* Lokal (Pixel 6): Referenztakt zum UFS-Chip in Hibern8 aus wie Android */
+	/* Local (Pixel 6): reference clock to the UFS chip off in Hibern8 as on Android */
 	if (ufs->opts & EXYNOS_UFS_OPT_ANDROID_CLKSTOP_EN)
 		mask |= REFCLKOUT_STOP_EN;
 
@@ -1144,7 +1144,7 @@ static int exynos_ufs_setup_clocks(struct ufs_hba *hba, bool on,
 	if (!ufs)
 		return 0;
 
-	/* Android __sicd_ctrl() in PRE_CHANGE: an = beschäftigt, aus = ruhend */
+	/* Android __sicd_ctrl() in PRE_CHANGE: on = busy, off = idle */
 	if (status == PRE_CHANGE)
 		exynos_update_ip_idle_status(ufs->idle_ip, on ? EXYNOS_IDLE_IP_BESCHAEFTIGT :
 								EXYNOS_IDLE_IP_RUHEND);
@@ -1725,11 +1725,11 @@ static void exynos_ufs_post_hibern8(struct ufs_hba *hba, enum uic_cmd_dme cmd)
 	if (cmd == UIC_CMD_DME_HIBER_ENTER) {
 		ufs->entry_hibern8_t = ktime_get();
 		/*
-		 * Lokal (Pixel 6, S.2.3): erst die PHY-Werte für Hibern8 (PLL und
-		 * Treiber aus), dann die Takte stoppen – wie Androids
-		 * exynos_ufs_hibern8_notify (ufs_cal_post_h8_enter vor
-		 * exynos_ufs_gate_clk). Umgekehrt stoppt REFCLK_STOP den
-		 * Referenztakt der PHY, bevor sie die Abschaltung übernimmt.
+		 * Local (Pixel 6, S.2.3): first the PHY values for Hibern8 (PLL and
+		 * drivers off), then stop the clocks - like Android's
+		 * exynos_ufs_hibern8_notify (ufs_cal_post_h8_enter before
+		 * exynos_ufs_gate_clk). The other way round, REFCLK_STOP stops the
+		 * reference clock of the PHY before it takes over the power-down.
 		 */
 		phy_notify_state(ufs->phy, phystate);
 
@@ -1847,9 +1847,9 @@ static void exynos_ufs_hibern8_notify(struct ufs_hba *hba,
 }
 
 /*
- * Lokal (Pixel 6, S.2.3): Android setzt nach jedem Host-Reset die
- * Takt-Stopp-Freigaben in HCI_FORCE_HCS (exynos_ufs_hce_enable_notify,
- * POST_CHANGE: exynos_ufs_ctrl_clk); UFSP_DRCG_EN bleibt dort dauerhaft an.
+ * Local (Pixel 6, S.2.3): after every host reset Android sets the
+ * clock stop enables in HCI_FORCE_HCS (exynos_ufs_hce_enable_notify,
+ * POST_CHANGE: exynos_ufs_ctrl_clk); UFSP_DRCG_EN stays permanently on there.
  */
 static int gs101_ufs_post_hce_enable(struct exynos_ufs *ufs)
 {
@@ -1881,12 +1881,12 @@ static int exynos_ufs_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 }
 
 /*
- * Lokal (Pixel 6, S.2.3): Nach Suspend-to-RAM war der SoC stromlos. Android
- * stellt in __exynos_ufs_resume() → exynos_ufs_config_externals() die
- * IO-Kohärenz im SYSREG wieder her und setzt nach jedem Host-Reset
- * (exynos_ufs_config_host) HCI_IOP_ACG_DISABLE; Mainline tut beides nur einmal
- * in drv_init. Ohne das scheitert nach dem Aufwachen der erste Transfer
- * („NOP OUT failed“).
+ * Local (Pixel 6, S.2.3): after suspend-to-RAM the SoC was unpowered. Android
+ * restores the IO coherency in SYSREG in __exynos_ufs_resume() ->
+ * exynos_ufs_config_externals() and sets HCI_IOP_ACG_DISABLE after every host
+ * reset (exynos_ufs_config_host); mainline does both only once
+ * in drv_init. Without this the first transfer after wakeup fails
+ * ("NOP OUT failed").
  */
 static int gs101_ufs_resume(struct exynos_ufs *ufs)
 {
@@ -2136,13 +2136,13 @@ static int gs101_ufs_pre_link(struct exynos_ufs *ufs)
 	ufshcd_dme_set(hba, UIC_ARG_MIB(N_DEVICEID), 0x0);
 	ufshcd_dme_set(hba, UIC_ARG_MIB(N_DEVICEID_VALID), 0x1);
 	/*
-	 * Nach dem Aufwachen baut ufshcd_link_startup() den Link zweimal auf
-	 * (Gerät nicht aktiv), ohne Host-Reset dazwischen. Im zweiten Durchlauf
-	 * ist der CPort aus dem ersten noch verbunden, T_PeerDeviceID damit
-	 * gesperrt, und DME_SET scheitert mit „dme-set: attr-id 0x4021 val 0x1
-	 * failed“. Android schreibt diese Attribute direkt in die
-	 * UniPro-Register (ufs-cal.h, UNIPRO_STD_MIB) und bekommt dabei keinen
-	 * Fehler; der Wert steht aus dem ersten Durchlauf schon.
+	 * After wakeup ufshcd_link_startup() brings up the link twice
+	 * (device not active), without a host reset in between. In the second pass
+	 * the CPort from the first one is still connected, T_PeerDeviceID is thus
+	 * locked, and DME_SET fails with "dme-set: attr-id 0x4021 val 0x1
+	 * failed". Android writes these attributes directly into the
+	 * UniPro registers (ufs-cal.h, UNIPRO_STD_MIB) and gets no
+	 * error; the value is already set from the first pass.
 	 */
 	if (ufshcd_dme_get(hba, UIC_ARG_MIB(T_CONNECTIONSTATE), &connt) ||
 	    connt != CPORT_CONNECTED)

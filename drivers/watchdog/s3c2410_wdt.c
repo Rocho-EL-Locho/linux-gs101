@@ -208,7 +208,7 @@ struct s3c2410_wdt {
 	const struct s3c2410_wdt_variant *drv_data;
 	struct regmap *pmureg;
 	u32 max_cnt;
-	/* gs101 (lokal): Schlafpfad wie Android, siehe s3c2410wdt_schlaf_wie_android() */
+	/* gs101 (local): sleep path as on Android, see s3c2410wdt_schlaf_wie_android() */
 	bool			schlaf_android;
 	bool			im_schlaf;
 	struct syscore		syscore;
@@ -756,25 +756,25 @@ static void s3c2410wdt_wdt_disable_action(void *data)
 }
 
 /*
- * gs101 (lokal, Pixel 6, S.2.3 – nicht für upstream): Schlafpfad des Watchdogs
- * wie Androids s3c2410_wdt.c (gs-Kernel, Watchdog des kleinen Clusters, dort
- * s3c2410wdt_pm_notifier, s3c2410wdt_dev_suspend/-resume für LITTLE_CLUSTER und
- * s3c2410wdt_syscore_suspend/-resume):
- *  - PM_SUSPEND_PREPARE frischt ihn auf,
- *  - die Geräte-Callbacks lassen ihn laufen,
- *  - syscore_suspend frischt ihn als Letztes auf und sichert WTCON/WTDAT;
- *    er zählt weiter, bis die Firmware im SYS_SLEEP den Block MISC abschaltet,
- *  - syscore_resume stellt ihn nach exit_sleep sofort neu (anhalten, Interrupt
- *    löschen, WTDAT/WTCNT/WTCON zurück, PMU-Freigaben).
- * Ein Hänger irgendwo im Schlaf- oder Aufwachpfad endet so wie bei Android im
- * Watchdog-Neustart. Mainline schaltet ihn schon im Geräte-Suspend ab und erst
- * im Geräte-Resume wieder an; dazwischen (späte Gerätephasen, syscore,
- * Firmware, frühes Aufwachen) fing nichts einen Hänger (Alltagslauf r285,
- * 02.12.2026: über 17 h kein Rückweg).
- * Bewusste Abweichung: Bei s2idle (Android nutzt es nicht) bleibt es beim
- * Mainline-Ablauf, denn dort läuft der SoC weiter und der Watchdog löste im
- * Leerlauf aus. Windowed-Watchdog (WTMINCNT) und Mehrstufen-Watchdog des
- * großen Clusters nutzt Mainline nicht; entfallen.
+ * gs101 (local, Pixel 6, S.2.3 - not for upstream): sleep path of the watchdog
+ * as in Android's s3c2410_wdt.c (gs kernel, watchdog of the little cluster,
+ * there s3c2410wdt_pm_notifier, s3c2410wdt_dev_suspend/-resume for
+ * LITTLE_CLUSTER and s3c2410wdt_syscore_suspend/-resume):
+ *  - PM_SUSPEND_PREPARE kicks it,
+ *  - the device callbacks leave it running,
+ *  - syscore_suspend kicks it last and saves WTCON/WTDAT;
+ *    it keeps counting until the firmware powers off block MISC in SYS_SLEEP,
+ *  - syscore_resume reprograms it right after exit_sleep (stop, clear
+ *    interrupt, restore WTDAT/WTCNT/WTCON, PMU enables).
+ * A hang anywhere in the sleep or wake path thus ends in a watchdog reboot,
+ * as on Android. Mainline already stops it in device suspend and only
+ * restarts it in device resume; in between (late device phases, syscore,
+ * firmware, early wakeup) nothing caught a hang (daily run r285,
+ * 2026-12-02: no way back for over 17 h).
+ * Deliberate deviation: for s2idle (not used by Android) the mainline flow
+ * stays, because there the SoC keeps running and the watchdog fired while
+ * idle. Windowed watchdog (WTMINCNT) and the multi-stage watchdog of the
+ * big cluster are not used by mainline; omitted.
  */
 static bool s3c2410wdt_schlaf_wie_android(struct s3c2410_wdt *wdt)
 {
@@ -1003,7 +1003,7 @@ static int s3c2410wdt_suspend(struct device *dev)
 	int ret;
 	struct s3c2410_wdt *wdt = dev_get_drvdata(dev);
 
-	/* gs101 wie Android: läuft weiter, syscore übernimmt (s.o.) */
+	/* gs101 as on Android: keeps running, syscore takes over (see above) */
 	wdt->im_schlaf = s3c2410wdt_schlaf_wie_android(wdt);
 	if (wdt->im_schlaf)
 		return 0;
@@ -1027,7 +1027,7 @@ static int s3c2410wdt_resume(struct device *dev)
 	int ret;
 	struct s3c2410_wdt *wdt = dev_get_drvdata(dev);
 
-	/* gs101 wie Android: syscore_resume hat ihn schon neu gestellt */
+	/* gs101 as on Android: syscore_resume has already reprogrammed it */
 	if (wdt->im_schlaf) {
 		wdt->im_schlaf = false;
 		return 0;

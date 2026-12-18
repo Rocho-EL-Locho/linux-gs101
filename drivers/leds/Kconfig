@@ -290,8 +290,8 @@ config LEDS_LM3644
 	depends on LEDS_CLASS && I2C
 	select REGMAP_I2C
 	help
-	  Dauerlicht (Torch) des zweikanaligen LED-Blitztreibers LM3644 bzw.
-	  LM3644TT als LED-Klasse. Blitzbetrieb ist nicht umgesetzt.
+	  Steady light (torch) of the dual-channel LED flash driver LM3644 or
+	  LM3644TT as LED class. Flash mode is not implemented.
 
 config LEDS_LM3692X
 	tristate "LED support for LM3692x Chips"

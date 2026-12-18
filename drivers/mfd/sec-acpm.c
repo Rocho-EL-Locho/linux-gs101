@@ -478,15 +478,15 @@ static struct regmap *sec_pmic_acpm_regmap_init(struct device *dev,
 }
 
 /*
- * Lokal (Pixel 6): Zugriff auf die Leistungsmesser-Register (Regmap "meter")
- * von S2MPG10/S2MPG11 über debugfs, damit ein Userspace-Werkzeug Androids
- * ODPM-Ablauf (drivers/iio/power/odpm.c, s2mpg1x-meter.h) nachvollziehen und
- * den Verbrauch je Schiene messen kann – auch über den Schlaf, die
- * Akkumulatoren laufen im PMIC weiter.
- *   /sys/kernel/debug/gs101-meter/<Gerät>:
- *     schreiben "r <adr> <n>"  wählt den Lesebereich (hex), lesen liefert n Bytes
- *     schreiben "w <adr> <wert>" schreibt ein Register
- * Gelesen wird am Zwischenspeicher vorbei (selbstlöschende Bits, Messdaten).
+ * Local (Pixel 6): access to the power meter registers (regmap "meter")
+ * of S2MPG10/S2MPG11 via debugfs, so that a userspace tool can reproduce Android's
+ * ODPM sequence (drivers/iio/power/odpm.c, s2mpg1x-meter.h) and
+ * measure the consumption per rail - also across sleep, the
+ * accumulators keep running in the PMIC.
+ *   /sys/kernel/debug/gs101-meter/<device>:
+ *     write "r <adr> <n>"  selects the read range (hex), reading returns n bytes
+ *     write "w <adr> <wert>" writes a register
+ * Reads bypass the cache (self-clearing bits, measurement data).
  */
 struct gs101_meter_dbg {
 	struct regmap *map;

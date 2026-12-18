@@ -497,8 +497,8 @@ static int gs101_wkup_irq_set_wake(struct irq_data *irqd, unsigned int on)
 }
 
 /*
- * Lokal (Pixel 6): Weckmaske i für SICD im Betrieb – Android schreibt bei jedem
- * SICD-Eintritt exynos_eint_wake_mask_array nach EINT_WAKEUP_MASK* (exynos-cpupm.c,
+ * Local (Pixel 6): wakeup mask i for SICD at runtime - Android writes
+ * exynos_eint_wake_mask_array to EINT_WAKEUP_MASK* on every SICD entry (exynos-cpupm.c,
  * set_wakeup_mask()).
  */
 u32 gs101_eint_weckmaske(unsigned int i)
@@ -952,11 +952,11 @@ void gs101_pinctrl_suspend(struct samsung_pin_bank *bank)
 	} else if (bank->eint_type == EINT_TYPE_WKUP) {
 		exynos_set_wakeup(bank);
 		/*
-		 * Pixel 6 (S.1): Der Analogfilter ist für „deep“ gedacht (dort steht
-		 * der Takt des Digitalfilters). Im s2idle laufen die Takte weiter,
-		 * mit Analogfilter gingen dort aber alle Flanken verloren (Power-
-		 * und Lautstärketasten weckten nicht, IRQ-Zähler blieben 0), nur
-		 * Pegel-Interrupts (PMIC/RTC) kamen an → Digitalfilter behalten.
+		 * Pixel 6 (S.1): the analog filter is meant for "deep" (there the
+		 * clock of the digital filter is stopped). In s2idle the clocks keep running,
+		 * but with the analog filter all edges were lost there (power
+		 * and volume keys did not wake, IRQ counters stayed 0), only
+		 * level interrupts (PMIC/RTC) arrived -> keep the digital filter.
 		 */
 		if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
 			exynos_eint_set_filter(bank, EXYNOS_FLTCON_ANALOG);

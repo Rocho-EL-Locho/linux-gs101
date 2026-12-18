@@ -667,14 +667,14 @@ static int acpm_channels_init(struct acpm_info *acpm)
 	return 0;
 }
 
-/* Lokal (Pixel 6): Kanal 0 für exynos_acpm_fvp_geleert(), gesetzt nach der Kanal-Einrichtung */
+/* Local (Pixel 6): channel 0 for exynos_acpm_fvp_geleert(), set after channel setup */
 static struct acpm_chan *acpm_fvp_chan;
 
 /*
- * Wie Androids is_acpm_ipc_flushed(): Der AP schreibt tx.front, die Firmware
- * rx.front; stehen beide gleich, liegt auf dem DVFS-Kanal nichts Unerledigtes.
- * Android wartet bis zu IPC_BUSY_CHK_CNT (500) × 10 µs; ohne warten nur ein
- * Blick (für den Trockenlauf im Leerlaufpfad). Vor dem Probe: nicht geleert.
+ * Like Android's is_acpm_ipc_flushed(): the AP writes tx.front, the firmware
+ * rx.front; if both are equal, nothing is pending on the DVFS channel.
+ * Android waits up to IPC_BUSY_CHK_CNT (500) x 10 µs; without waiting just one
+ * look (for the dry run in the idle path). Before the probe: not flushed.
  */
 bool exynos_acpm_fvp_geleert(bool warten)
 {
@@ -699,7 +699,7 @@ EXPORT_SYMBOL_GPL(exynos_acpm_fvp_geleert);
 static void acpm_fvp_chan_loesen(void *unbenutzt)
 {
 	WRITE_ONCE(acpm_fvp_chan, NULL);
-	/* ein Leser im Leerlaufpfad (IRQs aus) ist danach sicher fertig */
+	/* a reader in the idle path (IRQs off) is surely done afterwards */
 	synchronize_rcu();
 }
 
@@ -795,7 +795,7 @@ static int acpm_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/* Lokal: Kanal 0 erst nach erfolgreichem Probe freigeben, beim Lösen zurücknehmen */
+	/* Local: release channel 0 only after a successful probe, withdraw it on unbind */
 	if (acpm->num_chans) {
 		WRITE_ONCE(acpm_fvp_chan, &acpm->chans[0]);
 		ret = devm_add_action_or_reset(dev, acpm_fvp_chan_loesen, NULL);

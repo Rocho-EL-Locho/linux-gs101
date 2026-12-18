@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * 5 V am USB-C-Anschluss des Pixel 6 (OTG), Ablauf wie Android: Googles
- * max77759_usecase.c (gs101_otg_enable, gs101_to_standby) und max20339.c.
+ * 5 V on the USB-C port of the Pixel 6 (OTG), sequence as on Android: Google's
+ * max77759_usecase.c (gs101_otg_enable, gs101_to_standby) and max20339.c.
  *
- * Beteiligt sind der Schutzschalter MAX20339 (dieser I2C-Baustein), ein externer
- * Spannungswandler hinter dessen Lastschalter 1 und der Wandler im Lader MAX77759
- * ("chgin-otg", Modus 0xa). Der Lader hebt VBUS zuerst an, danach übernimmt der
- * externe Wandler, der Lader geht wieder auf Modus 0. Den Lastschalter 1 schließt
- * der TCPC (EXT_BST_EN, tcpci_maxim_core.c), bevor er diesen Regler einschaltet.
+ * Involved are the protection switch MAX20339 (this I2C device), an external
+ * voltage converter behind its load switch 1 and the converter in the charger
+ * MAX77759 ("chgin-otg", mode 0xa). The charger raises VBUS first, then the
+ * external converter takes over and the charger goes back to mode 0. The TCPC
+ * closes load switch 1 (EXT_BST_EN, tcpci_maxim_core.c) before it enables this
+ * regulator.
  *
- * Abweichungen: Androids GPIO-Anbieter für den MAX20339 entfällt, der Interrupt
- * (dort nur eine Meldung) ebenfalls. Scheitert das Einschalten, wird alles
- * zurückgestellt und der Fehler gemeldet. Lokal (pixel6), nicht upstream.
+ * Deviations: Android's GPIO provider for the MAX20339 is omitted, as is the
+ * interrupt (only a message there). If enabling fails, everything is reverted
+ * and the error is reported. Local (pixel6), not upstream.
  */
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -42,7 +43,7 @@ struct max20339_otg {
 	struct regulator *lader;	/* Wandler im MAX77759, Modus 0xa */
 	struct gpio_desc *bst_on;	/* externer Wandler an */
 	struct gpio_desc *bst_sel;	/* 0 = 5 V, 1 = 7,5 V */
-	struct gpio_desc *bst_mode;	/* nur für OTG neben drahtlosem Laden */
+	struct gpio_desc *bst_mode;	/* only for OTG alongside wireless charging */
 	bool an;
 };
 
@@ -60,7 +61,7 @@ static int max20339_ovlo(struct max20339_otg *o, u32 wert)
 	return regmap_update_bits(o->regmap, MAX20339_OVLOSEL, MAX20339_OVLOSEL_IN, wert);
 }
 
-/* Reihenfolge wie gs101_to_standby(); der TCPC hat EXT_BST_EN schon weggenommen */
+/* Order as in gs101_to_standby(); the TCPC has already deasserted EXT_BST_EN */
 static int max20339_otg_stopp(struct max20339_otg *o)
 {
 	int ret, i;
@@ -75,7 +76,7 @@ static int max20339_otg_stopp(struct max20339_otg *o)
 	if (ret)
 		dev_err(o->dev, "Lastschalter 1 öffnet nicht: %d\n", ret);
 
-	/* auch dann: ohne Wandler liegt keine Spannung mehr an */
+	/* even then: without the converter there is no voltage anymore */
 	gpiod_set_value_cansleep(o->bst_on, 0);
 	msleep(100);
 	max20339_ovlo(o, MAX20339_OVLOSEL_IN_14_5V);
@@ -90,7 +91,7 @@ static int max20339_otg_enable(struct regulator_dev *rdev)
 	u32 val = 0, st2 = 0;
 	int ret;
 
-	/* b/178458456: Überspannungsschwelle für 5 V */
+	/* b/178458456: overvoltage threshold for 5 V */
 	ret = max20339_ovlo(o, MAX20339_OVLOSEL_IN_5_85V);
 	if (ret)
 		return ret;
@@ -120,7 +121,7 @@ static int max20339_otg_enable(struct regulator_dev *rdev)
 	gpiod_set_value_cansleep(o->bst_on, 1);
 	usleep_range(5000, 5100);
 
-	/* der externe Wandler übernimmt, der Lader geht auf Modus 0 */
+	/* the external converter takes over, the charger goes to mode 0 */
 	ret = regulator_disable(o->lader);
 	if (ret)
 		goto fehler;
@@ -207,7 +208,7 @@ static int max20339_otg_probe(struct i2c_client *client)
 	if (IS_ERR(o->lader))
 		return dev_err_probe(dev, PTR_ERR(o->lader), "Wandler im Lader fehlt\n");
 
-	/* Ruhezustand: externer Wandler aus, 5 V gewählt */
+	/* Idle state: external converter off, 5 V selected */
 	o->bst_on = devm_gpiod_get(dev, "bst-on", GPIOD_OUT_LOW);
 	if (IS_ERR(o->bst_on))
 		return dev_err_probe(dev, PTR_ERR(o->bst_on), "bst-on fehlt\n");
@@ -225,9 +226,9 @@ static int max20339_otg_probe(struct i2c_client *client)
 		return dev_err_probe(dev, ret, "MAX20339 antwortet nicht\n");
 
 	/*
-	 * Wie max20339_init_regs(): Schwelle 14,5 V (9-V-Laden), Schalter zum
-	 * Übernehmen kurz öffnen. Steht die Schwelle schon so (Bootloader),
-	 * bleibt VBUS ohne Unterbrechung.
+	 * Like max20339_init_regs(): threshold 14.5 V (9 V charging), briefly open
+	 * the switch to take it over. If the threshold is already set (bootloader),
+	 * VBUS stays without interruption.
 	 */
 	if ((ovlo & MAX20339_OVLOSEL_IN) != MAX20339_OVLOSEL_IN_14_5V) {
 		ret = max20339_ovlo(o, MAX20339_OVLOSEL_IN_14_5V);

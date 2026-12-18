@@ -5,10 +5,10 @@
  * Copyright (C) 2020 Samsung Electronics Co., Ltd.
  *              http://www.samsung.com
  *
- * Pixel 6 / postmarketOS (Phase C.2): Bedingung CONFIG_PCI_EXYNOS_GS durch
- * CONFIG_PCIE_GS101 ersetzt; dazu die Funktionen, die bcmdhd aus Samsungs
- * pcie-exynos-rc.c nutzt – hier bereitgestellt von pcie-gs101-exynos.c.
- * Lokal, nicht für upstream.
+ * Pixel 6 / postmarketOS (phase C.2): condition CONFIG_PCI_EXYNOS_GS replaced
+ * by CONFIG_PCIE_GS101; plus the functions bcmdhd uses from Samsung's
+ * pcie-exynos-rc.c - provided here by pcie-gs101-exynos.c.
+ * Local, not for upstream.
  */
 #ifndef __EXYNOS_PCIE_CTRL_H
 #define __EXYNOS_PCIE_CTRL_H
@@ -31,10 +31,10 @@ extern void exynos_pcie_pm_suspend(int ch_num);
 extern int exynos_pcie_l1_exit(int ch_num);
 extern int exynos_pcie_register_event(struct exynos_pcie_register_event *reg);
 extern int exynos_pcie_deregister_event(struct exynos_pcie_register_event *reg);
-/* Pixel 6 (C.2): WL_REG_ON für bcmdhds dhd_wlan_power (gehört pcie-gs101) */
+/* Pixel 6 (C.2): WL_REG_ON for bcmdhd's dhd_wlan_power (owned by pcie-gs101) */
 extern int gs101_pcie_wlan_power(int ch_num, int on);
 extern int gs101_pcie_link_an(int ch_num);
-/* Pixel 6 (Telefonie M.1): für Googles Modemtreiber cpif, nur Kanal 0 */
+/* Pixel 6 (telephony M.1): for Google's modem driver cpif, channel 0 only */
 extern int gs101_pcie_modem_schienen(int ch_num, bool an);
 extern int exynos_pcie_poweron(int ch_num, int spd);
 extern void exynos_pcie_poweroff(int ch_num);

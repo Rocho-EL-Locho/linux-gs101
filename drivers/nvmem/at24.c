@@ -84,9 +84,9 @@ struct at24_data {
 	u8 flags;
 
 	/*
-	 * Lokal (Pixel 6, Pack-EEPROM): "lokal,schreibbereiche" = Paare
-	 * <Adresse Länge>. Sind welche angegeben, nimmt der Treiber
-	 * Schreibzugriffe nur ganz innerhalb eines dieser Bereiche an.
+	 * Local (Pixel 6, pack EEPROM): "lokal,schreibbereiche" = pairs
+	 * <address length>. If any are given, the driver only accepts
+	 * writes that lie entirely within one of these areas.
 	 */
 	unsigned int n_schreib;
 	u32 schreib[2 * AT24_SCHREIBBEREICHE_MAX];

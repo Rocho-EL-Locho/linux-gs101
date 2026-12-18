@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * TI LM3644/LM3644TT – zweikanaliger LED-Blitztreiber, hier nur Dauerlicht
- * (Torch) als LED-Klasse. Lokal für das Pixel 6 (Taschenlampe).
+ * TI LM3644/LM3644TT - dual-channel LED flash driver, here only steady light
+ * (torch) as LED class. Local for the Pixel 6 (flashlight).
  *
- * Beide Ausgänge leuchten mit demselben Strom (LED2 folgt LED1). Im
- * Ruhezustand liegt HWEN auf Low, der Chip verliert dabei seine Register;
- * sie werden bei jedem Einschalten neu geschrieben.
+ * Both outputs light with the same current (LED2 follows LED1). In the
+ * idle state HWEN is low, the chip loses its registers then; they are
+ * rewritten on every power-on.
  */
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -36,7 +36,7 @@ struct lm3644 {
 	struct regmap *regmap;
 	struct gpio_desc *enable;
 	struct led_classdev cdev;
-	struct mutex lock;	/* Einschalten und Register */
+	struct mutex lock;	/* power-on and registers */
 	bool an;
 };
 
@@ -51,7 +51,7 @@ static int lm3644_ein(struct lm3644 *chip)
 	if (chip->an)
 		return 0;
 	gpiod_set_value_cansleep(chip->enable, 1);
-	/* Datenblatt: I²C frühestens 0,5 ms nach HWEN */
+	/* Datasheet: I²C no earlier than 0.5 ms after HWEN */
 	usleep_range(1000, 2000);
 	chip->an = true;
 	return 0;

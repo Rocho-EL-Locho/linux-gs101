@@ -40,14 +40,13 @@ enum slg51000_regulators {
 };
 
 /*
- * Lokal (Pixel 6, wie Googles slg51000-core): Der Chip und seine externen
- * Wandler (Freigaben bb/buck am s2mpg11) werden nur versorgt, solange auf
- * ihn zugegriffen wird. Jeder Registerzugriff schaltet ein und stellt eine
- * Frist von 1 s; danach wird abgeschaltet, wenn kein Ausgang mehr an ist
- * (MATRIX_CONF_A == 0). Nach dem Einschalten steht der Chip auf seinen
- * OTP-Werten; Android schreibt dann seine reg-init-Werte neu
- * (slg51000_config_tuning), hier werden alle bisher geschriebenen
- * Register (Spannungen) wiederhergestellt.
+ * Local (Pixel 6, like Google's slg51000-core): the chip and its external
+ * converters (enables bb/buck on the s2mpg11) are only powered while it is
+ * being accessed. Every register access powers on and sets a deadline of
+ * 1 s; after that it is powered off if no output is on anymore
+ * (MATRIX_CONF_A == 0). After power-on the chip is at its OTP values;
+ * Android then rewrites its reg-init values (slg51000_config_tuning),
+ * here all registers written so far (voltages) are restored.
  */
 #define SLG51000_AUS_FRIST		(1 * HZ)
 #define SLG51000_MAX_SCHATTEN		16
@@ -60,7 +59,7 @@ struct slg51000_schatten {
 struct slg51000 {
 	struct device *dev;
 	struct regmap *regmap;		/* schaltet bei jedem Zugriff ein */
-	struct regmap *i2c;		/* roher Zugriff, nur mit pwr_lock */
+	struct regmap *i2c;		/* raw access, only with pwr_lock */
 	struct regulator_desc *rdesc[SLG51000_MAX_REGULATORS];
 	struct regulator_dev *rdev[SLG51000_MAX_REGULATORS];
 	struct gpio_desc *cs_gpiod;
@@ -259,7 +258,7 @@ static void slg51000_power_on_locked(struct slg51000 *chip)
 	chip->is_power_on = true;
 	chip->n_an++;
 
-	/* an Stelle von slg51000_config_tuning(): Spannungen zurück */
+	/* instead of slg51000_config_tuning(): restore voltages */
 	for (i = 0; i < chip->n_schatten; i++) {
 		ret = regmap_write(chip->i2c, chip->schatten[i].reg,
 				   chip->schatten[i].val);
@@ -298,7 +297,7 @@ static void slg51000_power_off_locked(struct slg51000 *chip)
 	}
 	if (chip->cs_gpiod) {
 		gpiod_set_value_cansleep(chip->cs_gpiod, 0);
-		/* zurück in den Reset-Zustand */
+		/* back to the reset state */
 		usleep_range(10000, 10020);
 	}
 	if (chip->buck_gpiod) {
@@ -330,7 +329,7 @@ static void slg51000_schatten_merken(struct slg51000 *chip, unsigned int reg,
 {
 	unsigned int i;
 
-	/* Ausgänge schaltet der Regler-Kern, nicht die Wiederherstellung */
+	/* the regulator core switches the outputs, not the restore */
 	if (reg == SLG51000_SYSCTL_MATRIX_CONF_A)
 		return;
 
@@ -352,9 +351,8 @@ static void slg51000_schatten_merken(struct slg51000 *chip, unsigned int reg,
 }
 
 /*
- * Anders als Googles Fassung bleibt pwr_lock über den ganzen Zugriff
- * gehalten, damit die Abschaltung nicht zwischen Einschalten und Zugriff
- * fallen kann.
+ * Unlike Google's version, pwr_lock is held across the whole access
+ * so that the power-off cannot fall between power-on and access.
  */
 static int slg51000_reg_read(void *context, unsigned int reg,
 			     unsigned int *val)
@@ -484,11 +482,11 @@ static struct regulator_desc regls_desc[SLG51000_MAX_REGULATORS] = {
 };
 
 /*
- * Lokal (Pixel 6, Kamera): Google betreibt den SLG51000 auf oriole im
- * "control register"-Modus (dlg,op-mode = 4) mit einer achten Schiene
- * "ldo_dummy": Enable-Bit 7 in MATRIX_CONF_A, Spannung über das VSEL-
- * Register von ldo7 (0x3100, OTP 1,8 V). Der Frontsensor IMX355 hängt an
- * ldo1 + ldo_dummy. Registriert wird sie nur, wenn der DT sie beschreibt.
+ * Local (Pixel 6, camera): Google runs the SLG51000 on oriole in
+ * "control register" mode (dlg,op-mode = 4) with an eighth rail
+ * "ldo_dummy": enable bit 7 in MATRIX_CONF_A, voltage via the VSEL
+ * register of ldo7 (0x3100, OTP 1.8 V). The front sensor IMX355 hangs on
+ * ldo1 + ldo_dummy. It is only registered if the DT describes it.
  */
 static struct regulator_desc slg51000_ldo_dummy_desc = {
 	.name = "ldo_dummy",
@@ -744,10 +742,10 @@ static int slg51000_i2c_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	/*
-	 * Einschalten wie Googles slg51000_i2c_probe(): bb, buck (je 2 ms),
-	 * cs (10 ms), danach pu (1 ms). Gleichzeitiges/ungeordnetes Setzen
-	 * (z. B. GPIO-Hogs) latcht den SLG51000 bis zu einem Kaltstart.
-	 * (Bis r258 stand hier pu, bb, buck, cs.)
+	 * Power-on like Google's slg51000_i2c_probe(): bb, buck (2 ms each),
+	 * cs (10 ms), then pu (1 ms). Setting them simultaneously/unordered
+	 * (e.g. GPIO hogs) latches up the SLG51000 until a cold boot.
+	 * (Up to r258 the order here was pu, bb, buck, cs.)
 	 */
 	chip->bb_gpiod = devm_gpiod_get_optional(dev, "dlg,bb", GPIOD_OUT_HIGH);
 	if (IS_ERR(chip->bb_gpiod))
@@ -803,9 +801,9 @@ static int slg51000_i2c_probe(struct i2c_client *client)
 	}
 
 	/*
-	 * Erst nach den Regmaps anmelden: devres räumt in umgekehrter Folge
-	 * auf, die Abschalt-Arbeit muss vor der Freigabe der Regmaps beendet
-	 * sein (und nach dem Abmelden der Regler, die sie neu stellen können).
+	 * Register only after the regmaps: devres cleans up in reverse order,
+	 * the power-off work must be finished before the regmaps are freed
+	 * (and after the regulators that can re-arm it are unregistered).
 	 */
 	error = devm_add_action_or_reset(dev, slg51000_aus_abbrechen, chip);
 	if (error)
@@ -847,9 +845,9 @@ static const struct i2c_device_id slg51000_i2c_id[] = {
 };
 MODULE_DEVICE_TABLE(i2c, slg51000_i2c_id);
 
-/* Lokal (Pixel 6, Kamera): DT-Match, damit udev das Modul beim Auftauchen
- * des DT-Knotens automatisch laedt (ohne of:-Modalias wurde es nie
- * autogeladen -> imx355 blieb ewig deferred). */
+/* Local (Pixel 6, camera): DT match so that udev loads the module
+ * automatically when the DT node appears (without an of: modalias it was
+ * never autoloaded -> imx355 stayed deferred forever). */
 static const struct of_device_id slg51000_of_match[] = {
 	{ .compatible = "dlg,slg51000" },
 	{ }

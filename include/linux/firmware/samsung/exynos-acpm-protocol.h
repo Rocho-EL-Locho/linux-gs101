@@ -75,9 +75,9 @@ struct acpm_handle *devm_acpm_get_by_node(struct device *dev,
 struct acpm_handle *devm_acpm_get_by_phandle(struct device *dev);
 
 /*
- * Lokal (Pixel 6): wie Androids is_acpm_ipc_flushed() (soc/gs acpm_ipc.c) –
- * hat die Firmware auf Kanal 0 (FVP_CAL, DVFS) alles abgeholt, was der AP
- * geschickt hat? Mit warten wie Android bis zu 500 × 10 µs, sonst ein Blick.
+ * Local (Pixel 6): like Android's is_acpm_ipc_flushed() (soc/gs acpm_ipc.c) -
+ * has the firmware picked up everything on channel 0 (FVP_CAL, DVFS) that the AP
+ * sent? With waiting like Android up to 500 x 10 µs, otherwise one look.
  */
 #if IS_REACHABLE(CONFIG_EXYNOS_ACPM_PROTOCOL)
 bool exynos_acpm_fvp_geleert(bool warten);

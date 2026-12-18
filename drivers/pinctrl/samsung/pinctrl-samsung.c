@@ -33,7 +33,7 @@
 
 #include "pinctrl-samsung.h"
 
-/* Lokal (S.2.3): alle Controller, für samsung_pinctrl_frueh_zurueck() */
+/* Local (S.2.3): all controllers, for samsung_pinctrl_frueh_zurueck() */
 static LIST_HEAD(samsung_pinctrl_liste);
 
 /* maximum number of the memory resources */
@@ -1469,13 +1469,13 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
 }
 
 /*
- * Lokal (Pixel 6, S.2.3): Pin-Register aller Controller früh zurückschreiben –
- * aus dem syscore-Resume, bevor gs101-sleep.c mit exit_sleep die Pad-Haltung
- * aufhebt. Android macht dasselbe über syscore-Ops des Pin-Treibers, die vor
- * exynos_pm_syscore_resume laufen. Ohne das folgen die Pads nach dem
- * Suspend-to-RAM kurz den zurückgesetzten Registern (WL_REG_ON fällt, der
- * WLAN-Chip startet neu). Das spätere Geräte-Resume schreibt dieselben Werte
- * noch einmal.
+ * Local (Pixel 6, S.2.3): restore the pin registers of all controllers early -
+ * from the syscore resume, before gs101-sleep.c releases the pad retention
+ * with exit_sleep. Android does the same via syscore ops of the pin driver, which
+ * run before exynos_pm_syscore_resume. Without this the pads briefly follow
+ * the reset registers after suspend-to-RAM (WL_REG_ON drops, the
+ * WLAN chip restarts). The later device resume writes the same values
+ * once more.
  */
 void samsung_pinctrl_frueh_zurueck(void)
 {

@@ -150,9 +150,9 @@ struct s3c64xx_spi_dma_data {
  *               length and position.
  * @tx_st_done: Bit offset of TX_DONE bit in SPI_STATUS regiter.
  * @clk_div: Internal clock divider
- * @android_pm: Lokal (gs101): Runtime-PM wie Androids Treiber – für Controller
- *	ohne Energiedomäne Autosuspend aus "spi-clkoff-time" (Vorgabe 0 ms)
- *	und im System-Resume USI und Controller unbedingt neu einrichten.
+ * @android_pm: Local (gs101): runtime PM like Android's driver - for controllers
+ *	without a power domain, autosuspend from "spi-clkoff-time" (default
+ *	0 ms), and in system resume always re-initialise USI and controller.
  * @quirks: Bitmask of known quirks
  * @high_speed: True, if the controller supports HIGH_SPEED_EN bit.
  * @clk_from_cmu: True, if the controller does not include a clock mux and
@@ -230,7 +230,7 @@ struct s3c64xx_spi_driver_data {
 	unsigned int			fifo_depth;
 	u32				rx_fifomask;
 	u32				tx_fifomask;
-	int				idle_ip;	/* lokal: wie Android, beschäftigt bei laufenden Takten */
+	int				idle_ip;	/* local: as on Android, busy while clocks run */
 };
 
 static void s3c64xx_flush_fifo(struct s3c64xx_spi_driver_data *sdd)
@@ -947,10 +947,10 @@ static int s3c64xx_spi_transfer_one(struct spi_controller *host,
 				}
 			}
 			/*
-			 * Wie Androids Treiber: Register melden und den FIFO auch
-			 * im Fehlerfall leeren. Sonst bleibt je Fehlversuch ein
-			 * Byte im TX-FIFO liegen, bis er überläuft („TX overrun“,
-			 * Touch-Störung vom 2026-11-23).
+			 * As in Android's driver: report registers and flush the
+			 * FIFO in the error case too. Otherwise each failed attempt
+			 * leaves a byte in the TX FIFO until it overflows ("TX
+			 * overrun", touch failure of 2026-11-23).
 			 */
 			dev_err(&spi->dev,
 				"CH_CFG %08x MODE_CFG %08x CS_REG %08x STATUS %08x PACKET_CNT %08x\n",
@@ -960,7 +960,7 @@ static int s3c64xx_spi_transfer_one(struct spi_controller *host,
 				readl(sdd->regs + S3C64XX_SPI_STATUS),
 				readl(sdd->regs + S3C64XX_SPI_PACKET_CNT));
 			s3c64xx_flush_fifo(sdd);
-			/* wie Android abbrechen: sonst überschreibt das nächste Teilstück den Fehler */
+			/* abort as on Android: otherwise the next chunk overwrites the error */
 			break;
 		} else {
 			s3c64xx_flush_fifo(sdd);
@@ -1287,8 +1287,8 @@ static void s3c64xx_spi_set_fifomask(struct s3c64xx_spi_driver_data *sdd)
 }
 
 /*
- * Androids Unterscheidung „sci->domain == NO_POWER_DOMAIN“, beschränkt auf
- * gs101; alle anderen SoCs bleiben unverändert.
+ * Android's distinction "sci->domain == NO_POWER_DOMAIN", limited to
+ * gs101; all other SoCs stay unchanged.
  */
 static bool s3c64xx_spi_android_pm(struct device *dev,
 				   struct s3c64xx_spi_driver_data *sdd)
@@ -1401,19 +1401,19 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
 	}
 
 	/*
-	 * Wie Androids Treiber (spi_clkoff_time): Ein gs101-Controller ohne
-	 * Energiedomäne wird nach jeder Nachricht sofort suspendiert, die
-	 * nächste Nachricht richtet USI und Controller im Runtime-Resume neu
-	 * ein. Mit 2000 ms lief der Runtime-Resume nie, solange ein Gerät
-	 * öfter als alle 2 s übertrug – eine Störung blieb dann bis zum
-	 * nächsten Systemschlaf bestehen (Touch, 2026-11-23).
+	 * As in Android's driver (spi_clkoff_time): a gs101 controller without
+	 * a power domain is suspended right after every message, the next
+	 * message re-initialises USI and controller in runtime resume. With
+	 * 2000 ms runtime resume never ran as long as a device transferred
+	 * more often than every 2 s - a failure then persisted until the
+	 * next system sleep (touch, 2026-11-23).
 	 */
 	if (s3c64xx_spi_android_pm(&pdev->dev, sdd))
 		of_property_read_u32(pdev->dev.of_node, "spi-clkoff-time",
 				     &autosuspend_ms);
 	else
 		autosuspend_ms = AUTOSUSPEND_TIMEOUT;
-	/* Android s3c64xx_spi_probe: idle-ip anmelden (beschäftigt, die Takte laufen) */
+	/* Android s3c64xx_spi_probe: register idle-ip (busy, the clocks are running) */
 	sdd->idle_ip = exynos_get_idle_ip_index(dev_name(&pdev->dev));
 	pm_runtime_set_autosuspend_delay(&pdev->dev, autosuspend_ms);
 	pm_runtime_use_autosuspend(&pdev->dev);
@@ -1477,16 +1477,16 @@ static void s3c64xx_spi_remove(struct platform_device *pdev)
 	pm_runtime_put_noidle(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 	pm_runtime_set_suspended(&pdev->dev);
-	/* Android s3c64xx_spi_remove; die Takte gibt devm gleich danach frei */
+	/* Android s3c64xx_spi_remove; devm releases the clocks right after */
 	exynos_update_ip_idle_status(sdd->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 }
 
 /*
- * Wie Androids Treiber (exynos_usi_init vor hwinit): hängt der Controller an
- * einem USI-Block, SW_CONF setzen und den USI-Reset lösen. Sonst geschieht
- * das nur einmal je Systemschlaf; steht der Block danach wieder im Reset,
- * schiebt der Controller nichts mehr (Touch-Störung 2026-11-23). Ohne
- * USI-Elter: -ENODEV, ohne Wirkung. Die Takte müssen laufen.
+ * As in Android's driver (exynos_usi_init before hwinit): if the controller
+ * sits on a USI block, set SW_CONF and release the USI reset. Otherwise
+ * this only happens once per system sleep; if the block is back in reset
+ * afterwards, the controller shifts nothing anymore (touch failure
+ * 2026-11-23). Without a USI parent: -ENODEV, no effect. Clocks must run.
  */
 static void s3c64xx_spi_neu_einrichten(struct device *dev,
 				       struct s3c64xx_spi_driver_data *sdd)
@@ -1538,14 +1538,14 @@ static int s3c64xx_spi_resume(struct device *dev)
 		return ret;
 
 	/*
-	 * Wie Androids Treiber (s3c64xx_spi_resume_operation): Ohne
-	 * Energiedomäne nach jedem Systemschlaf unbedingt Takte an, USI und
-	 * Controller neu einrichten, Takte aus – auch wenn der Controller
-	 * runtime-suspendiert bleibt. Scheitert ein Takt, holt es der nächste
-	 * Runtime-Resume nach.
+	 * As in Android's driver (s3c64xx_spi_resume_operation): without a
+	 * power domain, after every system sleep always enable clocks,
+	 * re-initialise USI and controller, disable clocks - even if the
+	 * controller stays runtime-suspended. If a clock fails, the next
+	 * runtime resume catches up.
 	 */
 	if (s3c64xx_spi_android_pm(dev, sdd)) {
-		/* Android s3c64xx_spi_resume_operation: beschäftigt, solange die Takte laufen */
+		/* Android s3c64xx_spi_resume_operation: busy as long as the clocks run */
 		exynos_update_ip_idle_status(sdd->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 		ret = clk_prepare_enable(sdd->src_clk);
 		if (!ret) {
@@ -1586,7 +1586,7 @@ static int s3c64xx_spi_runtime_resume(struct device *dev)
 	struct s3c64xx_spi_driver_data *sdd = spi_controller_get_devdata(host);
 	int ret;
 
-	/* Android s3c64xx_spi_runtime_resume (dort nach dem Einschalten der Takte) */
+	/* Android s3c64xx_spi_runtime_resume (there after enabling the clocks) */
 	exynos_update_ip_idle_status(sdd->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 	if (sdd->port_conf->clk_ioclk) {
 		ret = clk_prepare_enable(sdd->ioclk);

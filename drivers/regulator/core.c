@@ -6360,10 +6360,10 @@ static int regulator_resume(struct device *dev)
 	int ret = 0;
 
 	/*
-	 * Lokal (Pixel 6, S.2.3): Nach Suspend-to-RAM stehen PMIC-Regler,
-	 * die das Aufräumen nach dem Booten abgeschaltet hat, wieder auf
-	 * "an" (gs101: LDO16M/LDO18M für PCIe0). Unbenutzte Regler wie nach
-	 * dem Booten erneut abschalten.
+	 * Local (Pixel 6, S.2.3): after suspend-to-RAM, PMIC regulators that
+	 * the post-boot cleanup switched off are back "on" (gs101:
+	 * LDO16M/LDO18M for PCIe0). Switch off unused regulators again as
+	 * after boot.
 	 */
 	if (state == PM_SUSPEND_MEM && regulator_cleanup_done)
 		regulator_late_cleanup(dev, NULL);

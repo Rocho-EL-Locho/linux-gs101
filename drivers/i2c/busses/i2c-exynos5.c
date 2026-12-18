@@ -185,7 +185,7 @@ struct exynos5_i2c {
 	struct clk		*clk;		/* operating clock */
 	struct clk		*pclk;		/* bus clock */
 	struct device		*dev;
-	int			idle_ip;	/* lokal: idle-ip wie Android, beschäftigt bei offenem Takt */
+	int			idle_ip;	/* local: idle-ip as on Android, busy while clock is on */
 	int			state;
 
 	spinlock_t		lock;		/* IRQ synchronization */
@@ -796,9 +796,10 @@ static int exynos5_i2c_xfer_msg(struct exynos5_i2c *i2c,
 	int ret;
 
 	/*
-	 * Lange Nachrichten (DSP-Firmware der Haptik, 4 KiB je Block) dauern
-	 * länger als 100 ms: Zeitlimit wie Androids i2c-exynos5 aus der Länge
-	 * (9 Bit je Byte, Faktor 3), mindestens EXYNOS5_I2C_TIMEOUT (lokal).
+	 * Long messages (haptics DSP firmware, 4 KiB per block) take longer
+	 * than 100 ms: timeout derived from the length as in Android's
+	 * i2c-exynos5 (9 bits per byte, factor 3), at least
+	 * EXYNOS5_I2C_TIMEOUT (local).
 	 */
 	timeout = max(EXYNOS5_I2C_TIMEOUT,
 		      msecs_to_jiffies(msgs->len * 9 * 1000 / i2c->op_clock * 3));
@@ -846,7 +847,7 @@ static int exynos5_i2c_xfer(struct i2c_adapter *adap,
 	struct exynos5_i2c *i2c = adap->algo_data;
 	int i, ret;
 
-	/* Android: beschäftigt vor clk_enable(), ruhend nach clk_disable() */
+	/* Android: busy before clk_enable(), idle after clk_disable() */
 	exynos_update_ip_idle_status(i2c->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 	ret = clk_enable(i2c->pclk);
 	if (ret)
@@ -928,7 +929,7 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
 				     "cannot get pclk");
 	}
 
-	/* Android exynos5_i2c_probe: idle-ip anmelden (beschäftigt) */
+	/* Android exynos5_i2c_probe: register idle-ip (busy) */
 	i2c->idle_ip = exynos_get_idle_ip_index(dev_name(&pdev->dev));
 
 	ret = clk_prepare_enable(i2c->pclk);

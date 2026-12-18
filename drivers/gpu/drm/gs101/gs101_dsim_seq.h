@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Init- und Stoppablauf von DSIM0 + D-PHY als Daten (Phase 5b), nach
+ * Init and stop sequence of DSIM0 + D-PHY as data (phase 5b), after
  * Android cal_9845/dsim_reg.c (dsim_reg_init, dsim_reg_start,
- * dsim_reg_stop). Rein, ohne Hardwarezugriff: gs101_dsim.c führt die
- * Schritte aus, KUnit (gs101_dsim_seq_test.c) spielt sie gegen ein
- * Registermodell ab und vergleicht mit dem Bootloader-Dump.
+ * dsim_reg_stop). Pure, no hardware access: gs101_dsim.c runs the
+ * steps, KUnit (gs101_dsim_seq_test.c) replays them against a
+ * register model and compares with the bootloader dump.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #ifndef __GS101_DSIM_SEQ_H__
 #define __GS101_DSIM_SEQ_H__
@@ -15,7 +15,7 @@
 
 #include "gs101_seq.h"
 
-/* Link des S6E3FC3: 1080×2400 bei 60 und 90 Hz, 4 Lanes, DSC 2 × 540 Pixel */
+/* Link of the S6E3FC3: 1080×2400 at 60 and 90 Hz, 4 lanes, DSC 2 × 540 pixels */
 #define GS101_DSI_HS_MBPS	1120
 #define GS101_DSI_ESC_MHZ	20	/* angefordert; wirksam 17,5 MHz (Teiler 4) */
 
@@ -36,10 +36,10 @@ int gs101_dphy_b_dphyctl(u32 esc_mhz);
 int gs101_dphy_timing(u32 hs_mbps, struct gs101_dphy_timing *t);
 
 /*
- * Bildrate (5e.1, Plan docs/phase5/2026-12-14-5e1-90hz-portierungsplan.md):
- * Von ihr hängen im Command-Mode genau UNDERRUN_CTRL und CMD_TE_CTRL0/1 ab
- * (Androids dsim_reg_set_vrr_config). Android kennt am S6E3FC3 nur 60 und
- * 90 Hz.
+ * Frame rate (5e.1, plan docs/phase5/2026-12-14-5e1-90hz-portierungsplan.md):
+ * In command mode exactly UNDERRUN_CTRL and CMD_TE_CTRL0/1 depend on it
+ * (Android's dsim_reg_set_vrr_config). Android knows only 60 and 90 Hz
+ * on the S6E3FC3.
  */
 #define GS101_HZ_60		60
 #define GS101_HZ_90		90

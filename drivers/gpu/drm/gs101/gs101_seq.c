@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Ausführer für Registerabläufe (gs101_seq.h). Herausgelöst aus
- * gs101_dsim.c (Phase 5b) und für DECON und DPP (Phase 5c) verallgemeinert.
+ * Executor for register sequences (gs101_seq.h). Split out of
+ * gs101_dsim.c (phase 5b) and generalized for DECON and DPP (phase 5c).
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -15,13 +15,13 @@
 #include "gs101_seq.h"
 
 /*
- * Führt einen Ablauf aus und liefert den ersten Fehler. Ohne @best_effort
- * bricht er dort ab (Init). Mit @best_effort läuft er weiter (Stopp, wie
- * CAL dsim_reg_stop): Hängt der Link, scheitert schon das Warten auf
- * STOPSTATE – PLL und Lanes müssen trotzdem aus (Review 5b). Ein Schritt
- * auf einen fehlenden Bereich oder mit unbekannter Art ist ein
- * Programmierfehler und bricht immer ab. Meldungen sind je Kontext
- * ratelimitiert: Der DECON-Start läuft bei jedem Commit.
+ * Runs a sequence and returns the first error. Without @best_effort it
+ * aborts there (init). With @best_effort it continues (stop, like
+ * CAL dsim_reg_stop): if the link hangs, already the wait for STOPSTATE
+ * fails - PLL and lanes must be switched off anyway (review 5b). A step
+ * on a missing region or with an unknown kind is a programming error
+ * and always aborts. Messages are ratelimited per context: the DECON
+ * start runs on every commit.
  */
 int gs101_seq_run(struct gs101_seq_ctx *ctx, const struct gs101_seq_op *ops,
 		  int n, const char *what, bool best_effort)
@@ -71,9 +71,9 @@ int gs101_seq_run(struct gs101_seq_ctx *ctx, const struct gs101_seq_op *ops,
 		if (!err)
 			continue;
 		/*
-		 * Bei einem Warteschritt den zuletzt gelesenen Wert mitmelden: Er
-		 * zeigt, welche Bits fehlen (z. B. welche D-PHY-Lane nicht in ULPS
-		 * ging, Hibernation-Plan Schritt 2).
+		 * For a wait step, also report the last value read: it shows which
+		 * bits are missing (e.g. which D-PHY lane did not enter ULPS,
+		 * hibernation plan step 2).
 		 */
 		if (__ratelimit(&ctx->rs)) {
 			if (err == -ETIMEDOUT && (op->kind == GS101_OP_POLL ||

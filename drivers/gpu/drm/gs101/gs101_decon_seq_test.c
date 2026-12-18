@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * KUnit-Tests der DECON/DPP-Abläufe (gs101_decon_seq.c). Das Modell startet
- * im Bootloader-Zustand (Pixel6-Repo, docs/phase5/2026-10-13-regdump-2.txt).
- * Die Software-Resets setzen genau die Register zurück, die die
- * Reset-Messung gelöscht hat (docs/phase5/2026-10-13-reset-probe/, Spec 5c
- * 3.1); alle übrigen bleiben wie am Gerät stehen. Nach Stopp, Reset, Init,
- * Commit und Start muss jedes Konfigurationsregister wieder dem Dump
- * entsprechen. Im Vergiftungslauf schreiben die Resets 0xDEADBEEF statt der
- * Reset-Werte: Die Init darf sich auf keinen Reset-Wert verlassen.
+ * KUnit tests of the DECON/DPP sequences (gs101_decon_seq.c). The model starts
+ * in the bootloader state (Pixel6 repo, docs/phase5/2026-10-13-regdump-2.txt).
+ * The software resets reset exactly the registers that the reset
+ * measurement cleared (docs/phase5/2026-10-13-reset-probe/, spec 5c
+ * 3.1); all others stay as on the device. After stop, reset, init,
+ * commit and start every configuration register must match the dump
+ * again. In the poisoning run the resets write 0xDEADBEEF instead of the
+ * reset values: the init must not rely on any reset value.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <kunit/test.h>
 #include <linux/bits.h>
@@ -45,14 +45,14 @@ struct gs101_reg_val {
 	u32 val;
 };
 
-/* gemessen: was GLOBAL_CON.SRESET löscht (Dump A → B); GLOBAL_CON selbst → 0x20 */
+/* measured: what GLOBAL_CON.SRESET clears (dump A → B); GLOBAL_CON itself → 0x20 */
 static const struct gs101_reg_val gs101_reset_decon[] = {
 	{ GS101_RG_DECON, 0x0004, 0x00000000 },	/* FRAME_COUNT */
 	{ GS101_RG_DECON, 0x0060, 0x00000000 },	/* INT_EN */
 	{ GS101_RG_DECON, 0x0064, 0x00000000 },	/* INT_EN_EXTRA */
 	{ GS101_RG_DECON, 0x0200, 0x00000000 },	/* DATA_PATH_CON_0 */
 	{ GS101_RG_DECON, 0x0210, 0x00000000 },	/* SRAM_EN_OF_PRI_0 */
-	{ GS101_RG_DECON, 0x0214, 0x00000000 },	/* SRAM_EN_OF_PRI_1 (gemessen 0 → 0; Spec 3.1 „SRAM_EN_*“) */
+	{ GS101_RG_DECON, 0x0214, 0x00000000 },	/* SRAM_EN_OF_PRI_1 (measured 0 → 0; spec 3.1 "SRAM_EN_*") */
 	{ GS101_RG_DECON, 0x0218, 0x00000000 },	/* SRAM_EN_OF_SEC_0 */
 	{ GS101_RG_DECON, 0x0220, 0x00000000 },	/* BLD_BG_IMG_SIZE_PRI */
 	{ GS101_RG_DECON, 0x0290, 0x00000000 },	/* OF_SIZE_0 */
@@ -99,8 +99,8 @@ static const struct gs101_reg_val gs101_reset_dpp[] = {
 };
 
 /*
- * Konfigurationsregister: Startwert = Bootloader-Dump; nach eigener Init,
- * Commit und Start müssen die Bits aus @mask @want sein (meist = Dump).
+ * Configuration registers: start value = bootloader dump; after own init,
+ * commit and start the bits of @mask must be @want (mostly = dump).
  */
 struct gs101_dump_reg {
 	u8 region;
@@ -113,12 +113,12 @@ struct gs101_dump_reg {
 #define DUMP(rg, o, v)	{ GS101_RG_##rg, o, v, ~0U, v }
 
 static const struct gs101_dump_reg gs101_dump[] = {
-	/* GLOBAL_CON ohne IDLE_STATUS (Status; im Dauerbetrieb des Bootloaders 0) */
+	/* GLOBAL_CON without IDLE_STATUS (status; 0 in the bootloader's continuous mode) */
 	{ GS101_RG_DECON, 0x0020, 0x00000113, ~(u32)GLOBAL_CON_IDLE_STATUS, 0x00000113 },
-	/* TRIG_CON: Dump mit Hook 0x3061 (Dauerübertragung); bei uns maskiert */
+	/* TRIG_CON: dump with hook 0x3061 (continuous transfer); masked for us */
 	{ GS101_RG_DECON, 0x0030, 0x00003061, ~0U, 0x00003070 },
 	DUMP(DECON, 0x003C, 0x00000070),	/* TRIG_CON_SECURE (bleibt) */
-	/* INT_EN: CAL ohne DQE (Bootloader 0x3000, IRQs aus) */
+	/* INT_EN: CAL without DQE (bootloader 0x3000, IRQs off) */
 	{ GS101_RG_DECON, 0x0060, 0x00003000, ~0U, 0x00003011 },
 	DUMP(DECON, 0x0064, 0x00000011),
 	DUMP(DECON, 0x0068, 0xFFFFFFFF),	/* INT_TIMEOUT_VAL (bleibt) */
@@ -166,7 +166,7 @@ static const struct gs101_dump_reg gs101_dump[] = {
 	DUMP(SUB, 0x8004, 0x00000032),		/* DSIMIF0_TE_TIMEOUT (bleibt) */
 	DUMP(SUB, 0x9000, 0x00000004),		/* DSIMIF1_SEL (bleibt) */
 	DUMP(SUB, 0x9004, 0x00000032),
-	/* RDMA_ENABLE ohne OP_STATUS, RDMA_IRQ ohne anhängige Bits */
+	/* RDMA_ENABLE without OP_STATUS, RDMA_IRQ without pending bits */
 	{ GS101_RG_DMA, 0x000, 0x40000004, ~(u32)IDMA_OP_STATUS, 0x40000000 },
 	{ GS101_RG_DMA, 0x004, 0x00010000, 0x0000FFFF, 0x00000000 },
 	DUMP(DMA, 0x008, 0xFF400000),
@@ -191,7 +191,7 @@ static const struct gs101_dump_reg gs101_dump[] = {
 	DUMP(DPP, 0x03C, 0x09600438),
 };
 
-/* DSC0; DSC1 liegt 0x1000 weiter und ist im Dump identisch */
+/* DSC0; DSC1 is 0x1000 further and identical in the dump */
 static const struct { u16 off; u32 val; } gs101_dump_dsc[] = {
 	{ 0x000, 0x0000000E }, { 0x004, 0x00000222 }, { 0x008, 0x00000001 },
 	{ 0x00C, 0x000030B4 }, { 0x010, 0x00008408 },
@@ -247,7 +247,7 @@ static void model_apply(struct gs101_dmodel *m, u16 base,
 		*reg(m, t[i].region, base + t[i].off) = m->poison ? GS101_POISON : t[i].val;
 }
 
-/* Hardware-Antworten nach einem Schreibzugriff */
+/* Hardware responses after a write access */
 static void model_hw(struct gs101_dmodel *m, const struct gs101_seq_op *op)
 {
 	u32 *gc = reg(m, GS101_RG_DECON, DECON_GLOBAL_CON);
@@ -267,7 +267,7 @@ static void model_hw(struct gs101_dmodel *m, const struct gs101_seq_op *op)
 				*gc |= GLOBAL_CON_RUN_STATUS;
 			else if (*r & SHD_REG_UP_REQ_GLOBAL)
 				*gc &= ~GLOBAL_CON_RUN_STATUS;
-			*r = 0;					/* löscht sich selbst */
+			*r = 0;					/* clears itself */
 		}
 		break;
 	case GS101_RG_SUB:
@@ -294,7 +294,7 @@ static void model_hw(struct gs101_dmodel *m, const struct gs101_seq_op *op)
 	}
 }
 
-/* spielt @ops ab; Rückgabe: Zahl der Warteschritte, deren Bedingung nicht gilt */
+/* replays @ops; returns: number of wait steps whose condition does not hold */
 static int model_run(struct kunit *test, struct gs101_dmodel *m,
 		     const struct gs101_seq_op *ops, int n)
 {
@@ -372,7 +372,7 @@ static void run_commit(struct kunit *test, struct gs101_dmodel *m,
 	KUNIT_EXPECT_EQ(test, model_run(test, m, ops, n), 0);
 }
 
-/* Display aus wie gs101_decon.c/gs101_dpp.c: DECON stoppen, zurücksetzen, dann DPP */
+/* Display off like gs101_decon.c/gs101_dpp.c: stop DECON, reset, then DPP */
 static void model_off(struct kunit *test, struct gs101_dmodel *m)
 {
 	run_fn(test, m, stop_perframe);
@@ -408,7 +408,7 @@ static void expect_dump(struct kunit *test, struct gs101_dmodel *m)
 				gs101_dump_dsc[i].val, "DSC%u +0x%03x", d, gs101_dump_dsc[i].off);
 }
 
-/* nach Display aus: die gemessenen Reset-Werte (Abnahme 3) */
+/* after display off: the measured reset values (acceptance 3) */
 static void gs101_test_decon_off(struct kunit *test)
 {
 	struct gs101_dmodel *m = model_new(test, false);
@@ -427,7 +427,7 @@ static void gs101_test_decon_off(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, *reg(m, GS101_RG_DPP, DPP_COM_IO_CON), 0U);
 }
 
-/* Aus/An zweimal hintereinander: jedes Konfigurationsregister wie im Dump */
+/* Off/on twice in a row: every configuration register as in the dump */
 static void gs101_test_decon_cycle(struct kunit *test)
 {
 	struct gs101_dmodel *m = model_new(test, false);
@@ -440,7 +440,7 @@ static void gs101_test_decon_cycle(struct kunit *test)
 	expect_dump(test, m);
 }
 
-/* Vergiftung: die Init hängt an keinem Reset-Wert (Spec 5c 4.8) */
+/* Poisoning: the init depends on no reset value (spec 5c 4.8) */
 static void gs101_test_decon_poison(struct kunit *test)
 {
 	struct gs101_dmodel *m = model_new(test, true);
@@ -450,7 +450,7 @@ static void gs101_test_decon_poison(struct kunit *test)
 	expect_dump(test, m);
 }
 
-/* RUN_STATUS bleibt 1: beide Stopps melden ihr Zeitlimit (dann kein Reset) */
+/* RUN_STATUS stays 1: both stops report their timeout (then no reset) */
 static void gs101_test_decon_stop_stuck(struct kunit *test)
 {
 	struct gs101_dmodel *m = model_new(test, false);
@@ -463,16 +463,16 @@ static void gs101_test_decon_stop_stuck(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, model_run(test, m, inst, ninst), 1);
 	KUNIT_EXPECT_EQ(test, pf[npf - 1].kind, GS101_OP_POLL_FRAME);
 	KUNIT_EXPECT_EQ(test, inst[ninst - 1].kind, GS101_OP_POLL_FRAME);
-	/* Daten bleiben stehen, nur Trigger maskiert und DECON_EN aus */
+	/* Data stays, only trigger masked and DECON_EN off */
 	KUNIT_EXPECT_EQ(test, *reg(m, GS101_RG_DECON, DECON_DATA_PATH_CON_0), 0x000000B1U);
 	KUNIT_EXPECT_EQ(test, *reg(m, GS101_RG_DECON, DECON_GLOBAL_CON) &
 			(GLOBAL_CON_DECON_EN | GLOBAL_CON_DECON_EN_F), 0U);
 }
 
 /*
- * Review 5c: Stopp gescheitert (RUN_STATUS hing) → kein Reset, auch nicht
- * des DPP. Beim nächsten An steht der DECON wieder: Der Treiber stoppt
- * erneut, setzt zurück und initialisiert; der DPP behält seine Register.
+ * Review 5c: stop failed (RUN_STATUS hung) → no reset, not even of
+ * the DPP. At the next power-on the DECON is stopped again: the driver
+ * stops again, resets and initializes; the DPP keeps its registers.
  */
 static void gs101_test_decon_noreset_on(struct kunit *test)
 {
@@ -488,7 +488,7 @@ static void gs101_test_decon_noreset_on(struct kunit *test)
 	st = gs101_decon_stop_state(-ETIMEDOUT, -ETIMEDOUT, -ECANCELED);
 	KUNIT_ASSERT_EQ(test, st, GS101_DECON_OFF_NORESET);
 	KUNIT_EXPECT_FALSE(test, gs101_decon_may_reset_dpp(st));
-	/* DPP unberührt: Bildadresse und Format stehen noch */
+	/* DPP untouched: frame address and format still set */
 	KUNIT_EXPECT_EQ(test, *reg(m, GS101_RG_DMA, RDMA_BASEADDR_Y8), 0xFAC00000U);
 
 	m->run_stuck = false;
@@ -497,12 +497,12 @@ static void gs101_test_decon_noreset_on(struct kunit *test)
 	run_fn(test, m, gs101_decon_reset_seq);
 	run_fn(test, m, gs101_decon_init_seq);
 	run_fn(test, m, gs101_decon_irq_seq);
-	run_commit(test, m, &gs101_boot_frame);	/* DPP ohne Init: nicht zurückgesetzt */
+	run_commit(test, m, &gs101_boot_frame);	/* DPP without init: not reset */
 	run_fn(test, m, gs101_decon_start_seq);
 	expect_dump(test, m);
 }
 
-/* erster Schritt mit Bereich/Art/Offset, dessen Maske @mask abdeckt und dort @val setzt */
+/* first step with region/kind/offset whose mask covers @mask and sets @val there */
 static int find_op(const struct gs101_seq_op *ops, int n, u8 rg, u8 kind,
 		   u16 off, u32 mask, u32 val)
 {
@@ -540,14 +540,14 @@ static void gs101_test_decon_order(struct kunit *test)
 	int i;
 
 	KUNIT_EXPECT_GE(test, i_path, 0);
-	KUNIT_EXPECT_GT(test, i_dsc, i_path);	/* DSC-Encoder nach dem Datenpfad */
-	KUNIT_EXPECT_GT(test, i_of, i_dsc);	/* FIFO-Größen aus der DSC-Rechnung */
+	KUNIT_EXPECT_GT(test, i_dsc, i_path);	/* DSC encoder after the data path */
+	KUNIT_EXPECT_GT(test, i_of, i_dsc);	/* FIFO sizes from the DSC calculation */
 	KUNIT_EXPECT_GE(test, i_win, 0);
-	KUNIT_EXPECT_GT(test, i_ef, i_win);	/* Fenster aus vor dem Stopp */
+	KUNIT_EXPECT_GT(test, i_ef, i_win);	/* windows off before the stop */
 	KUNIT_EXPECT_GE(test, i_en, 0);
-	KUNIT_EXPECT_GT(test, i_shd, i_en);	/* EN vor dem Shadow-Update */
+	KUNIT_EXPECT_GT(test, i_shd, i_en);	/* EN before the shadow update */
 	KUNIT_EXPECT_EQ(test, start[nst - 1].kind, GS101_OP_POLL);
-	/* die Init startet nichts: DECON_EN wird nie gesetzt */
+	/* the init starts nothing: DECON_EN is never set */
 	for (i = 0; i < ni; i++)
 		KUNIT_EXPECT_FALSE_MSG(test, init[i].region == GS101_RG_DECON &&
 				       init[i].off == DECON_GLOBAL_CON &&
@@ -555,7 +555,7 @@ static void gs101_test_decon_order(struct kunit *test)
 				       "Schritt %d setzt DECON_EN", i);
 }
 
-/* DECON-Abläufe berühren den DPP nicht und umgekehrt (getrennte Kontexte) */
+/* DECON sequences do not touch the DPP and vice versa (separate contexts) */
 static void gs101_test_decon_regions(struct kunit *test)
 {
 	static const gs101_build_t decon[] = {
@@ -585,7 +585,7 @@ static void gs101_test_decon_regions(struct kunit *test)
 	}
 }
 
-/* Commit-Werte für einen gepolsterten XRGB-Puffer (phoc) */
+/* Commit values for a padded XRGB buffer (phoc) */
 static void gs101_test_dpp_commit(struct kunit *test)
 {
 	struct gs101_dmodel *m = model_new(test, false);
@@ -599,7 +599,7 @@ static void gs101_test_dpp_commit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, *reg(m, GS101_RG_DMA, RDMA_SRC_SIZE), 0x09600440U);
 	KUNIT_EXPECT_EQ(test, *reg(m, GS101_RG_DMA, RDMA_IMG_SIZE), 0x09600438U);
 	KUNIT_EXPECT_EQ(test, *reg(m, GS101_RG_DPP, DPP_COM_IMG_SIZE), 0x09600438U);
-	/* Format 4, Alpha und IC_MAX bleiben (Dump A unter r22: 0xFF400400) */
+	/* format 4, alpha and IC_MAX stay (dump A under r22: 0xFF400400) */
 	KUNIT_EXPECT_EQ(test, *reg(m, GS101_RG_DMA, RDMA_IN_CTRL_0), 0xFF400400U);
 	KUNIT_EXPECT_EQ(test, *reg(m, GS101_RG_DMA, RDMA_BASEADDR_Y8), 0xF1500000U);
 	KUNIT_EXPECT_EQ(test, *reg(m, GS101_RG_DPP, DPP_COM_IO_CON), 0U);
@@ -607,7 +607,7 @@ static void gs101_test_dpp_commit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_dpp_commit_seq(&f, ops, ARRAY_SIZE(ops)), -EINVAL);
 }
 
-/* zu kleiner Puffer: Fehler statt Überlauf */
+/* buffer too small: error instead of overflow */
 static void gs101_test_decon_overflow(struct kunit *test)
 {
 	struct gs101_seq_op ops[4];
@@ -621,11 +621,11 @@ static void gs101_test_decon_overflow(struct kunit *test)
 }
 
 /*
- * Phase 5d.2: CMU_DISP und SYSREG_DISP nach dem Aus der Domäne DISP. Reset-
- * Werte aus Vorab-Test 3 (docs/phase5/2026-10-13-vorab-5d2/pd-test-r27.txt),
- * Sollwerte aus Vorab-Lesetest 1 (reg-probe-1-cmu-disp-s2mpu0.log). Im
- * Vergiftungslauf stehen überall 0xDEADBEEF: Der Ablauf muss jedes
- * Register selbst schreiben, auch die, die das Aus behält.
+ * Phase 5d.2: CMU_DISP and SYSREG_DISP after power-off of domain DISP. Reset
+ * values from pre-test 3 (docs/phase5/2026-10-13-vorab-5d2/pd-test-r27.txt),
+ * target values from pre-read test 1 (reg-probe-1-cmu-disp-s2mpu0.log). In
+ * the poisoning run 0xDEADBEEF is everywhere: the sequence must write every
+ * register itself, including those that the power-off keeps.
  */
 static void gs101_test_disp_restore(struct kunit *test)
 {
@@ -662,7 +662,7 @@ static void gs101_test_disp_restore(struct kunit *test)
 		if (ops[i].off == CMU_DISP_CONTROLLER_OPTION)
 			pos_opt = i;
 	}
-	/* wie Android disp_save: erst Teiler und Mux, zuletzt die Auto-Gating-Option */
+	/* like Android disp_save: dividers and muxes first, the auto-gating option last */
 	KUNIT_EXPECT_GE(test, pos_mux, 0);
 	KUNIT_EXPECT_GT(test, pos_opt, pos_mux);
 

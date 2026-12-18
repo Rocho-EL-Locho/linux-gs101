@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * KUnit-Tests der DSIM/D-PHY-Abläufe (gs101_dsim_seq.c). Die Abläufe laufen
- * gegen ein einfaches Registermodell (PLL-Lock, Lane-Bereit, Stop-Zustand
- * der Taktlane und Software-Reset mit den gemessenen Reset-Werten
- * nachgebildet). Danach muss jedes Konfigurationsregister dem
- * Bootloader-Dump entsprechen (Pixel6-Repo,
- * docs/phase5/2026-10-13-regdump-2.txt, Spec 5b Abschnitt 3).
+ * KUnit tests of the DSIM/D-PHY sequences (gs101_dsim_seq.c). The sequences run
+ * against a simple register model (PLL lock, lane ready, stop state of the
+ * clock lane and software reset with the measured reset values
+ * emulated). Afterwards every configuration register must match the
+ * bootloader dump (Pixel6 repo,
+ * docs/phase5/2026-10-13-regdump-2.txt, spec 5b section 3).
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <kunit/test.h>
 #include <linux/errno.h>
@@ -28,9 +28,9 @@ struct gs101_model {
 };
 
 /*
- * DSIM nach Software-Reset, gemessen (Pixel6-Repo,
- * docs/phase5/2026-10-13-dsim-regs-r20-aus.txt; Review 5b: nicht 0).
- * Ohne Statusregister (DPHY_STATUS, INTSRC, FIFOCTRL); nicht genannte = 0.
+ * DSIM after software reset, measured (Pixel6 repo,
+ * docs/phase5/2026-10-13-dsim-regs-r20-aus.txt; review 5b: not 0).
+ * Without status registers (DPHY_STATUS, INTSRC, FIFOCTRL); unnamed ones = 0.
  */
 static const struct { u16 off; u32 val; } gs101_dsim_reset[] = {
 	{ 0x000, 0x02060000 },	/* VERSION */
@@ -62,7 +62,7 @@ static void model_dsim_reset(struct gs101_model *m)
 		dsim[gs101_dsim_reset[i].off / 4] = gs101_dsim_reset[i].val;
 }
 
-/* Lane meldet „bereit“, wenn sie an ist und die PLL läuft */
+/* A lane reports "ready" when it is on and the PLL is running */
 static void model_ready(u32 *gnr, bool pll)
 {
 	if ((*gnr & GNR_CON0_PHY_ENABLE) && pll)
@@ -71,7 +71,7 @@ static void model_ready(u32 *gnr, bool pll)
 		*gnr &= ~GNR_CON0_PHY_READY;
 }
 
-/* Hardware-Antworten, auf die die Abläufe warten */
+/* Hardware responses the sequences wait for */
 static void model_hw(struct gs101_model *m)
 {
 	u32 *dsim = m->rg[GS101_RG_DSIM], *dphy = m->rg[GS101_RG_DPHY];
@@ -92,9 +92,9 @@ static void model_hw(struct gs101_model *m)
 	else
 		dsim[DSIM_DPHY_STATUS / 4] |= DPHY_STATUS_STOPSTATE_CLK;
 	/*
-	 * Hibernation: Mit Austrittsanforderung verlassen die Lanes den ULPS,
-	 * mit ULPS-Anforderung bei laufender PHY betreten sie ihn; danach
-	 * bleiben sie darin, bis sie verlassen oder abgeschaltet werden.
+	 * Hibernation: with an exit request the lanes leave ULPS,
+	 * with a ULPS request while the PHY runs they enter it; afterwards
+	 * they stay there until they leave it or are switched off.
 	 */
 	if (!(dphy[DPHY_MC_GNR_CON0 / 4] & GNR_CON0_PHY_READY) ||
 	    (dsim[DSIM_ESCMODE / 4] & (ESCMODE_TX_ULPS_CLK_EXIT | ESCMODE_TX_ULPS_DATA_EXIT)))
@@ -138,7 +138,7 @@ static void model_run(struct kunit *test, struct gs101_model *m,
 		default:
 			KUNIT_FAIL(test, "Schritt %d: unbekannte Art %u", i, op->kind);
 		}
-		/* Software-Reset: DSIM-Register auf die gemessenen Reset-Werte */
+		/* Software reset: DSIM registers to the measured reset values */
 		if (op->region == GS101_RG_DSIM && op->off == DSIM_SWRST &&
 		    op->kind == GS101_OP_WRITE && (op->val & SWRST_RESET))
 			model_dsim_reset(m);
@@ -208,13 +208,13 @@ static const struct { u16 off; u32 val; } gs101_dump_md[] = {
 	{ 0x340, 0x000001A9 },
 };
 
-/* CAL-Werte für 90 Hz (Plan 5e.1, Abschnitt 1.4), von Hand nachgerechnet */
+/* CAL values for 90 Hz (plan 5e.1, section 1.4), recomputed by hand */
 #define TEST_UNDERRUN_90	0x00000F6EU
 #define TEST_TE_CTRL1_90	0x1CDC216BU
 
 /*
- * @fps 60: jedes Register wie im Bootloader-Dump. @fps 90: ebenso, nur
- * UNDERRUN_CTRL und CMD_TE_CTRL1 tragen die 90-Hz-Werte.
+ * @fps 60: every register as in the bootloader dump. @fps 90: likewise, only
+ * UNDERRUN_CTRL and CMD_TE_CTRL1 carry the 90 Hz values.
  */
 static void expect_dump_fps(struct kunit *test, const struct gs101_model *m, u32 fps)
 {
@@ -274,7 +274,7 @@ static int seq_build(struct kunit *test, bool init, bool sysreg,
 	return seq_build_fps(test, init, sysreg, 60, ops);
 }
 
-/* erster Schritt mit Bereich/Art/Offset, dessen Maske @mask abdeckt und unter @mask @val schreibt bzw. erwartet */
+/* first step with region/kind/offset whose mask covers @mask and writes or expects @val under @mask */
 static int find_op(const struct gs101_seq_op *ops, int n, u8 rg, u8 kind,
 		   u16 off, u32 mask, u32 val)
 {
@@ -290,10 +290,10 @@ static int find_op(const struct gs101_seq_op *ops, int n, u8 rg, u8 kind,
 
 static void gs101_test_esc(struct kunit *test)
 {
-	/* Wort-Takt 70 MHz: Teiler 3 ergäbe 23 MHz > 20 → 4 (17,5 MHz) */
+	/* word clock 70 MHz: divider 3 would give 23 MHz > 20 → 4 (17.5 MHz) */
 	KUNIT_EXPECT_EQ(test, gs101_dsim_esc_div(1120, 20), 4U);
 	KUNIT_EXPECT_EQ(test, gs101_dsim_esc_div(1120, 0), 0U);
-	/* Wort-Takt unter dem Wunsch: Teiler 1 statt Division durch 0 */
+	/* word clock below the requested rate: divider 1 instead of division by 0 */
 	KUNIT_EXPECT_EQ(test, gs101_dsim_esc_div(160, 20), 1U);
 	KUNIT_EXPECT_EQ(test, gs101_dphy_b_dphyctl(17), 0x1A9);	/* Dump MC_TIME_CON4 */
 	KUNIT_EXPECT_EQ(test, gs101_dphy_b_dphyctl(7), 0x0AF);
@@ -316,11 +316,11 @@ static void gs101_test_dphy_timing(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t.hs_trail, 57);
 	KUNIT_EXPECT_EQ(test, t.lpx, 33);
 	KUNIT_EXPECT_EQ(test, t.hs_exit, 6);
-	/* nur die eine benutzte Zeile ist hinterlegt */
+	/* only the one row in use is stored */
 	KUNIT_EXPECT_EQ(test, gs101_dphy_timing(1100, &t), -EINVAL);
 }
 
-/* Init ohne SYSREG vom Reset-Zustand: jedes Register wie im Dump */
+/* Init without SYSREG from reset state: every register as in the dump */
 static void gs101_test_init_dump(struct kunit *test)
 {
 	struct gs101_model *m = model_new(test);
@@ -334,7 +334,7 @@ static void gs101_test_init_dump(struct kunit *test)
 	expect_dump(test, m);
 }
 
-/* mit SYSREG: Reset vor „PLL an“ gesetzt, erst nach „Lanes bereit“ gelöst */
+/* with SYSREG: reset set before "PLL on", released only after "lanes ready" */
 static void gs101_test_init_sysreg(struct kunit *test)
 {
 	struct gs101_model *m = model_new(test);
@@ -388,12 +388,12 @@ static void gs101_test_init_order(struct kunit *test)
 	KUNIT_EXPECT_GE(test, i_shadow, 0);
 	KUNIT_EXPECT_GE(test, i_te, 0);
 	KUNIT_EXPECT_GT(test, i_en, i_m);	/* PMS vor PLL an */
-	KUNIT_EXPECT_GT(test, i_word, i_ready);	/* Wort-Takt erst mit bereiten Lanes */
-	KUNIT_EXPECT_GT(test, i_cfg, i_shadow);	/* Command-Mode/DSC nur mit Shadow */
-	KUNIT_EXPECT_GT(test, i_hs, i_te);	/* HS-Takt erst nach der Konfiguration */
+	KUNIT_EXPECT_GT(test, i_word, i_ready);	/* word clock only with ready lanes */
+	KUNIT_EXPECT_GT(test, i_cfg, i_shadow);	/* command mode/DSC only with shadow */
+	KUNIT_EXPECT_GT(test, i_hs, i_te);	/* HS clock only after the configuration */
 }
 
-/* Stopp nach Init (mit SYSREG): PLL, Lanes aus, Software-Reset zuletzt */
+/* Stop after init (with SYSREG): PLL, lanes off, software reset last */
 static void gs101_test_stop(struct kunit *test)
 {
 	struct gs101_model *m = model_new(test);
@@ -411,14 +411,14 @@ static void gs101_test_stop(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dphy[DPHY_MC_GNR_CON0 / 4], 0U);
 	for (l = 0; l < DPHY_LANES; l++)
 		KUNIT_EXPECT_EQ(test, dphy[DPHY_MD_GNR_CON0(l) / 4], 0U);
-	/* nach SWRST: Reset-Wert wie am Gerät gemessen (dsim-regs-r20-aus.txt) */
+	/* after SWRST: reset value as measured on the device (dsim-regs-r20-aus.txt) */
 	KUNIT_EXPECT_EQ(test, m->rg[GS101_RG_DSIM][DSIM_CLK_CTRL / 4], 0x000200FFU);
 	KUNIT_EXPECT_EQ(test, m->rg[GS101_RG_DSIM][DSIM_CONFIG / 4], 0x04807D00U);
 	KUNIT_EXPECT_EQ(test, stop[ns - 1].kind, GS101_OP_POLL);
 	KUNIT_EXPECT_EQ(test, stop[ns - 1].off, DSIM_SWRST);
 	KUNIT_EXPECT_EQ(test, m->rg[GS101_RG_SYSREG][SYSREG_DISP_MIPI_PHY_CON / 4] &
 			MIPI_PHY_CON_M_RESETN_M0, 0U);
-	/* dsim_reg_stop(): HS aus → Stop-Zustand → OSC → Lanes aus → PLL aus */
+	/* dsim_reg_stop(): HS off → stop state → OSC → lanes off → PLL off */
 	i_stop = find_op(stop, ns, GS101_RG_DSIM, GS101_OP_POLL, DSIM_DPHY_STATUS,
 			 DPHY_STATUS_STOPSTATE_CLK, DPHY_STATUS_STOPSTATE_CLK);
 	i_osc = find_op(stop, ns, GS101_RG_DSIM, GS101_OP_RMW, DSIM_CLK_CTRL,
@@ -433,7 +433,7 @@ static void gs101_test_stop(struct kunit *test)
 	KUNIT_EXPECT_GT(test, i_pll, i_lane);
 }
 
-/* zweites Einschalten: Init aus dem gestoppten Zustand ergibt wieder den Dump */
+/* second power-on: init from the stopped state yields the dump again */
 static void gs101_test_reinit(struct kunit *test)
 {
 	struct gs101_model *m = model_new(test);
@@ -447,7 +447,7 @@ static void gs101_test_reinit(struct kunit *test)
 	expect_dump(test, m);
 }
 
-/* Hibernation-Abläufe bauen */
+/* build the hibernation sequences */
 static int ulps_build_fps(struct kunit *test, bool enter, bool sysreg, u32 fps,
 			  struct gs101_seq_op **ops)
 {
@@ -467,9 +467,9 @@ static int ulps_build(struct kunit *test, bool enter, bool sysreg, struct gs101_
 }
 
 /*
- * ULPS-Eintritt nach Init (mit SYSREG) wie dsim_reg_stop_and_enter_ulps():
- * HS aus → Stop-Zustand → ULPS anfordern → ULPS erreicht → Anforderung weg →
- * OSC → Lanes aus → PLL aus → Reset; kein SYSREG, Escape-Takt der Lanes bleibt.
+ * ULPS entry after init (with SYSREG) like dsim_reg_stop_and_enter_ulps():
+ * HS off → stop state → request ULPS → ULPS reached → request gone →
+ * OSC → lanes off → PLL off → reset; no SYSREG, escape clock of the lanes stays.
  */
 static void gs101_test_ulps_enter(struct kunit *test)
 {
@@ -522,9 +522,9 @@ static void gs101_test_ulps_enter(struct kunit *test)
 }
 
 /*
- * ULPS-Austritt aus dem ULPS-Eintritt (mit und ohne SYSREG): danach jedes
- * Register wie im Bootloader-Dump (= wie nach der Init), ULPS-Bits weg,
- * HS-Takt erst nach dem Verlassen und den 100 µs.
+ * ULPS exit from the ULPS entry (with and without SYSREG): afterwards every
+ * register as in the bootloader dump (= as after init), ULPS bits gone,
+ * HS clock only after the exit and the 100 µs.
  */
 static void gs101_test_ulps_exit(struct kunit *test)
 {
@@ -567,7 +567,7 @@ static void gs101_test_ulps_exit(struct kunit *test)
 	}
 }
 
-/* Die bisherige Init ist durch die Aufteilung unverändert: Init = Austritt ohne ULPS-Schritte */
+/* The previous init is unchanged by the split: init = exit without ULPS steps */
 static void gs101_test_ulps_exit_is_init(struct kunit *test)
 {
 	struct gs101_seq_op *init, *exit;
@@ -592,7 +592,7 @@ static void gs101_test_ulps_exit_is_init(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, j, ni);
 }
 
-/* zu kleiner Puffer: Fehler statt Überlauf */
+/* buffer too small: error instead of overflow */
 static void gs101_test_overflow(struct kunit *test)
 {
 	struct gs101_seq_op ops[11];
@@ -607,14 +607,14 @@ static void gs101_test_overflow(struct kunit *test)
 }
 
 /*
- * 5e.1: Formeln der CAL je Bildrate (dsim_reg_get_cmd_timer,
- * dsim_calc_underrun) gegen die von Hand gerechneten Werte des Plans.
+ * 5e.1: CAL formulas per frame rate (dsim_reg_get_cmd_timer,
+ * dsim_calc_underrun) against the values of the plan computed by hand.
  */
 static void gs101_test_rate_formulas(struct kunit *test)
 {
 	u32 te60 = gs101_dsim_te_ctrl1(GS101_DSI_HS_MBPS, 60);
 	u32 te90 = gs101_dsim_te_ctrl1(GS101_DSI_HS_MBPS, 90);
-	/* Einheit 100 Worttakte: µs = Zähler × 100 × 16 / HS-Takt in Mbit/s */
+	/* unit 100 word clocks: µs = counter × 100 × 16 / HS clock in Mbit/s */
 	u32 schutz60 = (te60 >> 16) * 1600 / GS101_DSI_HS_MBPS;
 	u32 schutz90 = (te90 >> 16) * 1600 / GS101_DSI_HS_MBPS;
 	u32 tout90 = (te90 & 0xffff) * 1600 / GS101_DSI_HS_MBPS;
@@ -624,23 +624,23 @@ static void gs101_test_rate_formulas(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_dsim_underrun(GS101_DSI_HS_MBPS, 60), 0x1E79U);
 	KUNIT_EXPECT_EQ(test, gs101_dsim_underrun(GS101_DSI_HS_MBPS, 90), TEST_UNDERRUN_90);
 
-	/* TE-Schutz 95 % der Periode: 15,8 ms bei 60 Hz, 10,6 ms bei 90 Hz */
+	/* TE guard 95 % of the period: 15.8 ms at 60 Hz, 10.6 ms at 90 Hz */
 	KUNIT_EXPECT_EQ(test, schutz60, 15832U);
 	KUNIT_EXPECT_EQ(test, schutz90, 10554U);
-	/* der Kern des Plans: der 60-Hz-Schutz verdeckt das nächste TE eines 90-Hz-Panels */
+	/* the core of the plan: the 60 Hz guard hides the next TE of a 90 Hz panel */
 	KUNIT_EXPECT_GT(test, schutz60, 1000000U / 90);
-	/* der 90-Hz-Schutz endet vor dem nächsten TE, das Timeout liegt dahinter */
+	/* the 90 Hz guard ends before the next TE, the timeout lies after it */
 	KUNIT_EXPECT_LT(test, schutz90, 1000000U / 90);
 	KUNIT_EXPECT_GT(test, tout90, 1000000U / 90);
 
-	/* Grenzfälle: keine Division durch 0; bei 240 Hz passt das Bild nicht in die Periode */
+	/* Edge cases: no division by 0; at 240 Hz the frame does not fit into the period */
 	KUNIT_EXPECT_EQ(test, gs101_dsim_te_ctrl1(GS101_DSI_HS_MBPS, 0), 0U);
 	KUNIT_EXPECT_EQ(test, gs101_dsim_underrun(GS101_DSI_HS_MBPS, 0), 0U);
 	KUNIT_EXPECT_EQ(test, gs101_dsim_underrun(0, 60), 0U);
 	KUNIT_EXPECT_EQ(test, gs101_dsim_underrun(GS101_DSI_HS_MBPS, 240), 0U);
 }
 
-/* Registerwerte je Bildrate: 60 Hz Bootloader (wie seit 5b), 90 Hz CAL, sonst Fehler */
+/* Register values per frame rate: 60 Hz bootloader (as since 5b), 90 Hz CAL, else error */
 static void gs101_test_rate_regs(struct kunit *test)
 {
 	struct gs101_dsim_rate r;
@@ -670,9 +670,9 @@ static void gs101_test_rate_regs(struct kunit *test)
 }
 
 /*
- * 90-Hz-Folgen: Init und ULPS-Austritt (Hibernation) schreiben die
- * 90-Hz-Werte, alles andere wie im Dump; gegenüber 60 Hz ändern sich genau
- * die zwei Schreibschritte UNDERRUN_CTRL und CMD_TE_CTRL1.
+ * 90 Hz sequences: init and ULPS exit (hibernation) write the
+ * 90 Hz values, everything else as in the dump; compared with 60 Hz exactly
+ * the two write steps UNDERRUN_CTRL and CMD_TE_CTRL1 change.
  */
 static void gs101_test_rate_seqs(struct kunit *test)
 {
@@ -691,11 +691,11 @@ static void gs101_test_rate_seqs(struct kunit *test)
 		/* Init bei 90 Hz */
 		model_run(test, m, i90, n90);
 		expect_dump_fps(test, m, 90);
-		/* Hibernation: Eintritt, Austritt bei 90 Hz – die Werte bleiben 90 Hz */
+		/* Hibernation: entry, exit at 90 Hz - the values stay 90 Hz */
 		model_run(test, m, enter, nen);
 		model_run(test, m, x90, nx90);
 		expect_dump_fps(test, m, 90);
-		/* zurück auf 60 Hz über den Austritt: wieder der Dump */
+		/* back to 60 Hz via the exit: the dump again */
 		model_run(test, m, enter, nen);
 		model_run(test, m, x60, nx60);
 		expect_dump_fps(test, m, 60);

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Abläufe für DECON0 und DPP L0 (gs101_decon_seq.h). Werte und Reihenfolge
- * nach der Android-CAL; wo der Bootloader von ihr abweicht, gilt sein Wert
- * (Spec 5c, Abschnitt 3.2/3.3; Dump docs/phase5/2026-10-13-regdump-2.txt).
- * Register, die ein Software-Reset löscht (Spec 5c 3.1), werden ganz
- * geschrieben, nicht per RMW – so hängt nichts an Reset-Werten.
+ * Sequences for DECON0 and DPP L0 (gs101_decon_seq.h). Values and order
+ * after the Android CAL; where the bootloader deviates from it, its value
+ * applies (spec 5c, section 3.2/3.3; dump docs/phase5/2026-10-13-regdump-2.txt).
+ * Registers that a software reset clears (spec 5c 3.1) are written in full,
+ * not via RMW - so nothing depends on reset values.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <linux/bits.h>
 #include <linux/errno.h>
@@ -25,32 +25,32 @@
 #define GS101_SRAM_PRI_0	0x00001111	/* CAL 0x11111111 (alle 13 SRAMs) */
 #define GS101_SRAM_PRI_1	0x00000000	/* CAL 0x00011111 */
 #define GS101_SRAM_SEC_0	0x00001111	/* = CAL */
-#define GS101_TRIG_CON_IDLE	0x00003070	/* HW-Trigger von DDI0, maskiert; Bits 5/6/12/13 wie gemessen */
-#define GS101_DSC_CONTROL_0	0x0000000E	/* nur Bootloader (CAL schreibt nie; Reset 0) */
+#define GS101_TRIG_CON_IDLE	0x00003070	/* HW trigger from DDI0, masked; bits 5/6/12/13 as measured */
+#define GS101_DSC_CONTROL_0	0x0000000E	/* bootloader only (CAL never writes; reset 0) */
 #define GS101_DSC_CONTROL_1	0x00000222	/* Swap, Slice-Wechsel, Flatness 2 */
 #define GS101_DSC_CONTROL_3	0x000030B4	/* Rest 3, 180 Gruppen je Zeile */
 #define GS101_WIN_FUNC_COPY	0x00000102	/* PD_FUNC_COPY; CAL USER_DEFINED 0x00FF0D02 */
 #define GS101_RDMA_IN_CTRL_0	0xFF400000	/* Alpha 0xFF, IC_MAX 0x40 */
 #define GS101_RDMA_MO		0x40000000	/* ASSIGNED_MO 0x40 */
 #define GS101_RDMA_QOS_LUT	0x44444444
-/* rcv_num 630000 (DISP-Takt des Bootloaders; die CAL nimmt den Laufzeit-Takt) */
+/* rcv_num 630000 (bootloader DISP clock; the CAL uses the runtime clock) */
 #define GS101_RDMA_RECOVERY	0x001339E0	/* NUM 630000, EN 0 */
 #define GS101_RDMA_DEADLOCK	0x03D487A1	/* NUM 630000 × 51, EN 1 */
 
 #define GS101_DECON_INT_EN	(INT_EN_FRAME_DONE | INT_EN_FRAME_START | \
-				 INT_EN_EXTRA | INT_EN_MASTER)	/* CAL ohne DQE */
+				 INT_EN_EXTRA | INT_EN_MASTER)	/* CAL without DQE */
 #define GS101_INT_EXTRA		(INT_EXTRA_RESOURCE_CONFLICT | INT_EXTRA_TIME_OUT)
 #define GS101_INT_PEND_ALL	(INT_PEND_DQE_DIMMING_END | INT_PEND_DQE_DIMMING_START | \
 				 INT_PEND_FRAME_DONE | INT_PEND_FRAME_START)
-/* je Commit gesetzte Felder in RDMA_IN_CTRL_0: Format, keine Drehung/Kompression/Blöcke */
+/* fields set per commit in RDMA_IN_CTRL_0: format, no rotation/compression/blocks */
 #define GS101_IN_CTRL_COMMIT	(IDMA_IMG_FORMAT_MASK | IDMA_SBWC_LOSSY | IDMA_ROT_MASK | \
 				 IDMA_CSET_EN | IDMA_SBWC_EN | IDMA_AFBC_EN | IDMA_BLOCK_EN)
 
 /* PPS je Encoder (dsc_calc_pps_info, cfg = NULL): PPS00–35 … */
 static const struct { u8 byte; u32 val; } gs101_dsc_pps_lo[] = {
 	{  0, 0x11000089 },	/* DSC 1.1, 8 bpc, Zeilenpuffer 9 Bit */
-	{  4, 0x30800960 },	/* comp_cfg 0x30, 8 bpp, Höhe 2400 */
-	{  8, 0x021C0030 },	/* Breite 540, Slice-Höhe 48 */
+	{  4, 0x30800960 },	/* comp_cfg 0x30, 8 bpp, height 2400 */
+	{  8, 0x021C0030 },	/* width 540, slice height 48 */
 	{ 12, 0x021C021C },	/* Slice-Breite 540, Chunk 540 */
 	{ 16, 0x020001B4 },	/* Bootloader: initial_dec_delay 436; CAL und Panel 0x0200020E */
 	{ 20, 0x002004A6 },	/* Skalierung 0x20, Inkrement 1190 */
@@ -59,14 +59,14 @@ static const struct { u8 byte; u32 val; } gs101_dsc_pps_lo[] = {
 	{ 32, 0x180010F0 },	/* initial_offset 0x1800, final_offset 4336 */
 };
 
-/* … und PPS76–87 (is_scrv4 = 0); PPS36–75 überleben den Reset (Spec 3.4) */
+/* ... and PPS76-87 (is_scrv4 = 0); PPS36-75 survive the reset (spec 3.4) */
 static const struct { u8 byte; u32 val; } gs101_dsc_pps_hi[] = {
 	{ 76, 0x1AB62AF6 },
 	{ 80, 0x2B342B74 },
 	{ 84, 0x3B746BF4 },
 };
 
-/* dsc_reg_config_control() + dsc_reg_set_pps() für Encoder @i */
+/* dsc_reg_config_control() + dsc_reg_set_pps() for encoder @i */
 static void seq_dsc(struct gs101_seq *s, unsigned int i)
 {
 	u16 b = DSC_OFFSET(i);
@@ -86,10 +86,10 @@ static void seq_dsc(struct gs101_seq *s, unsigned int i)
 }
 
 /*
- * decon_reg_init() für DSI0 im Command-Mode mit DSC, dazu Fenster 5 wie
- * decon_reg_set_window_control() und 8 bpc ohne Dither wie
- * decon_reg_set_bpc_and_dither_path(). DECON_EN bleibt 0: Gestartet wird
- * erst im Commit (gs101_decon_start_seq), nach der Ebene.
+ * decon_reg_init() for DSI0 in command mode with DSC, plus window 5 like
+ * decon_reg_set_window_control() and 8 bpc without dither like
+ * decon_reg_set_bpc_and_dither_path(). DECON_EN stays 0: started only
+ * in the commit (gs101_decon_start_seq), after the plane.
  */
 int gs101_decon_init_seq(struct gs101_seq_op *ops, size_t max)
 {
@@ -106,7 +106,7 @@ int gs101_decon_init_seq(struct gs101_seq_op *ops, size_t max)
 		GLOBAL_CON_OPERATION_MODE_CMD);
 	seq_w(&s, GS101_RG_DECON, DECON_BLD_BG_IMG_SIZE_PRI,
 	      GS101_SIZE(GS101_MODE_W, GS101_MODE_H));
-	/* decon_reg_set_urgent(): der Bootloader lässt Urgent und DTA aus */
+	/* decon_reg_set_urgent(): the bootloader leaves urgent and DTA off */
 	seq_w(&s, GS101_RG_DECON, DECON_OF_URGENT_EN, 0);
 	seq_w(&s, GS101_RG_DECON, DECON_OF_RD_URGENT_0, 0);
 	seq_w(&s, GS101_RG_DECON, DECON_OF_RD_URGENT_1, 0);
@@ -129,7 +129,7 @@ int gs101_decon_init_seq(struct gs101_seq_op *ops, size_t max)
 	seq_rmw(&s, GS101_RG_DECON, DECON_GLOBAL_CON, GLOBAL_CON_DECON_EN_F, 0);
 	seq_w(&s, GS101_RG_DECON, DECON_INT_PEND, GS101_INT_PEND_ALL);
 	seq_w(&s, GS101_RG_DECON, DECON_INT_PEND_EXTRA, GS101_INT_EXTRA);
-	/* Fenster 5 → Kanal 0 (DPP L0), Vollbild, „Kopieren“; die übrigen aus */
+	/* Window 5 → channel 0 (DPP L0), full screen, "copy"; the others off */
 	seq_w(&s, GS101_RG_WIN, w5 + WIN_FUNC_CON_0, GS101_WIN_FUNC_COPY);
 	seq_w(&s, GS101_RG_WIN, w5 + WIN_FUNC_CON_1, 0);
 	seq_w(&s, GS101_RG_WIN, w5 + WIN_START_POSITION, 0);
@@ -144,7 +144,7 @@ int gs101_decon_init_seq(struct gs101_seq_op *ops, size_t max)
 	return seq_end(&s);
 }
 
-/* decon_reg_set_interrupts(…, 1) ohne DQE: anhängige löschen, IRQs an */
+/* decon_reg_set_interrupts(…, 1) without DQE: clear pending, IRQs on */
 int gs101_decon_irq_seq(struct gs101_seq_op *ops, size_t max)
 {
 	struct gs101_seq s = { .ops = ops, .max = max };
@@ -157,10 +157,10 @@ int gs101_decon_irq_seq(struct gs101_seq_op *ops, size_t max)
 }
 
 /*
- * decon_reg_start() ohne das Entmaskieren (macht gs101_decon.c unter der
- * Sperre): DECON_EN|EN_F, Shadow-Update für DECON, DSC und Fenster 5,
- * dann wartet er auf RUN_STATUS – ohne TE sofort. Im laufenden Betrieb
- * ohne Wirkung.
+ * decon_reg_start() without the unmasking (gs101_decon.c does that under
+ * the lock): DECON_EN|EN_F, shadow update for DECON, DSC and window 5,
+ * then it waits for RUN_STATUS - immediately without TE. No effect while
+ * already running.
  */
 int gs101_decon_start_seq(struct gs101_seq_op *ops, size_t max)
 {
@@ -175,9 +175,9 @@ int gs101_decon_start_seq(struct gs101_seq_op *ops, size_t max)
 }
 
 /*
- * decon_reg_stop_perframe_dsi() bzw. mit @instant decon_reg_stop_inst_dsi().
- * Davor wie _decon_reinit_locked() alle Fenster aus und wie
- * decon_reg_set_interrupts(…, 0) die IRQs aus.
+ * decon_reg_stop_perframe_dsi() or with @instant decon_reg_stop_inst_dsi().
+ * Before that, like _decon_reinit_locked(), all windows off and, like
+ * decon_reg_set_interrupts(…, 0), the IRQs off.
  */
 int gs101_decon_stop_seq(bool instant, struct gs101_seq_op *ops, size_t max)
 {
@@ -203,9 +203,9 @@ int gs101_decon_stop_seq(bool instant, struct gs101_seq_op *ops, size_t max)
 }
 
 /*
- * decon_reg_reset() und – anders als Android – beide DSC-Encoder. Die CAL
- * setzt DSC_SW_RESET nie (dsc_reg_swreset schreibt 0); gemessen wirkt das
- * Bit sofort und löscht sich selbst.
+ * decon_reg_reset() and - unlike Android - both DSC encoders. The CAL
+ * never sets DSC_SW_RESET (dsc_reg_swreset writes 0); as measured, the
+ * bit takes effect immediately and clears itself.
  */
 int gs101_decon_reset_seq(struct gs101_seq_op *ops, size_t max)
 {
@@ -225,10 +225,10 @@ int gs101_decon_reset_seq(struct gs101_seq_op *ops, size_t max)
 }
 
 /*
- * dpp_reg_init() für IDMA + DPP. Die IRQs bleiben aus wie beim Bootloader
- * (Masken 0, IRQ_ENABLE 0): Der Treiber fordert die DMA-/DPP-IRQ nicht an.
- * RECOVERY/DEADLOCK setzt die CAL je Commit aus dem Laufzeit-Takt; hier
- * fest wie im Dump.
+ * dpp_reg_init() for IDMA + DPP. The IRQs stay off as with the bootloader
+ * (masks 0, IRQ_ENABLE 0): the driver does not request the DMA/DPP IRQ.
+ * The CAL sets RECOVERY/DEADLOCK per commit from the runtime clock; here
+ * fixed as in the dump.
  */
 int gs101_dpp_init_seq(struct gs101_seq_op *ops, size_t max)
 {
@@ -248,7 +248,7 @@ int gs101_dpp_init_seq(struct gs101_seq_op *ops, size_t max)
 	return seq_end(&s);
 }
 
-/* dpp_reg_configure_params() für ein RGB-Vollbild ohne Skalierung */
+/* dpp_reg_configure_params() for an RGB full screen without scaling */
 int gs101_dpp_commit_seq(const struct gs101_dpp_frame *f, struct gs101_seq_op *ops,
 			 size_t max)
 {
@@ -266,15 +266,15 @@ int gs101_dpp_commit_seq(const struct gs101_dpp_frame *f, struct gs101_seq_op *o
 		IDMA_IMG_FORMAT(f->dma_fmt));
 	seq_w(&s, GS101_RG_DMA, RDMA_BASEADDR_Y8, f->addr);
 	seq_w(&s, GS101_RG_DMA, RDMA_BASEADDR_C8, 0);
-	/* 8 bpc, Format ARGB8888-Klasse; Alpha je Pixel nur mit Alphakanal */
+	/* 8 bpc, format ARGB8888 class; per-pixel alpha only with alpha channel */
 	seq_w(&s, GS101_RG_DPP, DPP_COM_IO_CON, f->alpha ? DPP_ALPHA_SEL_PIXEL : 0);
 	return seq_end(&s);
 }
 
 /*
- * dpp_reg_deinit(…, reset = true) für IDMA + DPP (Android ruft es nur mit
- * false): IRQ-Status löschen, alles maskieren, dann beide Resets. Beide
- * löschen sich selbst (gemessen).
+ * dpp_reg_deinit(…, reset = true) for IDMA + DPP (Android only calls it with
+ * false): clear IRQ status, mask everything, then both resets. Both
+ * clear themselves (measured).
  */
 int gs101_dpp_stop_seq(struct gs101_seq_op *ops, size_t max)
 {
@@ -292,11 +292,11 @@ int gs101_dpp_stop_seq(struct gs101_seq_op *ops, size_t max)
 }
 
 /*
- * Phase 5d.2: was ein Aus der Domäne DISP verliert, zurückschreiben – in
- * der Reihenfolge von Androids disp_save (flexpmu_cal_local_gs101.h), mit
- * den Bootloader-Werten (Vorab-Lesetest 1). Ganz schreiben, auch die
- * Register, die das Aus behielt (QCH, SYSREG): so hängt nichts an
- * Reset-Werten. Läuft vor dem An der Domäne DPU (genpd PRE_ON).
+ * Phase 5d.2: write back what a power-off of domain DISP loses - in the
+ * order of Android's disp_save (flexpmu_cal_local_gs101.h), with the
+ * bootloader values (pre-read test 1). Write in full, also the registers
+ * that survived the power-off (QCH, SYSREG): so nothing depends on
+ * reset values. Runs before power-on of domain DPU (genpd PRE_ON).
  */
 #define GS101_CMU_DISP_DIV_BUSP		0x00000001	/* Bus/2 */
 #define GS101_CMU_DISP_BUS_USER		0x00000010	/* Bus-Takt statt OSCCLK */

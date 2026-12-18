@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * DSIM0 – MIPI-DSI-Controller des gs101, DSI-Host für das Panel.
- * Befehle gehen wie bei Android im HS-Modus über die SFR-FIFOs
- * (DSIM_PAYLOAD/DSIM_PKTHDR); der DSIM verschachtelt sie selbst mit den
- * Bildübertragungen. Beim Boot wird der Bootloader-Zustand übernommen;
- * ab dem ersten Aus/An stoppt und initialisiert der Treiber DSIM und
- * D-PHY selbst (Phase 5b, Abläufe in gs101_dsim_seq.c). CMU_DISP hat
- * keinen Mainline-Treiber; die Takte bleiben, wie der Bootloader sie
- * gesetzt hat.
+ * DSIM0 - MIPI DSI controller of the gs101, DSI host for the panel.
+ * Commands go, as on Android, in HS mode via the SFR FIFOs
+ * (DSIM_PAYLOAD/DSIM_PKTHDR); the DSIM interleaves them itself with the
+ * frame transfers. At boot the bootloader state is adopted;
+ * from the first off/on on, the driver stops and initializes DSIM and
+ * D-PHY itself (phase 5b, sequences in gs101_dsim_seq.c). CMU_DISP has
+ * no mainline driver; the clocks stay as the bootloader set
+ * them.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <linux/component.h>
 #include <linux/debugfs.h>
@@ -50,14 +50,14 @@
 #include "gs101_hw.h"
 #include "gs101_regs.h"
 
-/* wie Android MIPI_WR_TIMEOUT: reicht, um auf das erste Bild nach TE-an zu warten */
+/* like Android MIPI_WR_TIMEOUT: enough to wait for the first frame after TE-on */
 #define GS101_DSIM_FIFO_TIMEOUT_US	80000
 #define GS101_DSIM_RX_TIMEOUT_US	100000
 
-/* Rettung nach DSI-Hänger (Spec 5b 4.5) */
+/* Recovery after a DSI hang (spec 5b 4.5) */
 #define GS101_DSIM_RECOVER_GAP		(10 * HZ)
 #define GS101_DSIM_RECOVER_STREAK	3
-/* Hibernation Schritt 3: Autosuspend wie Androids dsim_probe (ULPS nach 20 ms ohne Befehl) */
+/* Hibernation step 3: autosuspend like Android's dsim_probe (ULPS after 20 ms without command) */
 #define GS101_DSIM_AUTOSUSPEND_MS	20
 
 static bool lp_cmds;
@@ -69,22 +69,22 @@ module_param_named(dsim_keep, gs101_dsim_keep, bool, 0644);
 MODULE_PARM_DESC(dsim_keep, "DSIM bei Display aus nie stoppen (Verhalten 5a, Notschalter Spec 5b 4.8)");
 
 /*
- * 5e.1, Notschalter: Gesetzt bietet der Connector nur den 60-Hz-Modus
- * (mode_valid des CRTC, gs101_decon.c; wirkt beim nächsten Abfragen der
- * Modi und in jedem Modeset), und debugfs „hz“ lehnt 90 Hz ab. Einen schon
- * laufenden 90-Hz-Modus ändert er nicht.
+ * 5e.1, kill switch: when set, the connector offers only the 60 Hz mode
+ * (mode_valid of the CRTC, gs101_decon.c; takes effect at the next query of
+ * the modes and in every modeset), and debugfs "hz" rejects 90 Hz. It does
+ * not change an already running 90 Hz mode.
  */
 bool gs101_nur_60hz;
 module_param_named(nur_60hz, gs101_nur_60hz, bool, 0644);
 MODULE_PARM_DESC(nur_60hz, "Nur der 60-Hz-Modus: Connector meldet 90 Hz nicht, Umschalten auf 90 Hz gesperrt (Notschalter, Plan 5e.1)");
 
 /*
- * 5e.1 Schritt 5: Leerlauf-Absenkung. Form von Androids panel_idle
- * (exynos_panel: bei stehendem Bild senkt der Kernel die Panel-Rate, der
- * DRM-Modus bleibt, der nächste Commit hebt sie wieder), Zahlen von
- * SurfaceFlinger (ro.surface_flinger.set_idle_timer_ms=1500), weil am
- * S6E3FC3 allein SurfaceFlinger nach dem Leerlauf auf 60 Hz geht und phoc
- * keine solche Regel hat. Namen der Schalter wie Androids sysfs-Knoten.
+ * 5e.1 step 5: idle lowering. Shape from Android's panel_idle
+ * (exynos_panel: with a static frame the kernel lowers the panel rate, the
+ * DRM mode stays, the next commit raises it again), numbers from
+ * SurfaceFlinger (ro.surface_flinger.set_idle_timer_ms=1500), because on the
+ * S6E3FC3 only SurfaceFlinger goes to 60 Hz after idle and phoc
+ * has no such rule. Switch names like Android's sysfs nodes.
  */
 static bool gs101_panel_idle = true;
 module_param_named(panel_idle, gs101_panel_idle, bool, 0644);
@@ -99,9 +99,9 @@ module_param_named(idle_min_dbv, gs101_idle_min_dbv, int, 0644);
 MODULE_PARM_DESC(idle_min_dbv, "Leerlauf-Absenkung nur über dieser Panel-Helligkeit (DBV, Vorgabe 146 = Androids untere Zone 11/255; darunter bleibt es bei 90 Hz)");
 
 /*
- * Deckel für den Energiesparmodus: höchstens 60 Hz, auch wenn die Oberfläche
- * den 90-Hz-Modus eingestellt hat. Wirkt ab dem nächsten Bild; anders als
- * nur_60hz bleibt die Modusliste, wie sie ist.
+ * Cap for the power saving mode: at most 60 Hz, even if the UI has set
+ * the 90 Hz mode. Takes effect from the next frame; unlike
+ * nur_60hz the mode list stays as it is.
  */
 static bool gs101_hoechstens_60hz;
 module_param_named(hoechstens_60hz, gs101_hoechstens_60hz, bool, 0644);
@@ -111,11 +111,11 @@ static bool gs101_video_60hz = true;
 module_param_named(video_60hz, gs101_video_60hz, bool, 0644);
 MODULE_PARM_DESC(video_60hz, "Bei Videos mit höchstens 30 Bildern/s geht das Panel auf 60 Hz wie unter Android (0 = aus)");
 
-/* kürzeste Wartezeit: nicht in das gerade ausgelöste Bild hinein absenken */
+/* shortest delay: do not lower into the frame just triggered */
 #define GS101_IDLE_MIN_MS	100
 
 enum gs101_dsim_state {
-	GS101_DSIM_ADOPTED,	/* Bootloader-Zustand übernommen (Boot) */
+	GS101_DSIM_ADOPTED,	/* bootloader state adopted (boot) */
 	GS101_DSIM_ON,		/* selbst initialisiert */
 	GS101_DSIM_OFF,		/* gestoppt: PLL aus, PHY isoliert */
 	GS101_DSIM_ERROR,	/* Init gescheitert */
@@ -138,79 +138,79 @@ struct gs101_dsim {
 	phys_addr_t regs_phys;
 	phys_addr_t dphy_phys;
 	phys_addr_t bias_phys;
-	struct regmap *pmu;		/* PHY-Isolation über SMC, optional */
+	struct regmap *pmu;		/* PHY isolation via SMC, optional */
 	struct regmap *sysreg;		/* D-PHY-Reset (SYSREG_DISP), optional */
 	struct pinctrl *pins;		/* TE-Pin, optional */
 	struct pinctrl_state *te_on;
 	struct pinctrl_state *te_off;
 	struct gs101_seq_ctx seq;	/* Bereiche DSIM, D-PHY, Bias, SYSREG */
-	struct mutex cmd_lock;		/* SFR-FIFOs, ESCMODE, Zustand, Abläufe */
+	struct mutex cmd_lock;		/* SFR FIFOs, ESCMODE, state, sequences */
 	enum gs101_dsim_state state;
-	int idle_ip;			/* wie Androids exynos_drm_dsim: beschäftigt von Init bis Stopp */
+	int idle_ip;			/* like Android's exynos_drm_dsim: busy from init to stop */
 	bool phy_isolated;		/* PMU-Isolation an: D-PHY nicht lesen */
 	unsigned int inits;
 	unsigned int stops;
 	unsigned int init_errors;
 	struct work_struct recover_work;
 	struct dentry *recover_file;
-	struct gs101_pd pd;		/* Phase 5d.2: Domänen DPU/DISP */
+	struct gs101_pd pd;		/* Phase 5d.2: domains DPU/DISP */
 	struct device_link *dev_link;	/* Hibernation Schritt 4: DSIM → DECON (Runtime-PM) */
-	unsigned long next_recover;	/* jiffies: frühestens wieder retten */
-	unsigned int recover_frames;	/* DECON-Bildende-Zähler bei der letzten Rettung */
+	unsigned long next_recover;	/* jiffies: earliest next recovery */
+	unsigned int recover_frames;	/* DECON frame-done counter at the last recovery */
 	unsigned int recover_streak;	/* Rettungen ohne Bild dazwischen */
 	unsigned int recoveries;
 	/*
-	 * 5e.1: Init und ULPS-Austritt je Bildrate (Index
-	 * gs101_dsim_rate_idx()), gleich lang. Abgespielt wird die Folge der
-	 * DSIM-Rate @hz – bei Display an, bei jedem Hibernation-Austritt, in
-	 * der Rettung.
+	 * 5e.1: init and ULPS exit per frame rate (index
+	 * gs101_dsim_rate_idx()), equally long. The sequence of the
+	 * DSIM rate @hz is replayed - on display on, on every hibernation exit, in
+	 * the recovery.
 	 */
 	struct gs101_seq_op init_ops[GS101_RATES][GS101_SEQ_MAX_OPS];
 	struct gs101_seq_op stop_ops[GS101_SEQ_MAX_OPS];
 	int n_init;
 	int n_stop;
-	/* Hibernation Schritt 2 (Messhilfe): ULPS-Folgen und Ergebnis der letzten Probe */
+	/* Hibernation step 2 (measuring aid): ULPS sequences and result of the last probe */
 	struct gs101_seq_op ulps_in_ops[GS101_SEQ_MAX_OPS];
 	struct gs101_seq_op ulps_out_ops[GS101_RATES][GS101_SEQ_MAX_OPS];
 	int n_ulps_in;
 	int n_ulps_out;
 	/*
-	 * 5e.1 Bildrate (Plan Abschnitt 4.1), unter cmd_lock:
-	 * @hz_soll: eingestellte Bildrate = die des DRM-Modus bzw. die von Hand
-	 *	festgelegte (@hz_fest). Gilt für die nächste volle Init.
-	 * @hz: DSIM-Rate – wofür UNDERRUN_CTRL/CMD_TE_CTRL1 zuletzt geschrieben
-	 *	wurden bzw. die nächste Init/der nächste ULPS-Austritt schreibt.
-	 *	Nie unter der Bildrate des Panels (sonst 45 Bilder/s).
+	 * 5e.1 frame rate (plan section 4.1), under cmd_lock:
+	 * @hz_soll: configured frame rate = that of the DRM mode or the one fixed
+	 *	by hand (@hz_fest). Applies to the next full init.
+	 * @hz: DSIM rate - what UNDERRUN_CTRL/CMD_TE_CTRL1 were last written for
+	 *	or what the next init/the next ULPS exit writes.
+	 *	Never below the panel's frame rate (otherwise 45 frames/s).
 	 */
 	unsigned int hz_soll;
 	unsigned int hz;
-	unsigned int hz_reg_writes;	/* Register im Betrieb umgestellt (sonst nur gemerkt) */
+	unsigned int hz_reg_writes;	/* registers switched during operation (otherwise only remembered) */
 	/*
-	 * Sperre der Bildrate: eine Umschaltung zur Zeit. Der Flush des DECON
-	 * hält sie von der Entscheidung bis nach dem Auslösen des Bildes
-	 * (gs101_dsim_flush_begin/_end), debugfs „hz“ und die
-	 * Leerlauf-Absenkung nehmen sie ebenfalls. Reihenfolge: hz_lock, dann
-	 * die Sperre des Panels, dann cmd_lock. Die Felder darunter stehen
-	 * unter hz_lock; debugfs liest die Zähler ohne Sperre.
+	 * Frame-rate lock: one switch at a time. The DECON flush holds it
+	 * from the decision until after the frame is triggered
+	 * (gs101_dsim_flush_begin/_end), debugfs "hz" and the
+	 * idle lowering take it as well. Order: hz_lock, then
+	 * the panel lock, then cmd_lock. The fields below are
+	 * under hz_lock; debugfs reads the counters without the lock.
 	 */
 	struct mutex hz_lock;
 	unsigned int hz_modus;		/* Bildrate des DRM-Modus (Commit bzw. Einschalten) */
-	unsigned int hz_fest;		/* debugfs „hz“: 60/90 = von Hand, 0 = Modus */
-	unsigned int hz_wechsel;	/* Panel-Befehle zum Umschalten (Modus, debugfs „hz“) */
+	unsigned int hz_fest;		/* debugfs "hz": 60/90 = by hand, 0 = mode */
+	unsigned int hz_wechsel;	/* panel commands for switching (mode, debugfs "hz") */
 	unsigned int hz_fehler;		/* gescheiterte Panel-Befehle (Umschalten und Anheben) */
-	unsigned int modus_nahtlos;	/* Moduswechsel im Flush (ohne Aus/An) */
-	unsigned int modus_voll;	/* Moduswechsel mit voller Init (Aus/An, Einschalten) */
+	unsigned int modus_nahtlos;	/* mode switches in the flush (without off/on) */
+	unsigned int modus_voll;	/* mode switches with full init (off/on, enable) */
 	/* 5e.1 Schritt 5: Leerlauf-Absenkung */
 	struct delayed_work idle_work;
-	unsigned long last_flush;	/* jiffies des letzten ausgelösten Bildes */
+	unsigned long last_flush;	/* jiffies of the last triggered frame */
 	unsigned int idle_ab;		/* Panel auf 60 Hz abgesenkt */
-	unsigned int idle_auf;		/* vor dem nächsten Bild wieder auf 90 Hz */
+	unsigned int idle_auf;		/* back to 90 Hz before the next frame */
 	unsigned int idle_dunkel;	/* nicht abgesenkt: untere Helligkeitszone */
 	unsigned int idle_fehler;	/* Befehl zum Absenken gescheitert */
 	/* Videotakt (gs101_video_takt) */
 	ktime_t bild_zeit;		/* Zeitpunkt des letzten Flushs */
 	unsigned int video_bilder;	/* langsame Bilder in Folge */
-	unsigned int video_ab;		/* bei laufendem Video auf 60 Hz abgesenkt */
+	unsigned int video_ab;		/* lowered to 60 Hz while a video plays */
 	struct dentry *hz_file;
 	struct dentry *ulps_file;
 	unsigned int ulps_ok, ulps_fehler;
@@ -237,7 +237,7 @@ static inline struct gs101_dsim *encoder_to_dsim(struct drm_encoder *encoder)
 	return container_of(encoder, struct gs101_dsim, encoder);
 }
 
-/* Ausführen unter cmd_lock; „best effort“ siehe gs101_seq_run() */
+/* Run under cmd_lock; "best effort" see gs101_seq_run() */
 static int gs101_dsim_run(struct gs101_dsim *dsim, const struct gs101_seq_op *ops,
 			  int n, const char *what, bool best_effort)
 {
@@ -270,11 +270,11 @@ static void gs101_dsim_te_pins(struct gs101_dsim *dsim, bool on)
 }
 
 /*
- * PMU MIPI_DCPHY_M4M4 Bit 0 (Android phy-exynos-mipi.c, ISO_BYPASS):
- * 1 = PHY an, 0 = isoliert. Nur per regmap_update_bits – das läuft bei
- * gs101 als SMC-RMW in EL3 ohne non-secure Lesezugriff auf die PMU.
- * Liefert 0, wenn geschaltet wurde, -ENODEV ohne PMU (Review 5b: die
- * Lesepfade hängen am Ergebnis, nicht am DSIM-Zustand).
+ * PMU MIPI_DCPHY_M4M4 bit 0 (Android phy-exynos-mipi.c, ISO_BYPASS):
+ * 1 = PHY on, 0 = isolated. Only via regmap_update_bits - on gs101 this
+ * runs as SMC RMW in EL3 without non-secure read access to the PMU.
+ * Returns 0 if switched, -ENODEV without PMU (review 5b: the
+ * read paths depend on the result, not on the DSIM state).
  */
 static int gs101_dsim_phy_power(struct gs101_dsim *dsim, bool on)
 {
@@ -338,7 +338,7 @@ static int gs101_dsim_show(struct seq_file *s, void *data)
 		   dsim->pd.held ? "gehalten" : "abgegeben", dsim->pd.ons, dsim->pd.offs);
 	seq_printf(s, "Panel        %s\n", dsim->panel ? "angemeldet" : "-");
 	seq_printf(s, "Gerätelink   %s\n", dsim->dev_link ? "DECON" : "-");
-	/* ohne Gerätelink hält niemand die cmu_dpu-Takte des DECON (Schritt 4) */
+	/* without device link nobody holds the DECON's cmu_dpu clocks (step 4) */
 	if (!dsim->dev_link) {
 		seq_puts(s, "# kein Gerätelink zum DECON: Register nicht gelesen\n");
 		return 0;
@@ -369,10 +369,10 @@ static void gs101_dsim_reg_line(struct seq_file *s, const char *blk,
 }
 
 /*
- * Alle DSIM- und D-PHY-Register im Zeilenformat von scripts/dpu-regdump.py,
- * damit sie sich direkt mit docs/phase5/2026-10-13-regdump-2.txt
- * vergleichen lassen. FIFOs (PKTHDR, PAYLOAD, RXFIFO) werden wie dort
- * ausgelassen; RXFIFO zu lesen entnähme Daten.
+ * All DSIM and D-PHY registers in the line format of scripts/dpu-regdump.py,
+ * so that they can be compared directly with docs/phase5/2026-10-13-regdump-2.txt.
+ * FIFOs (PKTHDR, PAYLOAD, RXFIFO) are left out as there; reading RXFIFO
+ * would pop data.
  */
 static int gs101_dsim_regs_show(struct seq_file *s, void *data)
 {
@@ -422,11 +422,11 @@ static int gs101_dsim_map(struct platform_device *pdev, const char *name,
 }
 
 /*
- * DSI-Hänger: ein komplettes Aus/An wie Androids exynos_recovery, unter
- * einem einzigen Satz Modeset-Sperren. Nicht per drm_atomic_helper_suspend/
- * resume: resume ersetzt die Zustände ohne Sperren (drm_mode_config_reset)
- * und liefe so in gleichzeitige Commits von phoc (Review 5b). Immer im
- * Work-Item, nie im Commit selbst – der hält die Sperren schon.
+ * DSI hang: a complete off/on like Android's exynos_recovery, under
+ * a single set of modeset locks. Not via drm_atomic_helper_suspend/
+ * resume: resume replaces the states without locks (drm_mode_config_reset)
+ * and would thus run into concurrent commits from phoc (review 5b). Always in
+ * the work item, never in the commit itself - that already holds the locks.
  */
 static void gs101_dsim_recover_work(struct work_struct *work)
 {
@@ -441,22 +441,22 @@ static void gs101_dsim_recover_work(struct work_struct *work)
 	if (!drm)
 		return;
 	/*
-	 * Hibernation (Schritt 4): während der Rettung sperren und vorher
-	 * austreten (vor den Sperren: der Austritt ist ein eigener Commit).
-	 * Bleibt der Self-Refresh trotzdem (Austritt gescheitert oder
-	 * ausgeschaltet), läuft das Aus/An unten aus dem Self-Refresh.
-	 * Android sperrt bei der Rettung nicht (decon_trigger_recovery); der
-	 * Port braucht die Sperre, damit nicht zwischen Aus und An ein
-	 * Eintritt läuft.
+	 * Hibernation (step 4): block during the recovery and exit
+	 * beforehand (before the locks: the exit is a commit of its own).
+	 * If self refresh remains anyway (exit failed or
+	 * disabled), the off/on below runs from self refresh.
+	 * Android does not block during recovery (decon_trigger_recovery); the
+	 * port needs the block so that no entry runs between off
+	 * and on.
 	 */
 	hiber = gs101_decon_hiber(drm_crtc_from_index(drm, 0));
 	gs101_hiber_block_exit(hiber);
 	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
 	/*
-	 * unter den Sperren: weder beim Herunterfahren noch bei Display aus
-	 * einschalten. Hibernation (Schritt 4): Im Self-Refresh ist das Display
-	 * für den Nutzer an (effectively_active); das Aus/An läuft dann aus
-	 * dem Self-Refresh (Display aus aus der Hibernation, dann An).
+	 * under the locks: neither switch on during shutdown nor with display
+	 * off. Hibernation (step 4): in self refresh the display is
+	 * on for the user (effectively_active); the off/on then runs from
+	 * self refresh (display off from hibernation, then on).
 	 */
 	if (system_state != SYSTEM_RUNNING ||
 	    !drm_atomic_crtc_effectively_active(drm_crtc_from_index(drm, 0)->state))
@@ -480,7 +480,7 @@ unlock:
 		if (done) {
 			dsim->recoveries++;
 		} else {
-			/* nichts gerettet: Abstand und Folgezähler nicht verbrauchen */
+			/* nothing recovered: do not consume the interval and sequence counter */
 			dsim->recover_streak = 0;
 			dsim->next_recover = jiffies;
 		}
@@ -492,7 +492,7 @@ unlock:
 			 ret);
 }
 
-/* cmd_lock gehalten; @forced (debugfs) umgeht Abstand und Folgezähler */
+/* cmd_lock held; @forced (debugfs) bypasses interval and sequence counter */
 static void gs101_dsim_request_recover(struct gs101_dsim *dsim, bool forced)
 {
 	struct drm_device *drm = dsim->encoder.dev;
@@ -500,7 +500,7 @@ static void gs101_dsim_request_recover(struct gs101_dsim *dsim, bool forced)
 
 	lockdep_assert_held(&dsim->cmd_lock);
 	if (!drm)
-		return;		/* noch nicht gebunden (Panel-Probe) */
+		return;		/* not bound yet (panel probe) */
 	frames = gs101_decon_frames(drm_crtc_from_index(drm, 0));
 	if (!forced) {
 		if (time_before(jiffies, dsim->next_recover))
@@ -514,7 +514,7 @@ static void gs101_dsim_request_recover(struct gs101_dsim *dsim, bool forced)
 			return;
 		}
 	}
-	/* erzwungene Rettungen (debugfs) verbrauchen kein Budget der automatischen */
+	/* forced recoveries (debugfs) do not consume the budget of the automatic ones */
 	if (!forced) {
 		dsim->recover_streak++;
 		dsim->recover_frames = frames;
@@ -559,7 +559,7 @@ static void gs101_dsim_dump(struct gs101_dsim *dsim, const char *what)
 		readl(dsim->regs + DSIM_LINK_STATUS3));
 }
 
-/* Wartet, bis in FIFOCTRL alle Bits aus @mask gesetzt (@set) bzw. gelöscht sind */
+/* Waits until all bits of @mask in FIFOCTRL are set (@set) or cleared */
 static int gs101_dsim_wait_fifo(struct gs101_dsim *dsim, u32 mask, bool set)
 {
 	u32 v;
@@ -569,7 +569,7 @@ static int gs101_dsim_wait_fifo(struct gs101_dsim *dsim, u32 mask, bool set)
 				  10, GS101_DSIM_FIFO_TIMEOUT_US);
 }
 
-/* Ein Paket über die SFR-FIFOs senden und warten, bis es den Link verlassen hat */
+/* Send one packet via the SFR FIFOs and wait until it has left the link */
 static int gs101_dsim_send(struct gs101_dsim *dsim,
 			   const struct mipi_dsi_packet *pkt, bool bta)
 {
@@ -653,7 +653,7 @@ static ssize_t gs101_dsim_read(struct gs101_dsim *dsim,
 		got += n;
 	}
 
-	/* Rest verwerfen (Prüfsumme, EoT, Polsterung) */
+	/* discard the rest (checksum, EoT, padding) */
 	for (i = 0; i < 64 && !(readl(dsim->regs + DSIM_FIFOCTRL) & FIFOCTRL_EMPTY_RX); i++)
 		readl(dsim->regs + DSIM_RXFIFO);
 
@@ -678,9 +678,9 @@ static ssize_t gs101_dsim_transfer(struct mipi_dsi_host *host,
 		return ret;
 
 	/*
-	 * Display aus bzw. Init gescheitert: sofort Fehler, ohne die Domäne zu
-	 * wecken. Bewusste Abweichung: Androids dsim_host_transfer weckt erst
-	 * und lehnt dann ab (WARN, -EPERM).
+	 * Display off or init failed: fail immediately, without waking the
+	 * domain. Deliberate deviation: Android's dsim_host_transfer wakes first
+	 * and then refuses (WARN, -EPERM).
 	 */
 	scoped_guard(mutex, &dsim->cmd_lock) {
 		if (dsim->state == GS101_DSIM_OFF)
@@ -690,21 +690,21 @@ static ssize_t gs101_dsim_transfer(struct mipi_dsi_host *host,
 	}
 
 	/*
-	 * Hibernation Schritt 3, wie Androids dsim_host_transfer: Referenz vor
-	 * cmd_lock holen (weckt den DSIM aus ULPS, der Rückruf nimmt cmd_lock
-	 * selbst), danach mit Autosuspend abgeben.
+	 * Hibernation step 3, like Android's dsim_host_transfer: take the reference
+	 * before cmd_lock (wakes the DSIM from ULPS, the callback takes cmd_lock
+	 * itself), then drop it with autosuspend.
 	 *
-	 * HIBERNATION-BEFEHLSWEG (Schritt 4, Plan Risiko 2): In der Hibernation
-	 * weckt ein Befehl wie bei Android nur den DSIM – über den Gerätelink
-	 * dazu Domänen und cmu_dpu-Takte des DECON, der DECON selbst bleibt
-	 * gestoppt, es gibt kein Bild. Sperrt der DSIM nach dem ULPS-Austritt
-	 * Befehle bis zum ersten Bild (CMD_LOCK, wird am Gerät gemessen), wäre
-	 * hier stattdessen ein Austritt mit Bild nötig: gs101_hiber_block_exit()
-	 * + gs101_hiber_unblock_enter() vor der Referenz. Das ginge nur von
-	 * außerhalb eines Commits (Backlight-sysfs) – Panel-Befehle aus dem
-	 * Commit-Tail (Panel-Bridge enable/disable) liefen sonst in den eigenen
-	 * Commit (blockierender Commit unter Modeset-Sperren). Dafür bräuchte
-	 * es einen Merker „im Commit“ und den asynchronen Austritt.
+	 * HIBERNATION COMMAND PATH (step 4, plan risk 2): in hibernation a
+	 * command, as on Android, only wakes the DSIM - via the device link
+	 * also the domains and cmu_dpu clocks of the DECON, the DECON itself stays
+	 * stopped, there is no frame. If the DSIM blocked commands after the ULPS
+	 * exit until the first frame (CMD_LOCK, to be measured on the device), an
+	 * exit with a frame would be needed here instead: gs101_hiber_block_exit()
+	 * + gs101_hiber_unblock_enter() before the reference. That would only work
+	 * from outside a commit (backlight sysfs) - panel commands from the
+	 * commit tail (panel bridge enable/disable) would otherwise run into their
+	 * own commit (blocking commit under modeset locks). That would need
+	 * an "in commit" flag and the asynchronous exit.
 	 */
 	ret = pm_runtime_resume_and_get(dsim->dev);
 	if (ret) {
@@ -713,7 +713,7 @@ static ssize_t gs101_dsim_transfer(struct mipi_dsi_host *host,
 	}
 
 	scoped_guard(mutex, &dsim->cmd_lock) {
-		/* erneut prüfen: Ein gescheiterter ULPS-Austritt setzt „fehler“ */
+		/* check again: a failed ULPS exit sets "error" */
 		if (dsim->state == GS101_DSIM_OFF) {
 			ret = -ENODEV;
 		} else if (dsim->state != GS101_DSIM_ON && dsim->state != GS101_DSIM_ADOPTED) {
@@ -739,22 +739,22 @@ static ssize_t gs101_dsim_transfer(struct mipi_dsi_host *host,
 }
 
 /*
- * Hibernation Schritt 3: Runtime-PM wie Androids dsim_runtime_suspend/
- * _resume (exynos_drm_dsim.c). Display an hält eine Referenz (gs101_pd_on);
- * erst wenn sie abgegeben ist und kein DSI-Befehl mehr läuft, geht der DSIM
- * nach 20 ms (Autosuspend) in ULPS: Folge wie dsim_reg_stop_and_enter_ulps,
- * PLL aus, PHY isoliert, idle-ip ruhend. Resume aus ULPS: PHY an, volle
- * Init samt ULPS-Austritt und Start (dsim_reg_init +
- * dsim_reg_exit_ulps_and_start), idle-ip beschäftigt. Aus „aus“ und
- * „fehler“ tun beide nichts: Display aus gibt die Referenz erst nach dem
- * eigenen Stopp ab. genpd ruft den Suspend vor dem Abschalten und den
- * Resume nach dem Einschalten der Domäne, die Register sind in beiden
- * Rückrufen erreichbar. Beide nehmen cmd_lock: Wer cmd_lock hält, darf
- * keinen synchronen Runtime-Resume/-Suspend auslösen.
+ * Hibernation step 3: runtime PM like Android's dsim_runtime_suspend/
+ * _resume (exynos_drm_dsim.c). Display on holds a reference (gs101_pd_on);
+ * only when it is dropped and no DSI command is running any more does the DSIM
+ * enter ULPS after 20 ms (autosuspend): sequence like dsim_reg_stop_and_enter_ulps,
+ * PLL off, PHY isolated, idle-ip idle. Resume from ULPS: PHY on, full
+ * init including ULPS exit and start (dsim_reg_init +
+ * dsim_reg_exit_ulps_and_start), idle-ip busy. From "off" and
+ * "error" both do nothing: display off drops the reference only after its
+ * own stop. genpd calls suspend before powering off and
+ * resume after powering on the domain, the registers are reachable in both
+ * callbacks. Both take cmd_lock: whoever holds cmd_lock must not
+ * trigger a synchronous runtime resume/suspend.
  *
- * Solange es keinen Auslöser gibt (Hibernation Schritt 4), gibt der DSIM
- * bei Display an seine Referenz nie ab; die Rückrufe laufen dann nur bei
- * Display aus und tun nichts.
+ * As long as there is no trigger (hibernation step 4), the DSIM never drops
+ * its reference with the display on; the callbacks then only run at
+ * display off and do nothing.
  */
 static int gs101_dsim_runtime_suspend(struct device *dev)
 {
@@ -770,12 +770,12 @@ static int gs101_dsim_runtime_suspend(struct device *dev)
 		dsim->rpm_err++;
 	} else {
 		/*
-		 * TE fernhalten bis nach dem Start beim Austritt (Abweichung von
-		 * Android, siehe gs101_dsim_ulps_probe): ein TE-Ereignis in der
-		 * Neueinrichtung sperrt den DSIM (CMD_LOCK) bis zum nächsten Bild.
+		 * Keep TE away until after the start on exit (deviation from
+		 * Android, see gs101_dsim_ulps_probe): a TE event during the
+		 * re-setup locks the DSIM (CMD_LOCK) until the next frame.
 		 */
 		gs101_dsim_te_pins(dsim, false);
-		/* wie dsim_reg_stop_and_enter_ulps(): die CAL läuft auch nach einem Fehler weiter */
+		/* like dsim_reg_stop_and_enter_ulps(): the CAL continues even after an error */
 		ret = gs101_dsim_run(dsim, dsim->ulps_in_ops, dsim->n_ulps_in,
 				     "ULPS-Eintritt", true);
 		if (ret)
@@ -799,21 +799,21 @@ static int gs101_dsim_runtime_resume(struct device *dev)
 	exynos_update_ip_idle_status(dsim->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 	ret = gs101_dsim_phy_power(dsim, true);
 	if (ret == -ENODEV)
-		ret = 0;		/* ohne PMU: nie isoliert */
+		ret = 0;		/* without PMU: never isolated */
 	if (!ret) {
 		dsim->phy_isolated = false;
-		/* 5e.1: die Folge der laufenden Bildrate (TE-Schutz, Underrun) */
+		/* 5e.1: the sequence of the current frame rate (TE guard, underrun) */
 		ret = gs101_dsim_run(dsim, gs101_dsim_ulps_out_ops(dsim),
 				     dsim->n_ulps_out, "ULPS-Austritt", false);
 	}
 	dsim->rpm_ulps_out++;
-	/* nach dem Start stört TE nicht mehr; nach einem Fehler setzt die Rettung ihn ohnehin */
+	/* after the start TE no longer disturbs; after an error the recovery sets it anyway */
 	gs101_dsim_te_pins(dsim, true);
 	if (ret) {
 		/*
-		 * wie eine gescheiterte Init: Zustand „fehler“, Rettung (Aus/An)
-		 * anstoßen. 0 zurück wie Android – ein Fehler hier sperrte die
-		 * Runtime-PM des DSIM bis zum Neustart.
+		 * like a failed init: state "error", trigger the recovery (off/on).
+		 * Return 0 like Android - an error here would block the
+		 * runtime PM of the DSIM until reboot.
 		 */
 		dsim->rpm_err++;
 		dsim->state = GS101_DSIM_ERROR;
@@ -830,15 +830,15 @@ static const struct dev_pm_ops gs101_dsim_pm_ops = {
 };
 
 /*
- * Hibernation, Schritt 2 des Plans (Messhilfe, wird später entfernt):
- * debugfs „ulps-probe“, Schreiben von <ms> (1–60000). Bei eingeschaltetem
- * Display unter allen Modeset-Sperren (phoc wartet): DECON anhalten
- * (gs101_decon_quiesce), ULPS-Eintritt wie Android, PHY isolieren, <ms>
- * warten, Isolation aus, ULPS-Austritt wie Android, dann ohne neues Bild ein
- * DCS-NOP und get_power_mode. Die Domänen bleiben an, der DECON wird nicht
- * gestoppt; das nächste Bild startet ihn wie jeder Commit. Ergebnis in
- * debugfs „dsim“ (Zeile ULPS-Probe). Klärt vor allem, ob der DSIM nach dem
- * Austritt Befehle annimmt (CMD_LOCK, LINK_STATUS1).
+ * Hibernation, step 2 of the plan (measuring aid, to be removed later):
+ * debugfs "ulps-probe", write <ms> (1-60000). With the display on,
+ * under all modeset locks (phoc waits): halt the DECON
+ * (gs101_decon_quiesce), ULPS entry like Android, isolate the PHY, wait
+ * <ms>, isolation off, ULPS exit like Android, then without a new frame a
+ * DCS NOP and get_power_mode. The domains stay on, the DECON is not
+ * stopped; the next frame starts it like any commit. Result in
+ * debugfs "dsim" (line ULPS probe). Mainly clarifies whether the DSIM
+ * accepts commands after the exit (CMD_LOCK, LINK_STATUS1).
  */
 static int gs101_dsim_ulps_probe(struct gs101_dsim *dsim, unsigned int ms)
 {
@@ -873,18 +873,18 @@ static int gs101_dsim_ulps_probe(struct gs101_dsim *dsim, unsigned int ms)
 		}
 		memset(&dsim->ulps, 0, sizeof(dsim->ulps));
 		/*
-		 * TE vom DSIM fernhalten, solange er im ULPS ist und neu
-		 * eingerichtet wird (Abweichung von Android, 2026-11-27): Trifft
-		 * ein TE-Ereignis die Neueinrichtung, steht der DSIM danach in
-		 * CMD_MODE + CMD_LOCK (LINK_STATUS1 0x06000000), die Datenlanes
-		 * nehmen keine ULPS-Anforderung an und erst ein Bild löst die
-		 * Sperre (~4 % der Austritte; mit TE aus 0 von 200). Android
-		 * trifft das kaum, seine Austritte kommen aus Commits am Vsync.
+		 * Keep TE away from the DSIM while it is in ULPS and being set
+		 * up again (deviation from Android, 2026-11-27): if a TE event
+		 * hits the re-setup, the DSIM is afterwards in
+		 * CMD_MODE + CMD_LOCK (LINK_STATUS1 0x06000000), the data lanes
+		 * accept no ULPS request and only a frame releases the
+		 * lock (~4 % of the exits; with TE off 0 of 200). Android
+		 * rarely hits this, its exits come from commits at vsync.
 		 */
 		gs101_dsim_te_pins(dsim, false);
 		dsim->ulps.dphy_vor = readl(dsim->regs + DSIM_DPHY_STATUS);
 		t0 = ktime_get();
-		/* wie dsim_reg_stop_and_enter_ulps(): die CAL läuft auch nach einem Fehler weiter */
+		/* like dsim_reg_stop_and_enter_ulps(): the CAL continues even after an error */
 		ret = gs101_dsim_run(dsim, dsim->ulps_in_ops, dsim->n_ulps_in, "ULPS-Eintritt",
 				     true);
 		dsim->ulps.us_ein = ktime_us_delta(ktime_get(), t0);
@@ -902,14 +902,14 @@ static int gs101_dsim_ulps_probe(struct gs101_dsim *dsim, unsigned int ms)
 		dsim->ulps.us_aus = ktime_us_delta(ktime_get(), t0);
 		dsim->ulps.dphy_nach = readl(dsim->regs + DSIM_DPHY_STATUS);
 		dsim->ulps.link1_nach = readl(dsim->regs + DSIM_LINK_STATUS1);
-		/* nach dem Start stört TE nicht mehr (die Testbefehle unten laufen mit TE an) */
+		/* after the start TE no longer disturbs (the test commands below run with TE on) */
 		gs101_dsim_te_pins(dsim, true);
 		ret = dsim->ulps.ret_ein ?: dsim->ulps.ret_aus;
 		if (dsim->ulps.ret_aus) {
 			/*
-			 * wie eine gescheiterte Init: Zustand „fehler“ und die
-			 * Rettung (Aus/An) anstoßen; das Work-Item wartet auf die
-			 * Modeset-Sperren, die wir unten freigeben.
+			 * like a failed init: state "error" and trigger the
+			 * recovery (off/on); the work item waits for the
+			 * modeset locks, which we release below.
 			 */
 			dsim->state = GS101_DSIM_ERROR;
 			gs101_dsim_request_recover(dsim, true);
@@ -918,7 +918,7 @@ static int gs101_dsim_ulps_probe(struct gs101_dsim *dsim, unsigned int ms)
 	if (ret)
 		goto unlock;
 
-	/* ohne neues Bild: Schreib- und Lesebefehl über den normalen Weg */
+	/* without a new frame: write and read command via the normal path */
 	msg_power.rx_buf = &mode;
 	dsim->ulps.ret_nop = gs101_dsim_transfer(&dsim->host, &msg_nop) < 0 ? -EIO : 0;
 	ret = gs101_dsim_transfer(&dsim->host, &msg_power);
@@ -957,9 +957,9 @@ static ssize_t gs101_dsim_ulps_write(struct file *file, const char __user *ubuf,
 	if (!ms || ms > 60000)
 		return -EINVAL;
 	/*
-	 * Nicht neben der Hibernation: Der Tail eines Eintritts-Commits läuft ohne
-	 * Modeset-Sperren; die Probe könnte den DECON noch für gehalten halten,
-	 * während der Tail ihn abschaltet (Durchsicht Schritt 5, Wettlauf 3).
+	 * Not alongside hibernation: the tail of an entry commit runs without
+	 * modeset locks; the probe could still consider the DECON held
+	 * while the tail switches it off (review step 5, race 3).
 	 */
 	if (gs101_hiber_switch_on())
 		return -EBUSY;
@@ -980,7 +980,7 @@ static void gs101_dsim_log_stop(struct gs101_dsim *dsim, int ret)
 	u32 stat = readl(dsim->dphy + DPHY_PLL_STAT0);
 	u32 mc = readl(dsim->dphy + DPHY_MC_GNR_CON0);
 
-	/* Nachweis „PLL und Lanes aus“, gelesen vor der Isolation (Abnahme 4) */
+	/* Proof "PLL and lanes off", read before the isolation (acceptance 4) */
 	if (dsim->stops == 1 || ret)
 		dev_info(dsim->dev, "Stopp (%d): PLL_CON0 0x%08x PLL_STAT0 0x%08x MC_GNR_CON0 0x%08x\n",
 			 ret, pll, stat, mc);
@@ -992,8 +992,8 @@ static void gs101_dsim_log_stop(struct gs101_dsim *dsim, int ret)
 static void gs101_dsim_enable_rate(struct gs101_dsim *dsim, unsigned int hz);
 
 /*
- * Encoder an: läuft nach Panel-prepare (nur Versorgung) und vor
- * Panel-enable (Reset + Befehle), wie Androids dsim_encoder_enable.
+ * Encoder on: runs after panel prepare (supply only) and before
+ * panel enable (reset + commands), like Android's dsim_encoder_enable.
  */
 static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
 				      struct drm_atomic_commit *state)
@@ -1005,11 +1005,11 @@ static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
 	int ret;
 
 	/*
-	 * Hibernation (Schritt 4), Austritt wie Androids dsim_encoder_enable:
-	 * die beim Eintritt abgegebene Referenz zurückholen; der Runtime-Resume
-	 * verlässt ULPS (volle Init, ULPS-Austritt, Start). Ein gescheiterter
-	 * Austritt setzt dort „fehler“ und stößt die Rettung an. Ohne cmd_lock:
-	 * Der Resume-Rückruf nimmt ihn selbst.
+	 * Hibernation (step 4), exit like Android's dsim_encoder_enable:
+	 * take back the reference dropped at entry; the runtime resume
+	 * leaves ULPS (full init, ULPS exit, start). A failed
+	 * exit sets "error" there and triggers the recovery. Without cmd_lock:
+	 * the resume callback takes it itself.
 	 */
 	if (old && old->self_refresh_active) {
 		gs101_pd_on(&dsim->pd);
@@ -1017,34 +1017,34 @@ static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
 			if (dsim->state == GS101_DSIM_ON || dsim->state == GS101_DSIM_ADOPTED)
 				return;
 		/*
-		 * Durchsicht: Austritt gescheitert („fehler“) und die Rettung
-		 * gedrosselt – dann volle Init wie bei Display an, sonst startete
-		 * der DECON Bilder ins Leere, bis jemand das Display aus- und
-		 * wieder einschaltet.
+		 * Review: exit failed ("error") and the recovery
+		 * ratelimited - then full init as at display on, otherwise
+		 * the DECON would start frames into nothing until someone switches
+		 * the display off and on again.
 		 */
 		dev_warn(dsim->dev, "Self-Refresh-Austritt im Zustand %s: volle Init\n",
 			 gs101_dsim_state_name[dsim->state]);
 	}
 
-	/* übernommen: Hardware läuft schon (Handover, wie Android skip_init) */
+	/* adopted: hardware already running (handover, like Android skip_init) */
 	scoped_guard(mutex, &dsim->cmd_lock)
 		if (dsim->state == GS101_DSIM_ADOPTED || dsim->state == GS101_DSIM_ON)
 			return;
 	/*
-	 * 5e.1 Schritt 3: Bildrate des neuen Modus übernehmen, bevor DSIM und
-	 * Panel eingerichtet werden (Android: Encoder-atomic_mode_set und
-	 * exynos_panel_bridge_mode_set laufen vor dem Einschalten und merken
-	 * nur). Ohne cmd_lock: Sperrenfolge hz_lock, Panel, cmd_lock.
+	 * 5e.1 step 3: take over the frame rate of the new mode before DSIM and
+	 * panel are set up (Android: encoder atomic_mode_set and
+	 * exynos_panel_bridge_mode_set run before enabling and only
+	 * remember). Without cmd_lock: lock order hz_lock, panel, cmd_lock.
 	 */
 	new = crtc ? drm_atomic_get_new_crtc_state(state, crtc) : NULL;
 	if (new)
 		gs101_dsim_enable_rate(dsim, gs101_mode_hz(drm_mode_vrefresh(&new->mode)));
-	/* Android _dsim_enable: beschäftigt (sperrt SICD), auch wenn die Init scheitert */
+	/* Android _dsim_enable: busy (blocks SICD), even if the init fails */
 	exynos_update_ip_idle_status(dsim->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 	/*
-	 * Phase 5d.2: Domänen an, bevor ein DSIM-/D-PHY-Register angefasst
-	 * wird. Ohne cmd_lock wie Androids _dsim_enable (pm_runtime_get_sync
-	 * vor state_lock): Der Runtime-Resume nimmt cmd_lock selbst.
+	 * Phase 5d.2: domains on before any DSIM/D-PHY register is
+	 * touched. Without cmd_lock like Android's _dsim_enable (pm_runtime_get_sync
+	 * before state_lock): the runtime resume takes cmd_lock itself.
 	 */
 	ret = gs101_pd_on(&dsim->pd);
 
@@ -1056,17 +1056,17 @@ static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
 	}
 	ret = gs101_dsim_phy_power(dsim, true);
 	if (ret == -ENODEV)
-		ret = 0;		/* ohne PMU: nie isoliert */
+		ret = 0;		/* without PMU: never isolated */
 	if (!ret) {
 		dsim->phy_isolated = false;
 		/*
-		 * 5e.1: Volle Init mit der eingestellten Bildrate (oben aus dem
-		 * Modus übernommen), wie Androids Encoder-atomic_mode_set vor dem
-		 * Einschalten (dsim->config trägt die Bildrate des Modus in
-		 * dsim_reg_init). Das Panel bekommt dieselbe gleich danach in
-		 * seiner Init (s6e3fc3_init) – der erste Flush findet dann nichts
-		 * umzustellen und sendet keinen Befehl in die Sperre zwischen
-		 * TE-an und erstem Bild.
+		 * 5e.1: full init with the configured frame rate (taken over from the
+		 * mode above), like Android's encoder atomic_mode_set before
+		 * enabling (dsim->config carries the frame rate of the mode into
+		 * dsim_reg_init). The panel gets the same right after that in
+		 * its init (s6e3fc3_init) - the first flush then finds nothing
+		 * to switch and sends no command into the lock between
+		 * TE-on and the first frame.
 		 */
 		dsim->hz = dsim->hz_soll;
 		ret = gs101_dsim_run(dsim, gs101_dsim_init_ops(dsim), dsim->n_init, "Init",
@@ -1089,18 +1089,18 @@ static void gs101_dsim_encoder_enable(struct drm_encoder *encoder,
 }
 
 /*
- * Encoder aus: läuft nach Panel-disable (Sleep-In) und vor
- * Panel-unprepare (Reset, VCI aus). Danach: PLL aus, PHY isoliert.
+ * Encoder off: runs after panel disable (sleep in) and before
+ * panel unprepare (reset, VCI off). Afterwards: PLL off, PHY isolated.
  *
- * Hibernation (Schritt 4) wie Androids dsim_encoder_disable: Beim Eintritt
- * (neuer Zustand self_refresh_active) bleiben Panel und TE-Pin an, der
- * DSIM gibt nur seine Display-an-Referenz synchron ab (pm_runtime_put_sync)
- * – direkt, nicht über gs101_pd_off, damit pd_keep=1 die Domänen hält
- * (DECON, DPP), ULPS aber trotzdem kommt. Nach 20 ms Autosuspend seit dem
- * letzten Befehl folgt der ULPS-Eintritt im Runtime-Suspend. Display aus
- * aus der Hibernation holt erst die Referenz (ULPS-Austritt), dann folgt
- * der gewohnte Stopp; die Panel-Bridge hat vorher schon per DSI abgeschaltet
- * (weckt den DSIM selbst).
+ * Hibernation (step 4) like Android's dsim_encoder_disable: at entry
+ * (new state self_refresh_active) panel and TE pin stay on, the
+ * DSIM only drops its display-on reference synchronously (pm_runtime_put_sync)
+ * - directly, not via gs101_pd_off, so that pd_keep=1 keeps the domains
+ * (DECON, DPP), but ULPS still comes. After 20 ms autosuspend since the
+ * last command the ULPS entry follows in runtime suspend. Display off
+ * from hibernation first takes the reference (ULPS exit), then the
+ * usual stop follows; the panel bridge has already switched off via DSI
+ * before (wakes the DSIM itself).
  */
 static void gs101_dsim_encoder_disable(struct drm_encoder *encoder,
 				       struct drm_atomic_commit *state)
@@ -1125,16 +1125,16 @@ static void gs101_dsim_encoder_disable(struct drm_encoder *encoder,
 		return;
 	case GS101_DSIM_DIS_SR_ENTER:
 		/*
-		 * Androids regulärer Self-Refresh: nur in den Runtime-Leerlauf.
-		 * Vorher das laufende Bild abwarten (Port-Reihenfolge: Encoder
-		 * vor CRTC, Android hält den DECON davor an). TE-Pin bleibt an.
-		 * Ohne cmd_lock: Der Suspend-Rückruf nimmt ihn selbst.
+		 * Android's regular self refresh: only into runtime idle.
+		 * Wait for the running frame first (port order: encoder
+		 * before CRTC, Android halts the DECON before that). TE pin stays on.
+		 * Without cmd_lock: the suspend callback takes it itself.
 		 */
 		gs101_decon_quiesce(crtc);
 		gs101_pd_put_sync(&dsim->pd);
 		return;
 	case GS101_DSIM_DIS_SR_STOP:
-		/* Referenz zurück, die der Eintritt abgab (ULPS-Austritt im Resume) */
+		/* take back the reference that the entry dropped (ULPS exit in resume) */
 		gs101_pd_on(&dsim->pd);
 		break;
 	case GS101_DSIM_DIS_STOP:
@@ -1145,7 +1145,7 @@ static void gs101_dsim_encoder_disable(struct drm_encoder *encoder,
 	guard(mutex)(&dsim->cmd_lock);
 	if (dsim->state == GS101_DSIM_OFF)
 		return;
-	/* Phase 5d.2, Review: Einschalten der Domäne gescheitert – nichts anfassen */
+	/* Phase 5d.2, review: powering on the domain failed - touch nothing */
 	if (!dsim->pd.held) {
 		gs101_dsim_te_pins(dsim, false);
 		dsim->state = GS101_DSIM_OFF;
@@ -1154,7 +1154,7 @@ static void gs101_dsim_encoder_disable(struct drm_encoder *encoder,
 	}
 	dsim->stops++;
 	if (dsim->phy_isolated) {
-		/* Einschalten der PHY scheiterte (fehler): die isolierte D-PHY nicht anfassen (Review 5c) */
+		/* powering on the PHY failed (error): do not touch the isolated D-PHY (review 5c) */
 		dev_warn(dsim->dev, "Stopp: D-PHY isoliert, Ablauf übersprungen\n");
 	} else {
 		ret = gs101_dsim_run(dsim, dsim->stop_ops, dsim->n_stop, "Stopp", true);
@@ -1162,23 +1162,23 @@ static void gs101_dsim_encoder_disable(struct drm_encoder *encoder,
 		dsim->phy_isolated = !gs101_dsim_phy_power(dsim, false);
 	}
 	gs101_dsim_te_pins(dsim, false);
-	/* auch nach einem Fehler: die nächste Init beginnt mit Software-Reset */
+	/* also after an error: the next init starts with a software reset */
 	dsim->state = GS101_DSIM_OFF;
 	/* Android _dsim_disable: ruhend */
 	exynos_update_ip_idle_status(dsim->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 	/*
-	 * Phase 5d.2: gestoppt, PHY isoliert – Referenz abgeben (DECON gibt
-	 * zuletzt ab). pm_runtime_put ist asynchron: Der Suspend-Rückruf läuft
-	 * erst nach cmd_lock (bzw. nach 20 ms Autosuspend) und sieht „aus“.
+	 * Phase 5d.2: stopped, PHY isolated - drop the reference (DECON drops
+	 * last). pm_runtime_put is asynchronous: the suspend callback runs
+	 * only after cmd_lock (or after 20 ms autosuspend) and sees "off".
 	 */
 	gs101_pd_off(&dsim->pd);
 }
 
 /*
- * Hibernation (Schritt 4) wie Androids exynos_panel_atomic_check
- * (panel-samsung-drv.c): Self-Refresh nur im Command-Mode – der Port kennt
- * nur ihn (S6E3FC3, Bildspeicher im Panel). Ohne self_refresh_aware lässt
- * die Hibernation-Steuerung den Eintritts-Commit aus.
+ * Hibernation (step 4) like Android's exynos_panel_atomic_check
+ * (panel-samsung-drv.c): self refresh only in command mode - the port knows
+ * only that (S6E3FC3, frame buffer in the panel). Without self_refresh_aware
+ * the hibernation controller skips the entry commit.
  */
 static int gs101_dsim_encoder_atomic_check(struct drm_encoder *encoder,
 					   struct drm_crtc_state *crtc_state,
@@ -1195,13 +1195,13 @@ static const struct drm_encoder_helper_funcs gs101_dsim_encoder_helpers = {
 };
 
 /*
- * 5e.1 Schritt 2: DSIM-Rate setzen wie Androids dsim_set_display_mode():
- * merken (für Init und ULPS-Austritt) und, nur wenn der DSIM läuft,
- * dsim_reg_set_vrr_config() – im Command-Mode genau UNDERRUN_CTRL und
- * CMD_TE_CTRL0/1. In ULPS, aus und fehler bleibt es beim Merken: Die
- * nächste Folge schreibt die Werte. „an“/„übernommen“ unter cmd_lock heißt
- * Runtime-aktiv (der Suspend-Rückruf setzt „ulps“ unter cmd_lock), über den
- * Gerätelink also Domäne und cmu_dpu-Takte an.
+ * 5e.1 step 2: set the DSIM rate like Android's dsim_set_display_mode():
+ * remember it (for init and ULPS exit) and, only if the DSIM is running,
+ * dsim_reg_set_vrr_config() - in command mode exactly UNDERRUN_CTRL and
+ * CMD_TE_CTRL0/1. In ULPS, off and error it is only remembered: the
+ * next sequence writes the values. "on"/"adopted" under cmd_lock means
+ * runtime active (the suspend callback sets "ulps" under cmd_lock), i.e. via
+ * the device link domain and cmu_dpu clocks on.
  */
 static int gs101_dsim_set_rate(struct gs101_dsim *dsim, unsigned int hz)
 {
@@ -1222,19 +1222,19 @@ static int gs101_dsim_set_rate(struct gs101_dsim *dsim, unsigned int hz)
 }
 
 /*
- * 5e.1 Schritte 3 und 5: die eingestellte Bildrate herstellen, Ablauf wie
- * Androids decon_seamless_mode_set(): erst der Panel-Befehl
- * (drm_bridge_chain_mode_set → s6e3fc3_change_frequency), dann die
- * DSIM-Register (atomic_mode_set → dsim_reg_set_vrr_config); kein Aus/An,
- * kein PLL-Wechsel. Eingestellt ist die Bildrate des DRM-Modus oder die von
- * Hand festgelegte. Verglichen wird mit dem Stand der Hardware
- * (gs101_rate_act): Derselbe Weg hebt die Leerlauf-Absenkung auf (Panel 60,
- * DSIM 90 – nur der Panel-Befehl) und holt einen gescheiterten Befehl nach.
- * Ist das Panel nicht an, merken sich Panel und DSIM die Bildrate nur.
+ * 5e.1 steps 3 and 5: establish the configured frame rate, sequence like
+ * Android's decon_seamless_mode_set(): first the panel command
+ * (drm_bridge_chain_mode_set → s6e3fc3_change_frequency), then the
+ * DSIM registers (atomic_mode_set → dsim_reg_set_vrr_config); no off/on,
+ * no PLL change. Configured is the frame rate of the DRM mode or the one
+ * fixed by hand. It is compared with the hardware state
+ * (gs101_rate_act): the same path cancels the idle lowering (panel 60,
+ * DSIM 90 - only the panel command) and retries a failed command.
+ * If the panel is not on, panel and DSIM only remember the frame rate.
  *
- * Scheitert der Panel-Befehl, ist die Bildrate des Panels unbekannt: Der
- * DSIM geht dann auf 90 Hz (nie unter die Panel-Rate, Plan 4.1); der
- * nächste Commit sendet erneut.
+ * If the panel command fails, the panel's frame rate is unknown: the
+ * DSIM then goes to 90 Hz (never below the panel rate, plan 4.1); the
+ * next commit sends again.
  */
 static int gs101_dsim_apply_rate(struct gs101_dsim *dsim)
 {
@@ -1261,7 +1261,7 @@ static int gs101_dsim_apply_rate(struct gs101_dsim *dsim)
 					     "Bildrate %u Hz: Panel-Befehl gescheitert (%d), DSIM auf 90 Hz\n",
 					     soll, ret);
 		} else if (ret > 0) {
-			/* Panel lief abgesenkt (merkt 90, bekam 60) und geht zurück auf 90 */
+			/* panel ran lowered (remembers 90, got 60) and goes back to 90 */
 			if (soll == GS101_HZ_90 && p_soll == GS101_HZ_90 &&
 			    p_sent == GS101_HZ_60)
 				dsim->idle_auf++;
@@ -1276,8 +1276,8 @@ static int gs101_dsim_apply_rate(struct gs101_dsim *dsim)
 }
 
 /*
- * Encoder-enable vor der vollen Init: Bildrate des neuen Modus merken –
- * Panel (für seine Init) und DSIM (hz_soll). Gesendet wird hier nichts.
+ * Encoder enable before the full init: remember the frame rate of the new mode -
+ * panel (for its init) and DSIM (hz_soll). Nothing is sent here.
  */
 static void gs101_dsim_enable_rate(struct gs101_dsim *dsim, unsigned int hz)
 {
@@ -1295,7 +1295,7 @@ static void gs101_dsim_enable_rate(struct gs101_dsim *dsim, unsigned int hz)
 		dsim->hz_soll = soll;
 }
 
-/* der DSIM der Karte (es gibt genau einen Encoder dieses Treibers) */
+/* the DSIM of the card (there is exactly one encoder of this driver) */
 static struct gs101_dsim *gs101_dsim_find(struct drm_device *drm)
 {
 	struct drm_encoder *encoder;
@@ -1313,9 +1313,9 @@ static unsigned long gs101_dsim_idle_delay(void)
 }
 
 /*
- * Läuft ein Video mit höchstens 30 Bildern/s, steht oder geht das Panel auf
- * 60 Hz – auf demselben Weg wie die Leerlauf-Absenkung (eingestellt bleibt
- * 90, untere Helligkeitszone ausgenommen). true: nicht wieder anheben.
+ * If a video with at most 30 frames/s is playing, the panel stays at or goes to
+ * 60 Hz - the same way as the idle lowering (configured stays
+ * 90, lower brightness zone excepted). true: do not raise again.
  */
 static bool gs101_dsim_video(struct gs101_dsim *dsim)
 {
@@ -1334,19 +1334,19 @@ static bool gs101_dsim_video(struct gs101_dsim *dsim)
 		return false;
 	if (s6e3fc3_idle_lower(dsim->panel, READ_ONCE(gs101_idle_min_dbv), &dunkel) > 0)
 		dsim->video_ab++;
-	/* nur wenn es wirklich abgesenkt ist, sonst den üblichen Weg gehen */
+	/* only if it is really lowered, otherwise take the usual path */
 	return !s6e3fc3_get_refresh(dsim->panel, &p_soll, &p_sent) &&
 	       p_soll == GS101_HZ_90 && p_sent == GS101_HZ_60;
 }
 
 /*
- * Flush des DECON, vor decon_reg_start (Androids decon_atomic_flush →
- * decon_seamless_mode_set): Bildrate des Modus @hz herstellen und den
- * Zeitgeber der Leerlauf-Absenkung auf „jetzt + idle_delay_ms“ stellen.
- * Kommt mit gehaltener hz_lock zurück; gs101_dsim_flush_end() gibt sie
- * frei, wenn das Bild ausgelöst ist. Der DSIM läuft hier (Encoder-enable
- * bzw. Hibernation-Austritt sind durch) und nimmt Befehle an, außer direkt
- * nach dem Einschalten – dann gibt es nichts umzustellen (siehe
+ * DECON flush, before decon_reg_start (Android's decon_atomic_flush →
+ * decon_seamless_mode_set): establish the frame rate of the mode @hz and set
+ * the idle-lowering timer to "now + idle_delay_ms".
+ * Returns with hz_lock held; gs101_dsim_flush_end() releases it
+ * once the frame is triggered. The DSIM is running here (encoder enable
+ * or hibernation exit are done) and accepts commands, except right
+ * after enabling - then there is nothing to switch (see
  * gs101_dsim_encoder_enable).
  */
 struct gs101_dsim *gs101_dsim_flush_begin(struct drm_crtc *crtc, unsigned int hz)
@@ -1375,22 +1375,22 @@ void gs101_dsim_flush_end(struct gs101_dsim *dsim)
 }
 
 /*
- * 5e.1 Schritt 5: Leerlauf-Absenkung. idle_delay_ms nach dem letzten
- * ausgelösten Bild geht das Panel von 90 auf 60 Hz; Modus und DSIM-Rate
- * bleiben 90 (DSIM-Rate ≥ Panel-Rate ist unschädlich). Der nächste Flush
- * sieht Panel ≠ Modus und sendet vor dem Bild wieder 90 Hz.
+ * 5e.1 step 5: idle lowering. idle_delay_ms after the last
+ * triggered frame the panel goes from 90 to 60 Hz; mode and DSIM rate
+ * stay 90 (DSIM rate ≥ panel rate is harmless). The next flush
+ * sees panel ≠ mode and sends 90 Hz again before the frame.
  *
- * Hibernation: Die Arbeit läuft lange nach dem Eintritt (50 ms). Der Befehl
- * geht wie die Helligkeit über gs101_dsim_transfer: Runtime-Resume weckt
- * nur den DSIM (über den Gerätelink Domänen und Takte), der DECON bleibt
- * gestoppt, es gibt kein Bild und keinen Commit; 20 ms später geht der DSIM
- * wieder in ULPS. Je Stillstand also genau ein zusätzliches Wecken der
- * Domänen, kein Bild. Bewusst nicht beim Eintritt in die Hibernation
- * gesendet: Das wäre 50 ms statt Androids 1500 ms nach dem letzten Bild,
- * jede kurze Pause begänne mit einem Bildratenwechsel.
+ * Hibernation: the work runs long after the entry (50 ms). The command
+ * goes like the brightness via gs101_dsim_transfer: runtime resume wakes
+ * only the DSIM (via the device link domains and clocks), the DECON stays
+ * stopped, there is no frame and no commit; 20 ms later the DSIM goes
+ * back into ULPS. So per standstill exactly one additional wakeup of the
+ * domains, no frame. Deliberately not sent at hibernation entry:
+ * that would be 50 ms instead of Android's 1500 ms after the last frame,
+ * every short pause would begin with a frame-rate switch.
  *
- * Nicht abgesenkt wird bei Display aus, bei von Hand festgelegter Bildrate
- * und in der unteren Helligkeitszone (s6e3fc3_idle_lower).
+ * No lowering at display off, with a frame rate fixed by hand
+ * and in the lower brightness zone (s6e3fc3_idle_lower).
  */
 static void gs101_dsim_idle_work(struct work_struct *work)
 {
@@ -1404,7 +1404,7 @@ static void gs101_dsim_idle_work(struct work_struct *work)
 	if (!dsim->panel ||
 	    !gs101_idle_wanted(READ_ONCE(gs101_panel_idle), dsim->hz_modus, dsim->hz_fest))
 		return;
-	/* inzwischen kam ein Bild (der Flush hielt die Sperre): später erneut */
+	/* a frame came in the meantime (the flush held the lock): retry later */
 	due = dsim->last_flush + gs101_dsim_idle_delay();
 	if (time_before(jiffies, due)) {
 		mod_delayed_work(system_dfl_wq, &dsim->idle_work, due - jiffies);
@@ -1420,14 +1420,14 @@ static void gs101_dsim_idle_work(struct work_struct *work)
 }
 
 /*
- * Bildrate von Hand festlegen (debugfs „hz“, Diagnose): 60 oder 90 gilt
- * statt der Bildrate des Modus, 0 folgt wieder dem Modus. Vorher wie der
- * Schalter „hibernation“ sperren und austreten: Der Austritts-Commit
- * überträgt ein Bild, danach nimmt der DSIM Befehle sicher an. Umgestellt
- * wird auf demselben Weg wie im Commit (gs101_dsim_apply_rate). Eine
- * festgelegte Bildrate schaltet die Leerlauf-Absenkung ab.
+ * Fix the frame rate by hand (debugfs "hz", diagnostics): 60 or 90 applies
+ * instead of the mode's frame rate, 0 follows the mode again. Before that,
+ * like the switch "hibernation", block and exit: the exit commit
+ * transfers a frame, afterwards the DSIM reliably accepts commands. Switching
+ * uses the same path as in the commit (gs101_dsim_apply_rate). A
+ * fixed frame rate disables the idle lowering.
  *
- * Nie unter Modeset-Sperren oder aus einem Commit (gs101_hiber_block_exit).
+ * Never under modeset locks or from a commit (gs101_hiber_block_exit).
  */
 static int gs101_dsim_switch_rate(struct gs101_dsim *dsim, unsigned int hz)
 {
@@ -1473,8 +1473,8 @@ static ssize_t gs101_dsim_hz_write(struct file *file, const char __user *ubuf,
 }
 
 /*
- * eingestellt/DSIM und was das Panel sich gemerkt hat bzw. zuletzt bekam
- * (0 = unbekannt oder aus). Ohne cmd_lock aufrufen.
+ * configured/DSIM and what the panel has remembered or last got
+ * (0 = unknown or off). Call without cmd_lock.
  */
 static void gs101_dsim_rates(struct gs101_dsim *dsim, unsigned int *soll,
 			     unsigned int *panel_soll, unsigned int *panel,
@@ -1484,7 +1484,7 @@ static void gs101_dsim_rates(struct gs101_dsim *dsim, unsigned int *soll,
 		*soll = dsim->hz_soll;
 		*hz = dsim->hz;
 	}
-	/* Panel-Sperre nie unter cmd_lock: Das Panel sendet unter seiner Sperre */
+	/* panel lock never under cmd_lock: the panel sends under its lock */
 	if (s6e3fc3_get_refresh(dsim->panel, panel_soll, panel)) {
 		*panel_soll = 0;
 		*panel = 0;
@@ -1518,7 +1518,7 @@ static const struct file_operations gs101_dsim_hz_fops = {
 	.llseek = default_llseek,
 };
 
-/* Zeilen zu Bildrate, Moduswechsel und Leerlauf-Absenkung für debugfs „decon“ */
+/* Lines on frame rate, mode switch and idle lowering for debugfs "decon" */
 void gs101_dsim_rate_show(struct drm_device *drm, struct seq_file *s)
 {
 	struct gs101_dsim *dsim = gs101_dsim_find(drm);
@@ -1542,21 +1542,21 @@ void gs101_dsim_rate_show(struct drm_device *drm, struct seq_file *s)
 }
 
 /*
- * Hibernation Schritt 4: Gerätelink DSIM → DECON mit DL_FLAG_PM_RUNTIME wie
- * Androids dsim_encoder_enable. Ist der DSIM aktiv (Runtime-PM), ist es der
- * DECON auch – und mit ihm die cmu_dpu-Takte, die der DSIM für jeden
- * Registerzugriff braucht (DSIM liegt in DISP, die Gates in CMU_DPU). Ein
- * DSI-Befehl in der Hibernation weckt so über pm_runtime_resume_and_get
- * erst den DECON (Domänen, Takte), dann den DSIM (ULPS-Austritt); der
- * DECON schläft erst nach dem DSIM.
+ * Hibernation step 4: device link DSIM → DECON with DL_FLAG_PM_RUNTIME like
+ * Android's dsim_encoder_enable. If the DSIM is active (runtime PM), so is
+ * the DECON - and with it the cmu_dpu clocks that the DSIM needs for every
+ * register access (DSIM is in DISP, the gates in CMU_DPU). A
+ * DSI command in hibernation thus wakes via pm_runtime_resume_and_get
+ * first the DECON (domains, clocks), then the DSIM (ULPS exit); the
+ * DECON sleeps only after the DSIM.
  *
- * Abweichung: Android legt den Link im Encoder-enable an, beim Wechsel aus
- * „suspend“ vor dem ersten pm_runtime_get_sync. Im Port ist der DSIM seit
- * dem Probe aktiv (übernommen, Referenz gehalten) und der Encoder-enable
- * kehrt dann sofort zurück. Darum hier beim Binden, mit DL_FLAG_RPM_ACTIVE
- * (der aktive DSIM hält den DECON ab sofort) und ohne Verwaltung durch den
- * Treiberkern (DL_FLAG_STATELESS statt AUTOREMOVE_SUPPLIER): Das Binden
- * läuft oft noch im Probe des DSIM, und es gibt nur einen DECON.
+ * Deviation: Android creates the link in encoder enable, on the transition from
+ * "suspend" before the first pm_runtime_get_sync. In the port the DSIM is
+ * active since probe (adopted, reference held) and encoder enable
+ * then returns immediately. Therefore here at bind time, with DL_FLAG_RPM_ACTIVE
+ * (the active DSIM holds the DECON from now on) and without management by the
+ * driver core (DL_FLAG_STATELESS instead of AUTOREMOVE_SUPPLIER): binding
+ * often still runs within the DSIM probe, and there is only one DECON.
  */
 static int gs101_dsim_link_decon(struct gs101_dsim *dsim, struct drm_crtc *crtc)
 {
@@ -1630,7 +1630,7 @@ static int gs101_dsim_attach(struct mipi_dsi_host *host,
 	dsim->panel = panel;
 	dev_info(dsim->dev, "Panel %s angemeldet (%u Lanes)\n",
 		 dev_name(&device->dev), device->lanes);
-	/* erst jetzt mitbinden: Das Panel hält VCI, bevor simpledrm verdrängt wird */
+	/* only now bind along: the panel holds VCI before simpledrm is displaced */
 	return component_add(dsim->dev, &gs101_dsim_component_ops);
 }
 
@@ -1650,7 +1650,7 @@ static const struct mipi_dsi_host_ops gs101_dsim_host_ops = {
 	.transfer = gs101_dsim_transfer,
 };
 
-/* devm: debugfs „recover“ entfernen, laufende Rettung abwarten (Review 5b) */
+/* devm: remove debugfs "recover", wait for a running recovery (review 5b) */
 static void gs101_dsim_cleanup(void *data)
 {
 	struct gs101_dsim *dsim = data;
@@ -1663,8 +1663,8 @@ static void gs101_dsim_cleanup(void *data)
 }
 
 /*
- * 5e.1: Init und ULPS-Austritt für 60 und 90 Hz bauen. Beide Raten müssen
- * gleich lange Folgen liefern (es unterscheiden sich nur zwei Werte).
+ * 5e.1: build init and ULPS exit for 60 and 90 Hz. Both rates must
+ * yield sequences of equal length (only two values differ).
  */
 static int gs101_dsim_build_rates(struct gs101_dsim *dsim)
 {
@@ -1717,7 +1717,7 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(dev, &dsim->hz_lock);
 	if (ret)
 		return ret;
-	/* Übernahme: Der Bootloader hinterlässt DSIM und Panel in 60 Hz */
+	/* Handover: the bootloader leaves DSIM and panel at 60 Hz */
 	dsim->hz_soll = GS101_HZ_60;
 	dsim->hz = GS101_HZ_60;
 	dsim->hz_modus = GS101_HZ_60;
@@ -1749,7 +1749,7 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 	dsim->seq.base[GS101_RG_BIAS] = dsim->bias;
 	dsim->seq.sysreg = dsim->sysreg;
 
-	/* TE-Pin: Zustände heißen nicht „default“, also wählt der Kern beim Probe nichts */
+	/* TE pin: the states are not called "default", so the core selects nothing at probe */
 	dsim->pins = devm_pinctrl_get(dev);
 	if (!IS_ERR_OR_NULL(dsim->pins)) {
 		dsim->te_on = pinctrl_lookup_state(dsim->pins, "hw_te_on");
@@ -1773,18 +1773,18 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "ULPS-Eintritt-Ablauf\n");
 	dsim->n_ulps_in = ret;
 
-	/* Domänen an (Bootloader): Runtime-PM „aktiv“ mit Referenz (Phase 5d.2) */
+	/* domains on (bootloader): runtime PM "active" with a reference (phase 5d.2) */
 	ret = gs101_pd_init(&dsim->pd, dev, false);
 	if (ret)
 		return ret;
-	/* Hibernation Schritt 3 wie Androids dsim_probe; devm nimmt es mit pm_runtime_disable zurück */
+	/* Hibernation step 3 like Android's dsim_probe; devm undoes it with pm_runtime_disable */
 	pm_runtime_set_autosuspend_delay(dev, GS101_DSIM_AUTOSUSPEND_MS);
 	pm_runtime_use_autosuspend(dev);
 
 	/*
-	 * Android exynos_dsim_probe meldet ruhend und _dsim_enable gleich
-	 * danach beschäftigt. Hier läuft der DSIM schon (Bootloader) – auch
-	 * wenn die Bootprüfung scheitert und simpledrm weiter überträgt.
+	 * Android exynos_dsim_probe reports idle and _dsim_enable right
+	 * afterwards busy. Here the DSIM is already running (bootloader) - even
+	 * if the boot check fails and simpledrm keeps transferring.
 	 */
 	dsim->idle_ip = exynos_get_idle_ip_index(dev_name(dev));
 	status1 = readl(dsim->regs + DSIM_LINK_STATUS1);
@@ -1795,7 +1795,7 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 			why, status1);
 
 	dsim->state = GS101_DSIM_ADOPTED;
-	/* SMC-Weg prüfen: Die PHY ist an (Bootloader), Bit 0 bleibt 1 */
+	/* Check the SMC path: the PHY is on (bootloader), bit 0 stays 1 */
 	gs101_dsim_phy_power(dsim, true);
 
 	dev_info(dev, "DSIM0 Version 0x%08x übernommen (Command-Mode), D-PHY %pa, PMU %s, SYSREG %s, TE-pinctrl %s, Init %d/Stopp %d Schritte\n",
@@ -1810,13 +1810,13 @@ static int gs101_dsim_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/* legt das Panel (DT-Kind panel@0) als DSI-Gerät an */
+	/* creates the panel (DT child panel@0) as DSI device */
 	dsim->host.dev = dev;
 	dsim->host.ops = &gs101_dsim_host_ops;
 	ret = mipi_dsi_host_register(&dsim->host);
 	if (ret)
 		return dev_err_probe(dev, ret, "DSI-Host nicht angemeldet\n");
-	/* erst jetzt: Eine Rettung braucht den angemeldeten Host (Review 5b) */
+	/* only now: a recovery needs the registered host (review 5b) */
 	dsim->recover_file = debugfs_create_file("recover", 0200, gs101_debugfs_root,
 						 dsim, &gs101_dsim_recover_fops);
 	dsim->ulps_file = debugfs_create_file("ulps-probe", 0200, gs101_debugfs_root,

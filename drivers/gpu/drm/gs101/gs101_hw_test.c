@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * KUnit-Tests der hardware-unabhängigen Helfer (gs101_hw.c).
- * Erwartungswerte aus den Register-Dumps (Pixel6-Repo,
- * docs/phase5/2026-10-13-regdump-*.txt) und der MIPI-DSI-Paketdefinition.
+ * KUnit tests of the hardware-independent helpers (gs101_hw.c).
+ * Expected values from the register dumps (Pixel6 repo,
+ * docs/phase5/2026-10-13-regdump-*.txt) and the MIPI DSI packet definition.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <kunit/test.h>
 #include <linux/errno.h>
@@ -22,7 +22,7 @@ static void gs101_test_rdma_size(struct kunit *test)
 
 static void gs101_test_trig_con(struct kunit *test)
 {
-	/* 0x3061 = Hook 00-enable-fb.sh (Dauerübertragung), 0x3070 = maskiert */
+	/* 0x3061 = hook 00-enable-fb.sh (continuous transfer), 0x3070 = masked */
 	KUNIT_EXPECT_EQ(test, gs101_trig_con(0x3061, false), 0x3070U);
 	KUNIT_EXPECT_EQ(test, gs101_trig_con(0x3070, true), 0x3061U);
 	KUNIT_EXPECT_EQ(test, gs101_trig_con(0x3061, true), 0x3061U);
@@ -37,7 +37,7 @@ static void gs101_test_shd_up_req(struct kunit *test)
 
 static void gs101_test_dpp_format(struct kunit *test)
 {
-	/* Vorgabe = Bootloader-Belegung; Gegenprobe am Gerät in Aufgabe 5 */
+	/* Default = bootloader assignment; cross-check on the device in task 5 */
 	KUNIT_EXPECT_EQ(test, gs101_dpp_format(DRM_FORMAT_ARGB8888), 0);
 	KUNIT_EXPECT_EQ(test, gs101_dpp_format(DRM_FORMAT_XRGB8888), 4);
 	KUNIT_EXPECT_EQ(test, gs101_dpp_format(DRM_FORMAT_RGB565), -EINVAL);
@@ -45,17 +45,17 @@ static void gs101_test_dpp_format(struct kunit *test)
 
 static void gs101_test_dpp_addr(struct kunit *test)
 {
-	/* CMA bei 0xf0800000 (r13): ganzer Puffer unter 4 GiB */
+	/* CMA at 0xf0800000 (r13): whole buffer below 4 GiB */
 	KUNIT_EXPECT_EQ(test, gs101_dpp_check_addr(0xf0800000, 4352 * 2400), 0);
-	/* Ende genau an der 4-GiB-Grenze ist noch erlaubt */
+	/* End exactly at the 4 GiB boundary is still allowed */
 	KUNIT_EXPECT_EQ(test, gs101_dpp_check_addr(0x100000000ULL - 4096, 4096), 0);
-	/* Start über 4 GiB bzw. Puffer über die Grenze: abgelehnt */
+	/* Start above 4 GiB or buffer across the boundary: rejected */
 	KUNIT_EXPECT_EQ(test, gs101_dpp_check_addr(0x100000000ULL, 4096), -EINVAL);
 	KUNIT_EXPECT_EQ(test, gs101_dpp_check_addr(0xfff00000, 4352 * 2400), -EINVAL);
 	KUNIT_EXPECT_EQ(test, gs101_dpp_check_addr(0, 4096), -EINVAL);
 }
 
-/* 5e.3 Schritt 3: Fehleradresse der SysMMU gegen das Bild der Ebene */
+/* 5e.3 step 3: SysMMU fault address against the frame of the plane */
 static void gs101_test_dpp_addr_in_frame(struct kunit *test)
 {
 	const u32 size = gs101_rdma_size(1088, 2400);
@@ -64,13 +64,13 @@ static void gs101_test_dpp_addr_in_frame(struct kunit *test)
 
 	KUNIT_EXPECT_TRUE(test, gs101_dpp_addr_in_frame(base, base, size));
 	KUNIT_EXPECT_TRUE(test, gs101_dpp_addr_in_frame(base + len - 1, base, size));
-	/* erstes Byte hinter dem Bild (Vorabruf) und davor */
+	/* first byte after the frame (prefetch) and before it */
 	KUNIT_EXPECT_FALSE(test, gs101_dpp_addr_in_frame(base + len, base, size));
 	KUNIT_EXPECT_FALSE(test, gs101_dpp_addr_in_frame(base - 1, base, size));
-	/* Ebene zurückgesetzt: BASEADDR 0 bzw. Größe 0 */
+	/* Plane reset: BASEADDR 0 or size 0 */
 	KUNIT_EXPECT_FALSE(test, gs101_dpp_addr_in_frame(0x1000, 0, size));
 	KUNIT_EXPECT_FALSE(test, gs101_dpp_addr_in_frame(base, base, 0));
-	/* Bild bis an die 4-GiB-Grenze: kein Überlauf */
+	/* Frame up to the 4 GiB boundary: no overflow */
 	KUNIT_EXPECT_TRUE(test, gs101_dpp_addr_in_frame(0xffffffffULL, 0xfffff000,
 						       gs101_rdma_size(1024, 1)));
 	KUNIT_EXPECT_FALSE(test, gs101_dpp_addr_in_frame(0x100000000ULL, 0xfffff000,
@@ -79,46 +79,46 @@ static void gs101_test_dpp_addr_in_frame(struct kunit *test)
 
 static void gs101_test_watchdog(struct kunit *test)
 {
-	/* kein Bild gestartet: Ereignis schicken ist sicher (Trigger ist maskiert) */
+	/* no frame started: sending the event is safe (trigger is masked) */
 	KUNIT_EXPECT_EQ(test, gs101_watchdog_action(false, 0), GS101_WD_COMPLETE);
-	/* Bild läuft (Bildstart ohne Bildende): weiter warten, Puffer noch in Benutzung */
+	/* frame running (frame start without frame done): keep waiting, buffer still in use */
 	KUNIT_EXPECT_EQ(test, gs101_watchdog_action(true, 0), GS101_WD_RETRY);
 	KUNIT_EXPECT_EQ(test, gs101_watchdog_action(true, GS101_WD_MAX_RETRIES - 1),
 			GS101_WD_RETRY);
-	/* nach 1 s aufgeben, damit der Compositor nicht ewig hängt */
+	/* give up after 1 s so the compositor does not hang forever */
 	KUNIT_EXPECT_EQ(test, gs101_watchdog_action(true, GS101_WD_MAX_RETRIES),
 			GS101_WD_COMPLETE);
 }
 
-/* 5e.1 Schritt 6: Flip-Ereignis beim Bildstart (Android) oder beim Bildende */
+/* 5e.1 step 6: flip event at frame start (Android) or at frame done */
 static void gs101_test_flip_now(struct kunit *test)
 {
-	/* wie Android: beim Bildstart des ausgelösten Commits, nie beim Bildende */
+	/* like Android: at the frame start of the triggered commit, never at frame done */
 	KUNIT_EXPECT_TRUE(test, gs101_flip_now(true, true, false, true));
 	KUNIT_EXPECT_FALSE(test, gs101_flip_now(true, false, true, true));
-	/* Bildende des vorigen Bildes, der neue Commit hat schon ausgelöst */
+	/* frame done of the previous frame, the new commit has already triggered */
 	KUNIT_EXPECT_FALSE(test, gs101_flip_now(true, false, true, false));
-	/* Bildstart ohne ausgelösten Commit (Wächter war schneller) */
+	/* frame start without a triggered commit (watchdog was faster) */
 	KUNIT_EXPECT_FALSE(test, gs101_flip_now(true, false, false, false));
 	/* Bildstart und Bildende im selben IRQ */
 	KUNIT_EXPECT_TRUE(test, gs101_flip_now(true, true, true, true));
 
-	/* Notschalter: beim Bildende, nicht beim Bildstart */
+	/* Kill switch: at frame done, not at frame start */
 	KUNIT_EXPECT_FALSE(test, gs101_flip_now(false, true, false, true));
 	KUNIT_EXPECT_TRUE(test, gs101_flip_now(false, false, true, true));
 	KUNIT_EXPECT_TRUE(test, gs101_flip_now(false, true, true, true));
-	/* Bildende eines Bildes vor dem ausgelösten Commit (Umschalten zur Laufzeit) */
+	/* frame done of a frame before the triggered commit (switch at runtime) */
 	KUNIT_EXPECT_FALSE(test, gs101_flip_now(false, false, true, false));
 
-	/* Bildende räumt den Wächter nur ohne ausstehendes Ereignis ab */
+	/* frame done clears the watchdog only without a pending event */
 	KUNIT_EXPECT_TRUE(test, gs101_done_stops_watchdog(false));
 	KUNIT_EXPECT_FALSE(test, gs101_done_stops_watchdog(true));
 }
 
-/* 5e.1 Schritt 3: Modi 60/90 Hz und nahtloser Wechsel wie decon_check_modeset */
+/* 5e.1 step 3: modes 60/90 Hz and seamless switch like decon_check_modeset */
 static void gs101_test_mode_seamless(struct kunit *test)
 {
-	/* Bildrate des Modus; Takte 168498 und 252747 kHz ergeben genau 60 und 90 */
+	/* Frame rate of the mode; clocks 168498 and 252747 kHz give exactly 60 and 90 */
 	KUNIT_EXPECT_EQ(test, gs101_mode_hz(60), 60U);
 	KUNIT_EXPECT_EQ(test, gs101_mode_hz(90), 90U);
 	KUNIT_EXPECT_EQ(test, gs101_mode_hz(0), 60U);
@@ -136,40 +136,40 @@ static void gs101_test_mode_seamless(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, gs101_mode_seamless(true, true, false, true, true, true));
 	/* Schalter seamless=0: voller Modeset */
 	KUNIT_EXPECT_FALSE(test, gs101_mode_seamless(false, true, false, true, true, true));
-	/* kein Moduswechsel: nichts zurückzunehmen */
+	/* no mode switch: nothing to undo */
 	KUNIT_EXPECT_FALSE(test, gs101_mode_seamless(true, false, false, true, true, true));
 	/* Connector wechselt */
 	KUNIT_EXPECT_FALSE(test, gs101_mode_seamless(true, true, true, true, true, true));
-	/* Einschalten aus „aus“ (auch nach dem Systemschlaf): volle Init */
+	/* Enable from "off" (also after system sleep): full init */
 	KUNIT_EXPECT_FALSE(test, gs101_mode_seamless(true, true, false, false, true, true));
-	/* Moduswechsel zusammen mit Display aus */
+	/* mode switch together with display off */
 	KUNIT_EXPECT_FALSE(test, gs101_mode_seamless(true, true, false, true, false, true));
-	/* andere Timings (nicht nur der Takt) */
+	/* different timings (not only the clock) */
 	KUNIT_EXPECT_FALSE(test, gs101_mode_seamless(true, true, false, true, true, false));
 }
 
-/* 5e.1 Schritte 3 und 5: was der Flush vor dem Bild umstellt */
+/* 5e.1 steps 3 and 5: what the flush changes before the frame */
 static void gs101_test_rate_act(struct kunit *test)
 {
-	/* alles stimmt (auch direkt nach dem Einschalten): kein Befehl */
+	/* everything matches (also right after enabling): no command */
 	KUNIT_EXPECT_EQ(test, gs101_rate_act(60, 60, 60, 60), 0U);
 	KUNIT_EXPECT_EQ(test, gs101_rate_act(90, 90, 90, 90), 0U);
-	/* Moduswechsel 60 -> 90 und zurück: Panel und DSIM */
+	/* Mode switch 60 -> 90 and back: panel and DSIM */
 	KUNIT_EXPECT_EQ(test, gs101_rate_act(90, 60, 60, 60),
 			(unsigned int)(GS101_RATE_PANEL | GS101_RATE_DSIM));
 	KUNIT_EXPECT_EQ(test, gs101_rate_act(60, 90, 90, 90),
 			(unsigned int)(GS101_RATE_PANEL | GS101_RATE_DSIM));
-	/* Leerlauf-Absenkung: Panel 60, DSIM blieb 90 -> nur der Panel-Befehl */
+	/* Idle lowering: panel 60, DSIM stayed 90 -> only the panel command */
 	KUNIT_EXPECT_EQ(test, gs101_rate_act(90, 90, 60, 90), (unsigned int)GS101_RATE_PANEL);
-	/* Wechsel auf 60 während der Absenkung: Panel merkt sich 60, DSIM folgt */
+	/* switch to 60 during the lowering: panel remembers 60, DSIM follows */
 	KUNIT_EXPECT_EQ(test, gs101_rate_act(60, 90, 60, 90),
 			(unsigned int)(GS101_RATE_PANEL | GS101_RATE_DSIM));
 	/* Panel-Befehl gescheitert (unbekannt): erneut senden */
 	KUNIT_EXPECT_EQ(test, gs101_rate_act(90, 90, 0, 90), (unsigned int)GS101_RATE_PANEL);
-	/* DSIM nach einem Panel-Fehler auf 90, Panel inzwischen sicher 60 */
+	/* DSIM at 90 after a panel error, panel meanwhile surely 60 */
 	KUNIT_EXPECT_EQ(test, gs101_rate_act(60, 60, 60, 90), (unsigned int)GS101_RATE_DSIM);
 
-	/* nie unter die Panel-Rate: nach einem Fehler 90 Hz */
+	/* never below the panel rate: 90 Hz after an error */
 	KUNIT_EXPECT_EQ(test, gs101_rate_dsim_after_panel(60, 1), 60U);
 	KUNIT_EXPECT_EQ(test, gs101_rate_dsim_after_panel(60, 0), 60U);
 	KUNIT_EXPECT_EQ(test, gs101_rate_dsim_after_panel(90, 1), 90U);
@@ -181,22 +181,22 @@ static void gs101_test_rate_act(struct kunit *test)
 static void gs101_test_idle(struct kunit *test)
 {
 	KUNIT_EXPECT_TRUE(test, gs101_idle_wanted(true, 90, 0));
-	/* Schalter aus, Modus 60 Hz, Bildrate von Hand festgelegt */
+	/* switch off, mode 60 Hz, frame rate fixed by hand */
 	KUNIT_EXPECT_FALSE(test, gs101_idle_wanted(false, 90, 0));
 	KUNIT_EXPECT_FALSE(test, gs101_idle_wanted(true, 60, 0));
 	KUNIT_EXPECT_FALSE(test, gs101_idle_wanted(true, 90, 90));
 	KUNIT_EXPECT_FALSE(test, gs101_idle_wanted(true, 90, 60));
 
-	/* Androids untere Zone: 11/255 = 37 nit = DBV 146; bis dahin bleibt es bei 90 Hz */
+	/* Android's lower zone: 11/255 = 37 nit = DBV 146; up to there it stays at 90 Hz */
 	KUNIT_EXPECT_EQ(test, S6E3FC3_IDLE_MIN_DBV, 146);
 	KUNIT_EXPECT_FALSE(test, s6e3fc3_idle_dbv_ok(4, S6E3FC3_IDLE_MIN_DBV));
 	KUNIT_EXPECT_FALSE(test, s6e3fc3_idle_dbv_ok(146, S6E3FC3_IDLE_MIN_DBV));
 	KUNIT_EXPECT_TRUE(test, s6e3fc3_idle_dbv_ok(147, S6E3FC3_IDLE_MIN_DBV));
 	KUNIT_EXPECT_TRUE(test, s6e3fc3_idle_dbv_ok(2047, S6E3FC3_IDLE_MIN_DBV));
-	/* Helligkeit unbekannt (Panel noch nie selbst gesetzt): nicht umschalten */
+	/* brightness unknown (panel never set by us): do not switch */
 	KUNIT_EXPECT_FALSE(test, s6e3fc3_idle_dbv_ok(-1, S6E3FC3_IDLE_MIN_DBV));
 	KUNIT_EXPECT_FALSE(test, s6e3fc3_idle_dbv_ok(-1, -5));
-	/* Schwelle 0 (Messhilfe): jede bekannte Helligkeit über 0 */
+	/* threshold 0 (measuring aid): every known brightness above 0 */
 	KUNIT_EXPECT_TRUE(test, s6e3fc3_idle_dbv_ok(4, 0));
 }
 
@@ -206,7 +206,7 @@ static void gs101_test_rate_soll(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_rate_soll(0, 90, true), 60);
 	KUNIT_EXPECT_EQ(test, gs101_rate_soll(0, 60, true), 60);
 	KUNIT_EXPECT_EQ(test, gs101_rate_soll(0, 60, false), 60);
-	/* von Hand festgelegt gilt immer (Diagnose) */
+	/* fixed by hand always applies (diagnostics) */
 	KUNIT_EXPECT_EQ(test, gs101_rate_soll(90, 60, true), 90);
 }
 
@@ -218,14 +218,14 @@ static void gs101_test_video_takt(struct kunit *test)
 	for (i = 1; i < GS101_VIDEO_BILDER; i++)
 		KUNIT_EXPECT_FALSE(test, gs101_video_takt(&n, i % 2 ? 33333 : 44444));
 	KUNIT_EXPECT_TRUE(test, gs101_video_takt(&n, 33333));
-	/* ausgelassenes Bild und Pause ändern nichts */
+	/* skipped frame and pause change nothing */
 	KUNIT_EXPECT_TRUE(test, gs101_video_takt(&n, 83333));
 	KUNIT_EXPECT_TRUE(test, gs101_video_takt(&n, 33333));
-	/* Bedienung: das erste schnelle Bild beendet es, auch am 60-Hz-Raster */
+	/* interaction: the first fast frame ends it, also on the 60 Hz grid */
 	KUNIT_EXPECT_FALSE(test, gs101_video_takt(&n, 16667));
 	KUNIT_EXPECT_EQ(test, n, 0);
 	KUNIT_EXPECT_FALSE(test, gs101_video_takt(&n, 33333));
-	/* nur seltene Bilder (Uhr, Cursor): nie */
+	/* only rare frames (clock, cursor): never */
 	n = 0;
 	for (i = 0; i < 200; i++)
 		KUNIT_EXPECT_FALSE(test, gs101_video_takt(&n, 500000));
@@ -242,75 +242,75 @@ static void gs101_test_decon_stop_state(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_decon_stop_state(0, 0, 0), GS101_DECON_OFF);
 	/* per-frame gescheitert, sofort gelungen, Reset gelungen */
 	KUNIT_EXPECT_EQ(test, gs101_decon_stop_state(-ETIMEDOUT, 0, 0), GS101_DECON_OFF);
-	/* beide Stopps gescheitert: kein Reset (wie CAL), nicht „fehler“ */
+	/* both stops failed: no reset (like CAL), not "error" */
 	KUNIT_EXPECT_EQ(test, gs101_decon_stop_state(-ETIMEDOUT, -ETIMEDOUT, -ECANCELED),
 			GS101_DECON_OFF_NORESET);
-	/* Reset-Bit löscht sich nicht */
+	/* reset bit does not clear itself */
 	KUNIT_EXPECT_EQ(test, gs101_decon_stop_state(0, 0, -ETIMEDOUT), GS101_DECON_ERROR);
 }
 
-/* Review 5c: Start, DPP-Reset und Einschalten hängen am DECON-Zustand */
+/* Review 5c: start, DPP reset and enable depend on the DECON state */
 static void gs101_test_decon_decisions(struct kunit *test)
 {
-	/* Start nur eingerichtet und mit fertiger Ebene */
+	/* start only when set up and with a ready plane */
 	KUNIT_EXPECT_TRUE(test, gs101_decon_may_start(GS101_DECON_ADOPTED, true));
 	KUNIT_EXPECT_TRUE(test, gs101_decon_may_start(GS101_DECON_ON, true));
 	KUNIT_EXPECT_FALSE(test, gs101_decon_may_start(GS101_DECON_ON, false));
 	KUNIT_EXPECT_FALSE(test, gs101_decon_may_start(GS101_DECON_ERROR, true));
 	KUNIT_EXPECT_FALSE(test, gs101_decon_may_start(GS101_DECON_OFF_NORESET, true));
 	KUNIT_EXPECT_FALSE(test, gs101_decon_may_start(GS101_DECON_OFF, true));
-	/* DPP-Reset nur, wenn der DECON steht: nicht nach gescheitertem Stopp */
+	/* DPP reset only if the DECON is stopped: not after a failed stop */
 	KUNIT_EXPECT_TRUE(test, gs101_decon_may_reset_dpp(GS101_DECON_OFF));
 	KUNIT_EXPECT_TRUE(test, gs101_decon_may_reset_dpp(GS101_DECON_ERROR));
 	KUNIT_EXPECT_FALSE(test, gs101_decon_may_reset_dpp(GS101_DECON_OFF_NORESET));
-	/* Einschalten: übernommen/an nichts, aus Init, fehler Reset + Init,
-	 * aus-ohne-reset erst erneut stoppen (CAL: Reset nur nach Stopp) */
+	/* Enable: adopted/on nothing, off init, error reset + init,
+	 * off-without-reset stop again first (CAL: reset only after stop) */
 	KUNIT_EXPECT_EQ(test, gs101_decon_enable_act(GS101_DECON_ADOPTED), GS101_DECON_ACT_KEEP);
 	KUNIT_EXPECT_EQ(test, gs101_decon_enable_act(GS101_DECON_ON), GS101_DECON_ACT_KEEP);
 	KUNIT_EXPECT_EQ(test, gs101_decon_enable_act(GS101_DECON_OFF), GS101_DECON_ACT_INIT);
 	KUNIT_EXPECT_EQ(test, gs101_decon_enable_act(GS101_DECON_ERROR), GS101_DECON_ACT_RESET_INIT);
 	KUNIT_EXPECT_EQ(test, gs101_decon_enable_act(GS101_DECON_OFF_NORESET),
 			GS101_DECON_ACT_STOP_RESET_INIT);
-	/* Hibernation: kein Start, Ebene darf zurückgesetzt werden, Austritt = volle Init */
+	/* Hibernation: no start, plane may be reset, exit = full init */
 	KUNIT_EXPECT_FALSE(test, gs101_decon_may_start(GS101_DECON_HIBERNATION, true));
 	KUNIT_EXPECT_TRUE(test, gs101_decon_may_reset_dpp(GS101_DECON_HIBERNATION));
 	KUNIT_EXPECT_EQ(test, gs101_decon_enable_act(GS101_DECON_HIBERNATION),
 			GS101_DECON_ACT_INIT);
 }
 
-/* Hibernation (Schritt 4): CRTC aus wie Androids decon_disable */
+/* Hibernation (step 4): CRTC off like Android's decon_disable */
 static void gs101_test_decon_disable_act(struct kunit *test)
 {
-	/* Eintritt nur aus „läuft“ (an, übernommen) */
+	/* entry only from "running" (on, adopted) */
 	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_ON, true),
 			GS101_DECON_DIS_HIBER_ENTER);
 	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_ADOPTED, true),
 			GS101_DECON_DIS_HIBER_ENTER);
-	/* schon in der Hibernation: nichts (Android: enter nur aus ON) */
+	/* already in hibernation: nothing (Android: enter only from ON) */
 	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_HIBERNATION, true),
 			GS101_DECON_DIS_NONE);
-	/* Display aus aus der Hibernation: nur Zustand, kein Registerzugriff */
+	/* display off from hibernation: state only, no register access */
 	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_HIBERNATION, false),
 			GS101_DECON_DIS_HIBER_OFF);
-	/* Display aus wie bisher */
+	/* display off as before */
 	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_ON, false),
 			GS101_DECON_DIS_STOP);
 	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_ADOPTED, false),
 			GS101_DECON_DIS_STOP);
-	/* Fehlerzustände: gewohnter Weg, auch beim Eintritt */
+	/* error states: usual path, also on entry */
 	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_ERROR, true),
 			GS101_DECON_DIS_STOP);
 	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_OFF_NORESET, true),
 			GS101_DECON_DIS_STOP);
 	KUNIT_EXPECT_EQ(test, gs101_decon_disable_act(GS101_DECON_OFF, true),
 			GS101_DECON_DIS_STOP);
-	/* Zustand nach dem Eintritts-Stopp: nur „gestoppt und zurückgesetzt“ wird hibernation */
+	/* state after the entry stop: only "stopped and reset" becomes hibernation */
 	KUNIT_EXPECT_EQ(test, gs101_decon_hiber_state(GS101_DECON_OFF),
 			GS101_DECON_HIBERNATION);
 	KUNIT_EXPECT_EQ(test, gs101_decon_hiber_state(GS101_DECON_OFF_NORESET),
 			GS101_DECON_OFF_NORESET);
 	KUNIT_EXPECT_EQ(test, gs101_decon_hiber_state(GS101_DECON_ERROR), GS101_DECON_ERROR);
-	/* Runtime-Rückrufe (cmu_dpu-Gates) nie bei laufendem DECON */
+	/* runtime callbacks (cmu_dpu gates) never with the DECON running */
 	KUNIT_EXPECT_FALSE(test, gs101_decon_rpm_ok(GS101_DECON_ON));
 	KUNIT_EXPECT_FALSE(test, gs101_decon_rpm_ok(GS101_DECON_ADOPTED));
 	KUNIT_EXPECT_TRUE(test, gs101_decon_rpm_ok(GS101_DECON_OFF));
@@ -319,7 +319,7 @@ static void gs101_test_decon_disable_act(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, gs101_decon_rpm_ok(GS101_DECON_OFF_NORESET));
 }
 
-/* Hibernation (Schritt 4): Encoder aus wie Androids dsim_encoder_disable */
+/* Hibernation (step 4): encoder off like Android's dsim_encoder_disable */
 static void gs101_test_dsim_disable_act(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, gs101_dsim_disable_act(false, false), GS101_DSIM_DIS_STOP);
@@ -331,14 +331,14 @@ static void gs101_test_dsim_disable_act(struct kunit *test)
 /* Hibernation (Schritt 4): Androids is_hibernaton_blocked/_exynos_hibernation_run */
 static void gs101_test_hiber_try(struct kunit *test)
 {
-	/* frei und läuft: Eintritt */
+	/* free and running: entry */
 	KUNIT_EXPECT_EQ(test, gs101_hiber_try(true, 0, GS101_DECON_ON), GS101_HIBER_TRY_ENTER);
 	KUNIT_EXPECT_EQ(test, gs101_hiber_try(true, 0, GS101_DECON_ADOPTED),
 			GS101_HIBER_TRY_ENTER);
-	/* gesperrt oder ausgeschaltet bei laufendem DECON: -EBUSY */
+	/* blocked or disabled with the DECON running: -EBUSY */
 	KUNIT_EXPECT_EQ(test, gs101_hiber_try(true, 1, GS101_DECON_ON), GS101_HIBER_TRY_BUSY);
 	KUNIT_EXPECT_EQ(test, gs101_hiber_try(false, 0, GS101_DECON_ON), GS101_HIBER_TRY_BUSY);
-	/* DECON läuft nicht (aus, schon Hibernation, Fehler): nichts */
+	/* DECON not running (off, already hibernation, error): nothing */
 	KUNIT_EXPECT_EQ(test, gs101_hiber_try(true, 0, GS101_DECON_HIBERNATION),
 			GS101_HIBER_TRY_SKIP);
 	KUNIT_EXPECT_EQ(test, gs101_hiber_try(true, 0, GS101_DECON_OFF), GS101_HIBER_TRY_SKIP);
@@ -347,7 +347,7 @@ static void gs101_test_hiber_try(struct kunit *test)
 			GS101_HIBER_TRY_SKIP);
 }
 
-/* Phase 5d.2: Domänen nur bei gestopptem und zurückgesetztem DECON abgeben */
+/* Phase 5d.2: release domains only with the DECON stopped and reset */
 static void gs101_test_pd_decisions(struct kunit *test)
 {
 	KUNIT_EXPECT_TRUE(test, gs101_decon_may_power_off(GS101_DECON_OFF));
@@ -355,9 +355,9 @@ static void gs101_test_pd_decisions(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, gs101_decon_may_power_off(GS101_DECON_ON));
 	KUNIT_EXPECT_FALSE(test, gs101_decon_may_power_off(GS101_DECON_OFF_NORESET));
 	KUNIT_EXPECT_FALSE(test, gs101_decon_may_power_off(GS101_DECON_ERROR));
-	/* Hibernation: gestoppt und zurückgesetzt wie aus */
+	/* Hibernation: stopped and reset like off */
 	KUNIT_EXPECT_TRUE(test, gs101_decon_may_power_off(GS101_DECON_HIBERNATION));
-	/* CMU_DISP: Bootloader-Werte → nichts zu tun; Reset-Werte (Vorab-Test 3) → zurückschreiben */
+	/* CMU_DISP: bootloader values → nothing to do; reset values (pre-test 3) → write back */
 	KUNIT_EXPECT_FALSE(test, gs101_disp_needs_restore(0x10, 0xF1000000));
 	KUNIT_EXPECT_TRUE(test, gs101_disp_needs_restore(0, 0));
 	KUNIT_EXPECT_TRUE(test, gs101_disp_needs_restore(0, 0xF1000000));
@@ -374,11 +374,11 @@ static void gs101_test_layout(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_dpp_check_layout(&l), 0);
 
 	l = gs101_full;
-	l.pitch = 4322;		/* kein Vielfaches von 4 */
+	l.pitch = 4322;		/* not a multiple of 4 */
 	KUNIT_EXPECT_EQ(test, gs101_dpp_check_layout(&l), -EINVAL);
 
 	l = gs101_full;
-	l.pitch = 4316;		/* kürzer als eine Zeile */
+	l.pitch = 4316;		/* shorter than one line */
 	KUNIT_EXPECT_EQ(test, gs101_dpp_check_layout(&l), -EINVAL);
 
 	l = gs101_full;
@@ -432,7 +432,7 @@ static void gs101_test_decon_boot(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_decon_check_boot(&b, &why), -ENODEV);
 
 	b = gs101_boot;
-	b.win_end = 0x04AF0437;	/* halbe Höhe */
+	b.win_end = 0x04AF0437;	/* half height */
 	KUNIT_EXPECT_EQ(test, gs101_decon_check_boot(&b, &why), -ENODEV);
 }
 
@@ -504,10 +504,10 @@ static void gs101_test_dsi_rx(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, buf[2], 0xC3);
 }
 
-/* 5e.1 Schritt 1: Kennwerte der Bildabstände */
+/* 5e.1 step 1: statistics of the frame intervals */
 static void gs101_test_frame_stat(struct kunit *test)
 {
-	/* 90 Hz mit einem ausgelassenen TE und einer Pause davor */
+	/* 90 Hz with one skipped TE and a pause before it */
 	u32 v[] = { 250000, 11112, 11098, 22240, 11120, 11105 };
 	struct gs101_frame_stat st;
 	u32 one = 16667;
@@ -539,7 +539,7 @@ static void gs101_test_frame_stat(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, st.mean, 16667U);
 	KUNIT_EXPECT_EQ(test, st.cls[GS101_FRAME_60], 1U);
 
-	/* ohne Messwert: alles 0, kein Zugriff auf das Feld */
+	/* no measurement: everything 0, no access to the array */
 	gs101_frame_stat(NULL, 0, &st);
 	KUNIT_EXPECT_EQ(test, st.n, 0U);
 	KUNIT_EXPECT_EQ(test, st.max, 0U);

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * DRM-Treiber für die Anzeige des Google gs101 (Pixel 6), Phase 5a:
- * übernimmt die vom Bootloader eingerichtete Kette DECON0 → DSC → DSIM0
- * → Panel. Spec: Pixel6-Repo, docs/superpowers/specs/
+ * DRM driver for the display of the Google gs101 (Pixel 6), phase 5a:
+ * takes over the chain DECON0 → DSC → DSIM0 → panel set up by the
+ * bootloader. Spec: Pixel6 repo, docs/superpowers/specs/
  * 2026-10-13-pixel6-phase5a-display-treiber-design.md
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <linux/aperture.h>
 #include <linux/clk.h>
@@ -40,9 +40,9 @@ module_param_named(pd_keep, gs101_pd_keep, bool, 0644);
 MODULE_PARM_DESC(pd_keep, "Energiedomänen DPU/DISP bei Display aus nicht abschalten (Verhalten 5d.1, Notschalter Spec 5d.2 3.4)");
 
 /*
- * devm: Referenz abgeben und – solange das Gerät laut Runtime-PM aktiv ist –
- * die Takte, die dieser Zustand hält (Probe-Fehler, Review 5d.2). Läuft
- * nach pm_runtime_disable (devm gibt in umgekehrter Reihenfolge frei).
+ * devm: drop the reference and - as long as runtime PM considers the device
+ * active - the clocks that this state holds (probe error, review 5d.2). Runs
+ * after pm_runtime_disable (devm releases in reverse order).
  */
 static void gs101_pd_release(void *data)
 {
@@ -58,11 +58,11 @@ static void gs101_pd_release(void *data)
 }
 
 /*
- * Probe: Die Domänen sind an (Bootloader), die Takte laufen. Runtime-PM
- * „aktiv“ mit gehaltener Referenz, Takte einschalten (zählt nur hoch) –
- * „aktiv“ heißt ab Hibernation Schritt 4 immer „Takte an“ (siehe unten).
- * Scheitert der Probe danach, gibt devm beides wieder ab; die Domänen
- * bleiben trotzdem an, weil genpd vor sync_state nichts abschaltet.
+ * Probe: the domains are on (bootloader), the clocks are running. Runtime PM
+ * "active" with a held reference, enable the clocks (only counts up) -
+ * from hibernation step 4 on "active" always means "clocks on" (see below).
+ * If the probe fails afterwards, devm releases both again; the domains
+ * stay on anyway, because genpd switches nothing off before sync_state.
  */
 int gs101_pd_init(struct gs101_pd *pd, struct device *dev, bool clocks)
 {
@@ -78,11 +78,11 @@ int gs101_pd_init(struct gs101_pd *pd, struct device *dev, bool clocks)
 			return dev_err_probe(dev, ret, "cmu_dpu-Takte\n");
 	}
 	/*
-	 * 5e.3 Schritt 4: „aktiv“ setzen weckt die Lieferanten des Geräts –
-	 * beim DECON die drei SysMMUs der DPU (Gerätelinks mit
-	 * DL_FLAG_PM_RUNTIME). Scheitert das, bliebe das Gerät „suspended“,
-	 * während der Treiber es für aktiv hielte: dann lieber kein Probe
-	 * (simpledrm bleibt).
+	 * 5e.3 step 4: setting "active" wakes the suppliers of the device -
+	 * for the DECON the three SysMMUs of the DPU (device links with
+	 * DL_FLAG_PM_RUNTIME). If that fails, the device would stay "suspended"
+	 * while the driver considered it active: then better no probe
+	 * (simpledrm stays).
 	 */
 	ret = pm_runtime_set_active(dev);
 	if (ret) {
@@ -99,8 +99,8 @@ int gs101_pd_init(struct gs101_pd *pd, struct device *dev, bool clocks)
 }
 
 /*
- * Display an, vor dem ersten Registerzugriff: Domänen an. Die cmu_dpu-Takte
- * von DECON und DPP schaltet ihr Runtime-Resume ein (gs101_pd_clk_on).
+ * Display on, before the first register access: domains on. The cmu_dpu
+ * clocks of DECON and DPP are enabled by their runtime resume (gs101_pd_clk_on).
  */
 int gs101_pd_on(struct gs101_pd *pd)
 {
@@ -118,7 +118,7 @@ int gs101_pd_on(struct gs101_pd *pd)
 	return 0;
 }
 
-/* Display aus, nach dem Stopp: Referenz abgeben (außer pd_keep); Takte im Runtime-Suspend */
+/* Display off, after the stop: drop the reference (unless pd_keep); clocks in runtime suspend */
 void gs101_pd_off(struct gs101_pd *pd)
 {
 	if (!pd->held || READ_ONCE(gs101_pd_keep))
@@ -129,9 +129,9 @@ void gs101_pd_off(struct gs101_pd *pd)
 }
 
 /*
- * Hibernation (Schritt 4), DSIM-Eintritt wie Androids dsim_encoder_disable
- * (pm_runtime_put_sync): Referenz synchron abgeben, auch bei pd_keep – der
- * DSIM soll in ULPS gehen; die Domänen hält dann der DECON (pd_keep).
+ * Hibernation (step 4), DSIM entry like Android's dsim_encoder_disable
+ * (pm_runtime_put_sync): drop the reference synchronously, even with pd_keep -
+ * the DSIM is to enter ULPS; the domains are then held by the DECON (pd_keep).
  */
 void gs101_pd_put_sync(struct gs101_pd *pd)
 {
@@ -143,19 +143,19 @@ void gs101_pd_put_sync(struct gs101_pd *pd)
 }
 
 /*
- * Hibernation Schritt 4, Punkt 7 des Auftrags: Die cmu_dpu-Gates von DECON
- * und DPP hängen an deren Runtime-PM-Zustand wie bei Androids
- * decon_runtime_suspend/_resume (aclk). Damit gilt: Runtime-PM aktiv ⇒
- * Domäne an und Takte an. Den DSIM hält der Gerätelink DSIM → DECON
- * (gs101_dsim.c): DSIM aktiv ⇒ DECON aktiv ⇒ Takte an. Die Lesewege
- * prüfen „aktiv“ über gs101_pd_active() (pm_runtime_get_if_active): Der
- * Status ist erst nach dem Resume-Rückruf ACTIVE und schon vor dem
- * Suspend-Rückruf SUSPENDING, und bei abgeschaltetem Runtime-PM
- * (Systemschlaf ab suspend_late) liefert die Abfrage -EINVAL – dann wird
- * nichts gelesen. Im Systemschlaf hält die Referenz aus device_prepare()
- * die Geräte aktiv; darum schalten DECON und DPP ihre Gates in
- * suspend_late per pm_runtime_force_suspend() ab und in resume_early bzw.
- * beim nächsten Display an wieder ein.
+ * Hibernation step 4, item 7 of the task: the cmu_dpu gates of DECON
+ * and DPP follow their runtime PM state as in Android's
+ * decon_runtime_suspend/_resume (aclk). Thus: runtime PM active ⇒
+ * domain on and clocks on. The DSIM is held by the device link DSIM → DECON
+ * (gs101_dsim.c): DSIM active ⇒ DECON active ⇒ clocks on. The read paths
+ * check "active" via gs101_pd_active() (pm_runtime_get_if_active): the
+ * status is ACTIVE only after the resume callback and already
+ * SUSPENDING before the suspend callback, and with runtime PM disabled
+ * (system sleep from suspend_late on) the query returns -EINVAL - then
+ * nothing is read. In system sleep the reference from device_prepare()
+ * keeps the devices active; therefore DECON and DPP switch their gates off
+ * in suspend_late via pm_runtime_force_suspend() and on again in
+ * resume_early or at the next display on.
  */
 int gs101_pd_clk_on(struct gs101_pd *pd)
 {
@@ -188,7 +188,7 @@ void __iomem *gs101_map(struct platform_device *pdev, const char *name,
 	return base;
 }
 
-/* gleiche Zeilen wie scripts/dpu-regdump.py: diff gegen die Dumps geht direkt */
+/* same lines as scripts/dpu-regdump.py: diff against the dumps works directly */
 void gs101_dump_ranges(struct seq_file *s, const char *blk, void __iomem *base,
 		       phys_addr_t phys, const struct gs101_reg_range *r, size_t n)
 {
@@ -202,7 +202,7 @@ void gs101_dump_ranges(struct seq_file *s, const char *blk, void __iomem *base,
 				   readl(base + off));
 }
 
-/* Reihenfolge = Bind-Reihenfolge: DPP (Ebene) vor DECON (CRTC) vor DSIM */
+/* Order = bind order: DPP (plane) before DECON (CRTC) before DSIM */
 static struct platform_driver * const gs101_drivers[] = {
 	&gs101_dpp_driver,
 	&gs101_decon_driver,
@@ -223,20 +223,20 @@ static const struct drm_driver gs101_drm_driver = {
 };
 
 /*
- * Ohne Vblank-Unterstützung: Das Flip-Ereignis schickt der DECON bei
- * „Bildende“ (oder der Wächter). Darum hier auf flip_done warten statt
- * auf Vblanks; erst danach dürfen alte Puffer freigegeben werden.
- * Hibernation (Schritt 4): Ein- und Austritt bestehen aus dem Ab- und
- * Einschalten der Ausgänge; deren Dauer geht an die Steuerung (debugfs).
+ * Without vblank support: the DECON sends the flip event at
+ * "frame done" (or the watchdog). Therefore wait for flip_done here instead
+ * of vblanks; only then may old buffers be released.
+ * Hibernation (step 4): entry and exit consist of disabling and
+ * enabling the outputs; their duration goes to the controller (debugfs).
  */
 /*
- * Hibernation: drm_atomic_helper_update_legacy_modeset_state() (aus
- * modeset_disables) leitet den Legacy-DPMS-Wert aus crtc_state->active ab und
- * meldet in der Hibernation (active = 0, self_refresh_active = 1) „Off“, obwohl
- * das Panel sein Bild weiter zeigt. Bewusste Abweichung: Der Wert bleibt „On“,
- * denn er ist der einzige Display-Zustand, den Userspace ohne Compositor lesen
- * kann (sysfs „dpms“; der Einschlafdienst schliefe sonst bei stehendem Bild
- * ein). Android liest ihn nicht, daher dort ohne Folgen.
+ * Hibernation: drm_atomic_helper_update_legacy_modeset_state() (from
+ * modeset_disables) derives the legacy DPMS value from crtc_state->active and
+ * reports "Off" in hibernation (active = 0, self_refresh_active = 1), although
+ * the panel keeps showing its frame. Deliberate deviation: the value stays "On",
+ * because it is the only display state that userspace can read without a
+ * compositor (sysfs "dpms"; the suspend service would otherwise go to sleep
+ * with a static frame). Android does not read it, so no consequences there.
  */
 static void gs101_drm_hiber_legacy_dpms(struct drm_atomic_commit *state)
 {
@@ -278,13 +278,13 @@ static void gs101_drm_commit_tail(struct drm_atomic_commit *state)
 }
 
 /*
- * Hibernation (Schritt 4): äußerer Tail wie Androids commit_tail
- * (exynos_drm_drv.c): Betrifft der Commit einen aktiven CRTC (alt oder
- * neu), ist die Hibernation vom Warten auf die Fences bis nach dem inneren
- * Tail gesperrt; danach stellt unblock_enter den 50-ms-Zeitgeber neu.
- * Sonst wie commit_tail in drm_atomic_helper.c; ohne
- * drm_self_refresh_helper_update_avg_times – der Port nutzt die
- * Self-Refresh-Helfer des DRM-Kerns nicht (Android ebenso).
+ * Hibernation (step 4): outer tail like Android's commit_tail
+ * (exynos_drm_drv.c): if the commit affects an active CRTC (old or
+ * new), hibernation is blocked from waiting for the fences until after the
+ * inner tail; afterwards unblock_enter re-arms the 50 ms timer.
+ * Otherwise like commit_tail in drm_atomic_helper.c; without
+ * drm_self_refresh_helper_update_avg_times - the port does not use the
+ * self-refresh helpers of the DRM core (Android likewise).
  */
 static void gs101_drm_commit_tail_outer(struct drm_atomic_commit *state)
 {
@@ -306,7 +306,7 @@ static void gs101_drm_commit_tail_outer(struct drm_atomic_commit *state)
 	drm_atomic_helper_wait_for_dependencies(state);
 	funcs->atomic_commit_tail(state);
 
-	/* nach hw_done nur noch die CRTC-Zeiger, nicht die Zustände */
+	/* after hw_done only the CRTC pointers, not the states */
 	for_each_new_crtc_in_state(state, crtc, new_cs, i)
 		if (mask & drm_crtc_mask(crtc))
 			gs101_hiber_unblock_enter(gs101_decon_hiber(crtc));
@@ -322,14 +322,14 @@ static void gs101_drm_commit_work(struct work_struct *work)
 }
 
 /*
- * Hibernation (Schritt 4): drm_atomic_helper_commit mit Androids
- * Stall-Regel (exynos_atomic_commit): War der alte Zustand Self-Refresh,
- * wartet ein nicht blockierender Commit auf den vorigen, statt -EBUSY zu
- * liefern – sonst bekäme phoc beim ersten Bild nach dem Eintritt, solange
- * der Eintritts-Commit sein flip_done noch nicht hat, „Device or resource
- * busy“ (Plan Risiko 3). Der Commit bleibt nicht blockierend (Arbeit auf
- * system_dfl_wq wie bisher). Sonst Zeile für Zeile wie der DRM-Helfer,
- * damit sich mit Hibernation aus nichts ändert.
+ * Hibernation (step 4): drm_atomic_helper_commit with Android's
+ * stall rule (exynos_atomic_commit): if the old state was self refresh,
+ * a non-blocking commit waits for the previous one instead of returning
+ * -EBUSY - otherwise phoc would get "Device or resource busy" at the first
+ * frame after the entry, as long as the entry commit has not got its
+ * flip_done yet (plan risk 3). The commit stays non-blocking (work on
+ * system_dfl_wq as before). Otherwise line by line like the DRM helper,
+ * so that nothing changes with hibernation off.
  */
 static int gs101_drm_atomic_commit(struct drm_device *dev,
 				   struct drm_atomic_commit *state, bool nonblock)
@@ -390,7 +390,7 @@ err:
 }
 
 static const struct drm_mode_config_funcs gs101_mode_config_funcs = {
-	/* „dirty“: CPU-Zeichner (fbdev-Konsole) lösen so einen Commit aus */
+	/* "dirty": CPU renderers (fbdev console) trigger such a commit */
 	.fb_create = drm_gem_fb_create_with_dirty,
 	.atomic_check = drm_atomic_helper_check,
 	.atomic_commit = gs101_drm_atomic_commit,
@@ -401,13 +401,13 @@ static const struct drm_mode_config_helper_funcs gs101_mode_config_helpers = {
 };
 
 /*
- * simple-framebuffer wartet auf dieselben Regulatoren wie das Panel und
- * bindet sonst womöglich erst nach uns – aperture erfasst nur schon
- * gebundene Geräte. Zwei Anzeige-Geräte zwingen phoc in den Mehr-GPU-Modus
- * mit Pufferimporten, die der DPP nicht kann (32 Bit, zusammenhängend):
- * Der Greeter stürzt dann ab (2026-10-13, r15). Darum das Gerät endgültig
- * entfernen. Ist gs101-drm gesperrt, läuft das hier nicht: simpledrm bleibt
- * als Rückfall.
+ * simple-framebuffer waits for the same regulators as the panel and
+ * may otherwise bind only after us - aperture only covers already
+ * bound devices. Two display devices force phoc into multi-GPU mode
+ * with buffer imports that the DPP cannot handle (32 bit, contiguous):
+ * the greeter then crashes (2026-10-13, r15). Therefore remove the device
+ * for good. If gs101-drm is blacklisted, this does not run: simpledrm stays
+ * as fallback.
  */
 static void gs101_drm_remove_simplefb(struct drm_device *drm)
 {
@@ -456,7 +456,7 @@ static int gs101_drm_bind(struct device *dev)
 
 	drm_mode_config_reset(drm);
 
-	/* erst jetzt: Das Panel hält VCI bereits (Spec 4.4) */
+	/* only now: the panel already holds VCI (spec 4.4) */
 	ret = aperture_remove_all_conflicting_devices(gs101_drm_driver.name);
 	if (ret)
 		goto err_unbind;
@@ -466,12 +466,12 @@ static int gs101_drm_bind(struct device *dev)
 	if (ret)
 		goto err_unbind;
 	/*
-	 * Erst nach erfolgreichem Anmelden: Scheitert das Binden, gibt der
-	 * Component-Kern das devm-drm_device frei – System-Suspend/Shutdown
-	 * dürfen dann keinen alten Zeiger finden (Review S.1).
+	 * Only after successful registration: if binding fails, the
+	 * component core frees the devm drm_device - system suspend/shutdown
+	 * must then not find a stale pointer (review S.1).
 	 */
 	dev_set_drvdata(dev, drm);
-	/* Hibernation (Schritt 4): erst jetzt darf die Steuerung committen */
+	/* Hibernation (step 4): only now may the controller commit */
 	gs101_hiber_start(gs101_decon_hiber(drm_crtc_from_index(drm, 0)));
 
 	drm_client_setup(drm, NULL);
@@ -529,9 +529,9 @@ static void gs101_drm_remove(struct platform_device *pdev)
 }
 
 /*
- * Beim Ausschalten/Neustart das Panel sauber schlafen legen. Hibernation
- * (Schritt 4): vorher sperren und die Eintrittsarbeit abbrechen; aus dem
- * Self-Refresh schaltet drm_atomic_helper_shutdown ganz ab.
+ * On power-off/reboot put the panel to sleep cleanly. Hibernation
+ * (step 4): block and cancel the entry work first; from
+ * self refresh drm_atomic_helper_shutdown switches fully off.
  */
 static void gs101_drm_shutdown(struct platform_device *pdev)
 {
@@ -544,21 +544,21 @@ static void gs101_drm_shutdown(struct platform_device *pdev)
 }
 
 /*
- * S.1: System-Suspend wie „Display aus“ – Pipeline und Panel ab, bevor
- * genpd die Domänen DPU/DISP in der noirq-Phase anfasst (ohne das: kein
- * Bildende, DSI-Ausfall, Phosh-Absturz nach dem Aufwachen). DECON/DPP/DSIM
- * haben keine eigenen Sleep-Ops in dieser Phase (DECON und DPP erst in
- * suspend_late), die Reihenfolge zu ihnen spielt keine Rolle. Achtung
- * (Durchsicht): Der Gerätelink DSIM→DECON schiebt DSIM samt Panel und
- * Backlight in dpm_list hinter diesen Master – sie suspendieren also vor
- * ihm. Bekommen Panel oder Backlight je eigene Sleep- oder Shutdown-
- * Rückrufe, liefen die vor dem Display aus hier.
+ * S.1: system suspend like "display off" - pipeline and panel off before
+ * genpd touches the domains DPU/DISP in the noirq phase (without that: no
+ * frame done, DSI failure, Phosh crash after wakeup). DECON/DPP/DSIM
+ * have no sleep ops of their own in this phase (DECON and DPP only in
+ * suspend_late), the order relative to them does not matter. Caution
+ * (review): the device link DSIM→DECON moves DSIM together with panel and
+ * backlight in dpm_list behind this master - so they suspend before
+ * it. If panel or backlight get their own sleep or shutdown
+ * callbacks, those would run before the display off here.
  *
- * Hibernation (Schritt 4): vorher sperren und die Eintrittsarbeit
- * abbrechen, nach dem Resume entsperren. Steht die Anzeige im Self-Refresh,
- * schaltet drm_atomic_helper_suspend sie von dort ganz ab (dupliziert mit
- * active = effectively_active). Abweichung (Plan 2.3): Android tritt im
- * Suspend in die Hibernation ein (für AOD); Phosh kennt kein AOD.
+ * Hibernation (step 4): block and cancel the entry work first,
+ * unblock after resume. If the display is in self refresh,
+ * drm_atomic_helper_suspend switches it fully off from there (duplicated with
+ * active = effectively_active). Deviation (plan 2.3): Android enters
+ * hibernation on suspend (for AOD); Phosh has no AOD.
  */
 static int gs101_drm_sys_suspend(struct device *dev)
 {
@@ -615,7 +615,7 @@ static int __init gs101_drm_init(void)
 	if (ret)
 		goto err_drivers;
 
-	/* Master ohne DT-Knoten (wie exynos_drm); sammelt DPP, DECON, DSIM */
+	/* Master without DT node (like exynos_drm); collects DPP, DECON, DSIM */
 	pdev = platform_device_register_simple("gs101-drm", -1, NULL, 0);
 	if (IS_ERR(pdev)) {
 		ret = PTR_ERR(pdev);
@@ -629,7 +629,7 @@ err_drivers:
 	platform_unregister_drivers(gs101_drivers, ARRAY_SIZE(gs101_drivers));
 	return ret;
 }
-/* Kein module_exit: Entladen würde die Takte der laufenden Anzeige abgeben (Spec 4.5). */
+/* No module_exit: unloading would release the clocks of the running display (spec 4.5). */
 module_init(gs101_drm_init);
 
 MODULE_DESCRIPTION("Google gs101: Anzeige (DECON/DPP/DSIM)");

@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * DECON0 (main, Fenster 5, DSC0/1, DSIMIF0) und DPU_DMA/DPP L0 als Daten
- * (Phase 5c), nach Android cal_9845/decon_reg.c (decon_reg_init,
+ * DECON0 (main, window 5, DSC0/1, DSIMIF0) and DPU_DMA/DPP L0 as data
+ * (phase 5c), after Android cal_9845/decon_reg.c (decon_reg_init,
  * decon_reg_set_interrupts, decon_reg_start, decon_reg_stop,
- * decon_reg_set_window_control) und cal_9845/dpp_reg.c (dpp_reg_init,
- * dpp_reg_configure_params, dpp_reg_deinit). Rein, ohne Hardwarezugriff:
- * gs101_decon.c und gs101_dpp.c führen die Abläufe mit gs101_seq_run()
- * aus, KUnit (gs101_decon_seq_test.c) spielt sie gegen ein Registermodell
- * mit den gemessenen Reset-Werten ab und vergleicht mit dem Bootloader-Dump.
+ * decon_reg_set_window_control) and cal_9845/dpp_reg.c (dpp_reg_init,
+ * dpp_reg_configure_params, dpp_reg_deinit). Pure, no hardware access:
+ * gs101_decon.c and gs101_dpp.c run the sequences with gs101_seq_run(),
+ * KUnit (gs101_decon_seq_test.c) replays them against a register model
+ * with the measured reset values and compares with the bootloader dump.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #ifndef __GS101_DECON_SEQ_H__
 #define __GS101_DECON_SEQ_H__
@@ -22,7 +22,7 @@
 struct gs101_dpp_frame {
 	u32 addr;		/* RDMA_BASEADDR_Y8; ganzer Puffer unter 4 GiB */
 	u32 width;		/* Pufferbreite samt Polsterung: pitch / 4 */
-	u32 height;		/* Pufferhöhe */
+	u32 height;		/* buffer height */
 	u32 src_w;		/* sichtbarer Bereich (= Modus) */
 	u32 src_h;
 	u32 dma_fmt;		/* IDMA-Formatcode (gs101_dpp_format) */
@@ -40,7 +40,7 @@ int gs101_dpp_init_seq(struct gs101_seq_op *ops, size_t max);
 int gs101_dpp_commit_seq(const struct gs101_dpp_frame *f, struct gs101_seq_op *ops,
 			 size_t max);
 int gs101_dpp_stop_seq(struct gs101_seq_op *ops, size_t max);
-/* Phase 5d.2: CMU_DISP + SYSREG_DISP nach dem An der Domäne DISP (Android disp_save) */
+/* Phase 5d.2: CMU_DISP + SYSREG_DISP after power-on of domain DISP (Android disp_save) */
 int gs101_disp_restore_seq(struct gs101_seq_op *ops, size_t max);
 
 #endif

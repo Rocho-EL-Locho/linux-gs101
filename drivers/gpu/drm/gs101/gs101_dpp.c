@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * DPP L0 (DPU_DMA + DPP) des gs101, in DRM die Primärebene. Je Commit
- * werden Bildadresse, Größen und Format gesetzt (dpp_reg_configure_params).
- * Beim Boot bleibt alles Übrige, wie der Bootloader es eingerichtet hat;
- * ab dem ersten Display aus setzt der Treiber IDMA und DPP zurück und
- * richtet sie beim nächsten Commit selbst ein (Phase 5c, Abläufe in
+ * DPP L0 (DPU_DMA + DPP) of the gs101, the primary plane in DRM. Per commit
+ * frame address, sizes and format are set (dpp_reg_configure_params).
+ * At boot everything else stays as the bootloader set it up;
+ * from the first display off on the driver resets IDMA and DPP and
+ * sets them up itself at the next commit (phase 5c, sequences in
  * gs101_decon_seq.c).
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <linux/clk.h>
 #include <linux/component.h>
@@ -36,9 +36,9 @@
 #include "gs101_regs.h"
 
 enum gs101_dpp_state {
-	GS101_DPP_ADOPTED,	/* Bootloader-Zustand übernommen (Boot) */
+	GS101_DPP_ADOPTED,	/* bootloader state adopted (boot) */
 	GS101_DPP_ON,		/* nach Reset selbst eingerichtet */
-	GS101_DPP_OFF,		/* zurückgesetzt: BASEADDR 0, nicht lesen lassen */
+	GS101_DPP_OFF,		/* reset: BASEADDR 0, do not let it read */
 };
 
 static const char * const gs101_dpp_state_name[] = {
@@ -53,11 +53,11 @@ struct gs101_dpp {
 	void __iomem *dpp;
 	phys_addr_t dma_phys;
 	phys_addr_t dpp_phys;
-	struct gs101_pd pd;		/* Phase 5d.2: Domänen DPU/DISP */
+	struct gs101_pd pd;		/* Phase 5d.2: domains DPU/DISP */
 	struct device_link *decon_link;	/* 5e.3 Schritt 3: DPP → DECON (Runtime-PM) */
 	struct drm_plane plane;
 	u32 format_override;	/* debugfs; > 0x3f = aus (Formattest, Aufgabe 5) */
-	/* Phase 5c: geändert nur im Commit-Ablauf (DRM arbeitet ihn je CRTC der Reihe nach ab) */
+	/* Phase 5c: changed only in the commit path (DRM processes it per CRTC in order) */
 	struct gs101_seq_ctx seq;
 	enum gs101_dpp_state state;
 	bool sleep_forced;		/* Systemschlaf: Gates per force_suspend aus (Durchsicht) */
@@ -109,7 +109,7 @@ static int gs101_dpp_show(struct seq_file *s, void *data)
 		seq_puts(s, "# Domäne aus: Register nicht gelesen\n");
 		return 0;
 	}
-	/* Spalte 2 = Schattenregister: das, was die Hardware gerade benutzt */
+	/* Column 2 = shadow register: what the hardware is currently using */
 	for (i = 0; i < ARRAY_SIZE(regs); i++)
 		seq_printf(s, "%s 0x%08x  Schatten 0x%08x\n", regs[i].name,
 			   readl(dpp->dma + regs[i].reg),
@@ -205,7 +205,7 @@ static void gs101_dpp_atomic_update(struct drm_plane *plane,
 		return;
 
 	addr = drm_fb_dma_get_gem_addr(fb, ps, 0);
-	/* atomic_check hat das schon ausgeschlossen (gs101_dpp_check_addr) */
+	/* atomic_check has already excluded that (gs101_dpp_check_addr) */
 	if (WARN_ON_ONCE(upper_32_bits(addr)))
 		return;
 
@@ -225,12 +225,12 @@ static void gs101_dpp_atomic_update(struct drm_plane *plane,
 		return;
 
 	/*
-	 * Nach einem Reset zuerst dpp_reg_init (Spec 5c 4.4). „an“ erst, wenn
-	 * auch die Bildadresse steht: Sonst startete der DECON mit
-	 * BASEADDR 0 (Review 5c).
+	 * After a reset, dpp_reg_init first (spec 5c 4.4). "on" only once
+	 * the frame address is set too: otherwise the DECON would start with
+	 * BASEADDR 0 (review 5c).
 	 */
 	if (dpp->state == GS101_DPP_OFF) {
-		/* Phase 5d.2: Referenz und Takte vor dem ersten Registerzugriff */
+		/* Phase 5d.2: reference and clocks before the first register access */
 		if (gs101_pd_on(&dpp->pd))
 			return;
 		if (gs101_seq_run(&dpp->seq, dpp->init_seq.ops, dpp->init_seq.n,
@@ -244,9 +244,9 @@ static void gs101_dpp_atomic_update(struct drm_plane *plane,
 }
 
 /*
- * Ebene aus: nur über drm_atomic_helper_disable_planes_on_crtc() aus dem
- * DECON-Abschalten (@state ist dann NULL), nach dem DECON-Stopp.
- * dpp_reg_deinit mit Reset von IDMA und DPP (Spec 5c 4.3).
+ * Plane off: only via drm_atomic_helper_disable_planes_on_crtc() from the
+ * DECON disable (@state is NULL then), after the DECON stop.
+ * dpp_reg_deinit with reset of IDMA and DPP (spec 5c 4.3).
  */
 static void gs101_dpp_atomic_disable(struct drm_plane *plane,
 				     struct drm_atomic_commit *state)
@@ -259,7 +259,7 @@ static void gs101_dpp_atomic_disable(struct drm_plane *plane,
 	ret = gs101_seq_run(&dpp->seq, dpp->stop_seq.ops, dpp->stop_seq.n,
 			    "DPP-Stopp", true);
 	dpp->stops++;
-	/* auch nach einem Fehler: die nächste Init schreibt alles neu */
+	/* also after an error: the next init rewrites everything */
 	WRITE_ONCE(dpp->state, GS101_DPP_OFF);
 	if (dpp->stops == 1 || ret)
 		dev_info(dpp->dev, "Stopp (%d): RDMA_IN_CTRL_0 0x%08x BASEADDR_Y8 0x%08x DPP_IO_CON 0x%08x\n",
@@ -267,35 +267,35 @@ static void gs101_dpp_atomic_disable(struct drm_plane *plane,
 			 readl(dpp->dma + RDMA_BASEADDR_Y8),
 			 readl(dpp->dpp + DPP_COM_IO_CON));
 	/*
-	 * Phase 5d.2: gestoppt und zurückgesetzt – Referenz abgeben (DECON gibt
-	 * zuletzt ab); die Takte schaltet der Runtime-Suspend ab
+	 * Phase 5d.2: stopped and reset - drop the reference (DECON drops
+	 * last); runtime suspend switches the clocks off
 	 */
 	gs101_pd_off(&dpp->pd);
 }
 
 /*
- * 5e.3 Schritt 3: Gerätelink DPP → DECON mit DL_FLAG_PM_RUNTIME, wie der
- * Link DSIM → DECON (gs101_dsim.c). Kunde der SysMMU ist der DECON
- * (Android: iommus an drmdecon0, die DPP-Knoten haben keins); die SysMMU
- * ist nur zwischen Runtime-Resume und -Suspend des DECON programmiert. Der
- * DMA der Ebene darf darum nur laufen, solange der DECON aktiv ist.
+ * 5e.3 step 3: device link DPP → DECON with DL_FLAG_PM_RUNTIME, like the
+ * link DSIM → DECON (gs101_dsim.c). The SysMMU client is the DECON
+ * (Android: iommus on drmdecon0, the DPP nodes have none); the SysMMU
+ * is only programmed between runtime resume and suspend of the DECON. The
+ * DMA of the plane may therefore only run while the DECON is active.
  *
- * Der Ablauf hält das schon ein: Beim Einschalten holt der CRTC seine
- * Referenz vor dem ersten Commit der Ebene (modeset_enables vor
- * commit_planes), der DECON startet nur in den Zuständen an/übernommen und
- * hält dort seine Referenz, und beim Abschalten ist die Ebene
- * zurückgesetzt, bevor der DECON abgibt (gs101_decon_atomic_disable). Nicht
- * hart galt es in zwei Fällen: Scheitert das Einschalten der Domäne am
- * DECON (Zustand fehler), richtete der folgende Ebenen-Commit den DPP mit
- * eigener Referenz allein ein; und hielt pd_keep=1 beim Eintritt in die
- * Hibernation die Referenzen, gibt Display aus danach nur die des DECON
- * ab. Mit dem Link weckt jedes Resume des DPP zuerst den DECON (und der
- * seine Lieferanten), und der DECON schläft erst nach dem DPP.
+ * The flow already respects that: on enable the CRTC takes its
+ * reference before the first commit of the plane (modeset_enables before
+ * commit_planes), the DECON only starts in the states on/adopted and
+ * holds its reference there, and on disable the plane is reset
+ * before the DECON drops its reference (gs101_decon_atomic_disable). It
+ * did not hold strictly in two cases: if powering on the domain failed at
+ * the DECON (state error), the following plane commit set up the DPP
+ * alone with its own reference; and if pd_keep=1 held the references on
+ * entering hibernation, display off afterwards only drops the DECON's.
+ * With the link every resume of the DPP first wakes the DECON (and that
+ * its suppliers), and the DECON only sleeps after the DPP.
  *
- * Wie beim DSIM: beim Binden, mit DL_FLAG_RPM_ACTIVE (der DPP ist seit dem
- * Probe aktiv) und DL_FLAG_STATELESS. Der Link stellt den DPP in der
- * Geräteliste hinter den DECON: Im Systemschlaf ruht der DPP vor ihm
- * (suspend_late) und wacht nach ihm auf.
+ * As with the DSIM: at bind time, with DL_FLAG_RPM_ACTIVE (the DPP is
+ * active since probe) and DL_FLAG_STATELESS. The link puts the DPP after
+ * the DECON in the device list: in system sleep the DPP suspends before it
+ * (suspend_late) and resumes after it.
  */
 int gs101_dpp_link_decon(struct drm_plane *plane, struct device *decon)
 {
@@ -321,9 +321,9 @@ void gs101_dpp_unlink_decon(struct drm_plane *plane)
 }
 
 /*
- * 5e.3 Schritt 3: Stand der Ebene bei einem SysMMU-Seitenfehler (Android:
- * decon_dump_all aus dpu_sysmmu_fault_handler). Läuft im IRQ-Thread der
- * SysMMU; Register nur, wenn der DPP aktiv ist.
+ * 5e.3 step 3: state of the plane on a SysMMU page fault (Android:
+ * decon_dump_all from dpu_sysmmu_fault_handler). Runs in the IRQ thread of
+ * the SysMMU; registers only if the DPP is active.
  */
 void gs101_dpp_fault_dump(struct drm_plane *plane, unsigned long iova)
 {
@@ -362,13 +362,13 @@ static const struct drm_plane_funcs gs101_dpp_plane_funcs = {
 };
 
 /*
- * Hibernation Schritt 4: wie der DECON (gs101_decon.c) hängen die
- * cmu_dpu-Gates des DPP an seinem Runtime-Zustand, damit „aktiv“ auch hier
- * „Domäne und Takte an“ heißt (Leseweg dpp/dpp-regs). Bisher schaltete
- * gs101_pd_off die Takte vor dem asynchronen Abgeben ab: Bis zum
- * Runtime-Suspend war der DPP noch „aktiv“, aber ohne eigene Takte. Android
- * hat für den DPP keine eigenen Takte; im Port hält er dieselben Gates wie
- * der DECON.
+ * Hibernation step 4: like the DECON (gs101_decon.c) the cmu_dpu gates of
+ * the DPP follow its runtime state, so that "active" also means
+ * "domain and clocks on" here (read path dpp/dpp-regs). Previously
+ * gs101_pd_off switched the clocks off before the asynchronous release:
+ * until runtime suspend the DPP was still "active", but without its own
+ * clocks. Android has no clocks of its own for the DPP; in the port it
+ * holds the same gates as the DECON.
  */
 static int gs101_dpp_runtime_suspend(struct device *dev)
 {
@@ -389,10 +389,10 @@ static int gs101_dpp_runtime_resume(struct device *dev)
 }
 
 /*
- * Systemschlaf: wie beim DECON (Referenz aus device_prepare). Nur wenn der
- * DPP zurückgesetzt ist (Durchsicht: nach gescheitertem DECON-Stopp oder
- * „übernommen“ ohne gebundene Anzeige läuft sein DMA womöglich noch – dann
- * Gates an lassen wie bis r269, sie fallen mit der Domäne in noirq).
+ * System sleep: like the DECON (reference from device_prepare). Only if the
+ * DPP is reset (review: after a failed DECON stop or when "adopted"
+ * without a bound display its DMA may still be running - then leave the
+ * gates on as up to r269, they go away with the domain in noirq).
  */
 static int gs101_dpp_suspend_late(struct device *dev)
 {
@@ -429,7 +429,7 @@ static int gs101_dpp_bind(struct device *dev, struct device *master,
 	struct drm_device *drm = data;
 	int ret;
 
-	/* DMA-Gerät der Karte ist ab 5e.3 Schritt 3 der DECON (gs101_decon_bind) */
+	/* DMA device of the card is the DECON from 5e.3 step 3 on (gs101_decon_bind) */
 	ret = drm_universal_plane_init(drm, &dpp->plane, 0,
 				       &gs101_dpp_plane_funcs,
 				       gs101_dpp_formats,
@@ -478,11 +478,11 @@ static int gs101_dpp_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "DPP-Abläufe\n");
 
 	/*
-	 * RDMA_BASEADDR_Y8 hat 32 Bit; die passende DMA-Maske trägt ab 5e.3
-	 * Schritt 3 der DECON als DMA-Gerät (Android ebenso: die DPP hat keine).
-	 * gs101_dpp_check_addr() prüft die Adresse je Commit.
+	 * RDMA_BASEADDR_Y8 has 32 bits; from 5e.3 step 3 on the DECON as DMA
+	 * device carries the matching DMA mask (Android likewise: the DPP has none).
+	 * gs101_dpp_check_addr() checks the address per commit.
 	 */
-	/* Domänen an, Takte laufen (Bootloader): Runtime-PM „aktiv“ (Phase 5d.2) */
+	/* domains on, clocks running (bootloader): runtime PM "active" (phase 5d.2) */
 	ret = gs101_pd_init(&dpp->pd, dev, true);
 	if (ret)
 		return ret;

@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Registerabläufe als Daten (Phase 5b, in 5c verallgemeinert): Schritt-
- * format, Bau-Helfer und der Ausführer gs101_seq_run(). Die Abläufe selbst
- * stehen in gs101_dsim_seq.c (DSIM, D-PHY) und gs101_decon_seq.c (DECON,
- * DSC, Fenster, DPP). Sie sind rein und laufen in KUnit gegen ein
- * Registermodell.
+ * Register sequences as data (phase 5b, generalized in 5c): step
+ * format, build helpers and the executor gs101_seq_run(). The sequences
+ * themselves are in gs101_dsim_seq.c (DSIM, D-PHY) and gs101_decon_seq.c
+ * (DECON, DSC, windows, DPP). They are pure and run in KUnit against a
+ * register model.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #ifndef __GS101_SEQ_H__
 #define __GS101_SEQ_H__
@@ -19,18 +19,18 @@ struct device;
 struct regmap;
 
 enum gs101_seq_region {
-	GS101_RG_DSIM,		/* DSIM0 „dsi“, 0x1C2C0000 */
-	GS101_RG_DPHY,		/* D-PHY „dphy“, 0x1C2E0100 */
-	GS101_RG_BIAS,		/* D-PHY „dphy-bias“, 0x1C2E0000 */
+	GS101_RG_DSIM,		/* DSIM0 "dsi", 0x1C2C0000 */
+	GS101_RG_DPHY,		/* D-PHY "dphy", 0x1C2E0100 */
+	GS101_RG_BIAS,		/* D-PHY "dphy-bias", 0x1C2E0000 */
 	GS101_RG_SYSREG,	/* SYSREG_DISP (Regmap), nur RMW, optional */
-	GS101_RG_DECON,		/* DECON0 „main“, 0x1C300000 */
-	GS101_RG_WIN,		/* DECON „win“, 0x1C310000 */
-	GS101_RG_SUB,		/* DECON „sub“ (DSC, DSIMIF), 0x1C320000 */
-	GS101_RG_WINCON,	/* DECON0 „wincon“, 0x1C330000 */
-	GS101_RG_DMA,		/* DPU_DMA L0 „dma“, 0x1C0B0000 */
-	GS101_RG_DPP,		/* DPP L0 „dpp“, 0x1C0D0000 */
-	GS101_RG_CMUDISP,	/* CMU_DISP „cmu-disp“ (DECON-Knoten), 0x1C200000 – Phase 5d.2 */
-	GS101_RG_SYSREGDISP,	/* SYSREG_DISP „sysreg-disp“ (DECON-Knoten), 0x1C220000 */
+	GS101_RG_DECON,		/* DECON0 "main", 0x1C300000 */
+	GS101_RG_WIN,		/* DECON "win", 0x1C310000 */
+	GS101_RG_SUB,		/* DECON "sub" (DSC, DSIMIF), 0x1C320000 */
+	GS101_RG_WINCON,	/* DECON0 "wincon", 0x1C330000 */
+	GS101_RG_DMA,		/* DPU_DMA L0 "dma", 0x1C0B0000 */
+	GS101_RG_DPP,		/* DPP L0 "dpp", 0x1C0D0000 */
+	GS101_RG_CMUDISP,	/* CMU_DISP "cmu-disp" (DECON node), 0x1C200000 - phase 5d.2 */
+	GS101_RG_SYSREGDISP,	/* SYSREG_DISP "sysreg-disp" (DECON node), 0x1C220000 */
 	GS101_RG_COUNT,
 };
 
@@ -50,14 +50,14 @@ struct gs101_seq_op {
 	u32 val;
 };
 
-#define GS101_SEQ_POLL_US	2000	/* wie die CAL: höchstens 2 ms je Warteschritt */
+#define GS101_SEQ_POLL_US	2000	/* like the CAL: at most 2 ms per wait step */
 #define GS101_SEQ_FRAME_US	25000	/* CAL decon_reg_stop: ein Bild bei 60 Hz + 50 % */
 #define GS101_SEQ_MAX_OPS	160
 
 /*
- * Ziel eines Ablaufs: abgebildete Bereiche (NULL = fehlt) und SYSREG.
- * Eigenes Meldungs-Limit je Block: Scheitert der DECON-Start bei jedem
- * Commit, verschluckt das sonst die DSIM-Meldungen (Review 5c).
+ * Target of a sequence: mapped regions (NULL = missing) and SYSREG.
+ * Own message ratelimit per block: if the DECON start fails on every
+ * commit, it would otherwise swallow the DSIM messages (review 5c).
  */
 struct gs101_seq_ctx {
 	struct device *dev;
@@ -81,7 +81,7 @@ struct gs101_seq_buf {
 int gs101_seq_run(struct gs101_seq_ctx *ctx, const struct gs101_seq_op *ops,
 		  int n, const char *what, bool best_effort);
 
-/* Ergebnis eines Bau-Aufrufs übernehmen: Anzahl Schritte oder Fehler */
+/* Take over the result of a build call: number of steps or error */
 static inline int gs101_seq_fill(struct gs101_seq_buf *b, int n)
 {
 	if (n < 0)
@@ -91,8 +91,8 @@ static inline int gs101_seq_fill(struct gs101_seq_buf *b, int n)
 }
 
 /*
- * Bau-Helfer für gs101_*_seq.c. Ein Überlauf zählt weiter, ohne zu
- * schreiben; seq_end() meldet ihn dann als -E2BIG.
+ * Build helpers for gs101_*_seq.c. An overflow keeps counting without
+ * writing; seq_end() then reports it as -E2BIG.
  */
 struct gs101_seq {
 	struct gs101_seq_op *ops;

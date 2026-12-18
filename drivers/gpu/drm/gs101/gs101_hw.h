@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Hardware-unabhängige Helfer des gs101-Anzeigetreibers: Registerwerte
- * berechnen und den Bootloader-Zustand prüfen. Getrennt vom Rest, damit
- * KUnit sie ohne Gerät testen kann (gs101_hw_test.c).
+ * Hardware-independent helpers of the gs101 display driver: compute
+ * register values and check the bootloader state. Kept apart from the
+ * rest so that KUnit can test them without a device (gs101_hw_test.c).
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #ifndef __GS101_HW_H__
 #define __GS101_HW_H__
@@ -35,56 +35,56 @@ struct gs101_layout {
 	u32 mode_h;
 };
 
-/* Wächter für ausbleibendes „Bildende“ (gs101_decon.c), je Runde 100 ms */
+/* Watchdog for a missing "frame done" (gs101_decon.c), 100 ms per round */
 #define GS101_WD_MAX_RETRIES	10
 
 enum gs101_wd_action {
 	GS101_WD_COMPLETE,	/* Flip-Ereignis schicken */
-	GS101_WD_RETRY,		/* Bild läuft noch: Wächter neu stellen */
+	GS101_WD_RETRY,		/* frame still running: re-arm the watchdog */
 };
 
 /* Zustand des DECON (Phase 5c, Spec 4.2) */
 enum gs101_decon_state {
-	GS101_DECON_ADOPTED,		/* Bootloader-Zustand übernommen (Boot) */
+	GS101_DECON_ADOPTED,		/* bootloader state adopted (boot) */
 	GS101_DECON_ON,			/* selbst initialisiert */
-	GS101_DECON_OFF,		/* gestoppt und zurückgesetzt */
-	GS101_DECON_OFF_NORESET,	/* Stopp gescheitert, darum nicht zurückgesetzt */
+	GS101_DECON_OFF,		/* stopped and reset */
+	GS101_DECON_OFF_NORESET,	/* stop failed, therefore not reset */
 	GS101_DECON_ERROR,		/* Init oder Reset gescheitert */
-	GS101_DECON_HIBERNATION,	/* Self-Refresh: gestoppt, zurückgesetzt, Referenz abgegeben */
+	GS101_DECON_HIBERNATION,	/* self refresh: stopped, reset, reference dropped */
 };
 
-/* Was der CRTC beim Einschalten tun muss (Review 5c) */
+/* What the CRTC must do when enabling (review 5c) */
 enum gs101_decon_enable_act {
-	GS101_DECON_ACT_KEEP,		/* läuft schon (übernommen/an): nur IRQs */
-	GS101_DECON_ACT_INIT,		/* zurückgesetzt: eigene Init */
-	GS101_DECON_ACT_RESET_INIT,	/* fehler: erst zurücksetzen */
-	GS101_DECON_ACT_STOP_RESET_INIT,	/* aus-ohne-reset: erst erneut stoppen */
+	GS101_DECON_ACT_KEEP,		/* already running (adopted/on): IRQs only */
+	GS101_DECON_ACT_INIT,		/* reset: own init */
+	GS101_DECON_ACT_RESET_INIT,	/* error: reset first */
+	GS101_DECON_ACT_STOP_RESET_INIT,	/* off-without-reset: stop again first */
 };
 
 /*
- * Hibernation (Schritt 4): was der CRTC beim Abschalten tun muss, wie
- * Androids decon_disable/decon_enter_hibernation
+ * Hibernation (step 4): what the CRTC must do when disabling, like
+ * Android's decon_disable/decon_enter_hibernation
  */
 enum gs101_decon_disable_act {
-	GS101_DECON_DIS_STOP,		/* Display aus: stoppen, zurücksetzen, Ebene ab, Domäne abgeben */
-	GS101_DECON_DIS_HIBER_ENTER,	/* dasselbe, Zustand danach „hibernation“ */
-	GS101_DECON_DIS_HIBER_OFF,	/* Display aus aus der Hibernation: nur Zustand „aus“ */
-	GS101_DECON_DIS_NONE,		/* schon in der Hibernation */
+	GS101_DECON_DIS_STOP,		/* display off: stop, reset, plane off, release domain */
+	GS101_DECON_DIS_HIBER_ENTER,	/* the same, state afterwards "hibernation" */
+	GS101_DECON_DIS_HIBER_OFF,	/* display off from hibernation: only state "off" */
+	GS101_DECON_DIS_NONE,		/* already in hibernation */
 };
 
-/* Hibernation (Schritt 4): Encoder aus, wie Androids dsim_encoder_disable */
+/* Hibernation (step 4): encoder off, like Android's dsim_encoder_disable */
 enum gs101_dsim_disable_act {
 	GS101_DSIM_DIS_STOP,		/* Display aus: stoppen, Referenz abgeben */
 	GS101_DSIM_DIS_SR_ENTER,	/* Eintritt: nur Referenz abgeben (ULPS per Runtime-PM) */
-	GS101_DSIM_DIS_SR_STOP,		/* Display aus aus der Hibernation: Referenz holen, stoppen */
+	GS101_DSIM_DIS_SR_STOP,		/* display off from hibernation: get reference, stop */
 	GS101_DSIM_DIS_NONE,		/* schon im Self-Refresh */
 };
 
 /* Hibernation (Schritt 4): Eintrittsversuch wie Androids _exynos_hibernation_run */
 enum gs101_hiber_try {
 	GS101_HIBER_TRY_ENTER,		/* Eintritts-Commit schicken */
-	GS101_HIBER_TRY_BUSY,		/* gesperrt, DECON läuft: -EBUSY */
-	GS101_HIBER_TRY_SKIP,		/* gesperrt, DECON läuft nicht: nichts */
+	GS101_HIBER_TRY_BUSY,		/* blocked, DECON running: -EBUSY */
+	GS101_HIBER_TRY_SKIP,		/* blocked, DECON not running: nothing */
 };
 
 enum gs101_wd_action gs101_watchdog_action(bool frame_active, unsigned int retries);
@@ -94,7 +94,7 @@ enum gs101_decon_state gs101_decon_stop_state(int perframe, int instant, int res
 bool gs101_decon_may_start(enum gs101_decon_state s, bool dpp_ready);
 bool gs101_decon_may_reset_dpp(enum gs101_decon_state s);
 enum gs101_decon_enable_act gs101_decon_enable_act(enum gs101_decon_state s);
-/* Phase 5d.2: Energiedomänen DPU/DISP */
+/* Phase 5d.2: power domains DPU/DISP */
 bool gs101_decon_may_power_off(enum gs101_decon_state s);
 bool gs101_disp_needs_restore(u32 bus_user, u32 option);
 /* Hibernation (Schritt 4) */
@@ -108,10 +108,10 @@ enum gs101_hiber_try gs101_hiber_try(bool enabled, int block_cnt,
 				     enum gs101_decon_state s);
 
 /*
- * 5e.1 Schritt 1, Messmittel: Kennwerte der letzten Bilder (Abstand der
- * Bildstarts bzw. Dauer Bildstart → Bildende, in µs). Die Klassen ordnen
- * einen Abstand einer Bildfolge zu: TE alle 11,1 ms (90 Hz), 16,7 ms
- * (60 Hz), 22,2 ms (45 Bilder/s = jedes zweite TE bei 90 Hz).
+ * 5e.1 step 1, measuring aid: statistics of the last frames (interval between
+ * frame starts or duration frame start → frame done, in µs). The classes map
+ * an interval to a frame sequence: TE every 11.1 ms (90 Hz), 16.7 ms
+ * (60 Hz), 22.2 ms (45 frames/s = every second TE at 90 Hz).
  */
 #define GS101_FRAME_RING	64
 
@@ -129,16 +129,16 @@ struct gs101_frame_stat {
 	u32 min;
 	u32 max;
 	u32 mean;
-	u32 median;		/* bei gerader Anzahl der untere der beiden mittleren */
+	u32 median;		/* for an even count the lower of the two middle ones */
 	unsigned int cls[GS101_FRAME_CLS];
 };
 
 /*
- * 5e.1 Schritte 3 und 5: Modi 60/90 Hz, nahtloser Wechsel und
- * Leerlauf-Absenkung (Plan Abschnitte 4.1, 4.4, 4.5). Die Bildraten selbst
- * sind GS101_HZ_60/GS101_HZ_90 (gs101_dsim_seq.h).
+ * 5e.1 steps 3 and 5: modes 60/90 Hz, seamless switch and idle
+ * lowering (plan sections 4.1, 4.4, 4.5). The frame rates themselves
+ * are GS101_HZ_60/GS101_HZ_90 (gs101_dsim_seq.h).
  */
-#define GS101_RATE_PANEL	0x1	/* Panel-Befehl nötig (s6e3fc3_set_refresh) */
+#define GS101_RATE_PANEL	0x1	/* panel command needed (s6e3fc3_set_refresh) */
 #define GS101_RATE_DSIM		0x2	/* DSIM-Rate umstellen (gs101_dsim_set_rate) */
 
 unsigned int gs101_mode_hz(int vrefresh);
@@ -150,10 +150,10 @@ unsigned int gs101_rate_act(unsigned int soll, unsigned int panel_soll,
 unsigned int gs101_rate_dsim_after_panel(unsigned int soll, int panel_ret);
 bool gs101_idle_wanted(bool panel_idle, unsigned int modus_hz, unsigned int fest_hz);
 
-/* Videotakt: so viele langsame Bilder in Folge, bis das Panel auf 60 Hz geht */
+/* Video cadence: this many slow frames in a row until the panel goes to 60 Hz */
 #define GS101_VIDEO_BILDER	60
-#define GS101_VIDEO_MIN_US	28000	/* kürzer: Bedienung oder mehr als 30 Bilder/s */
-#define GS101_VIDEO_MAX_US	60000	/* länger: Pause, zählt nicht */
+#define GS101_VIDEO_MIN_US	28000	/* shorter: interaction or more than 30 frames/s */
+#define GS101_VIDEO_MAX_US	60000	/* longer: pause, does not count */
 
 unsigned int gs101_rate_soll(unsigned int fest_hz, unsigned int modus_hz, bool deckel);
 bool gs101_video_takt(unsigned int *bilder, s64 abstand_us);

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Init- und Stoppablauf von DSIM0 + D-PHY als Daten (gs101_dsim_seq.h).
- * Reihenfolge und Werte nach Android cal_9845/dsim_reg.c: dsim_reg_init()
+ * Init and stop sequence of DSIM0 + D-PHY as data (gs101_dsim_seq.h).
+ * Order and values after Android cal_9845/dsim_reg.c: dsim_reg_init()
  * → dsim_reg_set_clocks() → dsim_reg_set_lanes_dphy() →
- * dsim_reg_set_config() → dsim_reg_start() bzw. dsim_reg_stop(). Wo der
- * Bootloader von der CAL-Formel abweicht, gilt sein Wert (Spec 5b,
- * Abschnitt 3; Dump docs/phase5/2026-10-13-regdump-2.txt).
+ * dsim_reg_set_config() → dsim_reg_start() or dsim_reg_stop(). Where the
+ * bootloader deviates from the CAL formula, its value applies (spec 5b,
+ * section 3; dump docs/phase5/2026-10-13-regdump-2.txt).
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <linux/bitfield.h>
 #include <linux/errno.h>
@@ -20,7 +20,7 @@
 #include "gs101_dsim_seq.h"
 #include "gs101_regs.h"
 
-/* PMSK aus dem Android-DT (gs101-display-timing.dtsi, Modus 1080x2400) */
+/* PMSK from the Android DT (gs101-display-timing.dtsi, mode 1080x2400) */
 #define GS101_PLL_P		2
 #define GS101_PLL_M		0xB6
 #define GS101_PLL_S		2
@@ -37,9 +37,9 @@
 #define GS101_DSIM_PIXFMT_RGB24	0x3E
 
 /*
- * Bootloader-Werte, wo die CAL-Formel abweicht (Spec 5b, Abschnitt 3).
- * UNDERRUN und TE_CTRL1 gelten für 60 Hz; für 90 Hz gibt es keinen
- * Bootloader-Wert, dort rechnet gs101_dsim_rate_regs() nach der CAL.
+ * Bootloader values where the CAL formula deviates (spec 5b, section 3).
+ * UNDERRUN and TE_CTRL1 apply to 60 Hz; for 90 Hz there is no
+ * bootloader value, there gs101_dsim_rate_regs() computes per the CAL.
  */
 #define GS101_DSIM_UNDERRUN	0x00001DA7	/* CAL dsim_calc_underrun(): 0x1E79 */
 #define GS101_DSIM_TE_CTRL0	0x00000040	/* CAL: 1080 × 2 / 100 = 0x15 */
@@ -50,7 +50,7 @@
 #define GS101_TE_MARGIN		5	/* CAL TE_MARGIN, Prozent */
 #define GS101_LINK_BPP		24
 #define GS101_DSIM_INTMSK	0xFFFFE447	/* CAL entmaskt IRQs; der Treiber pollt */
-#define GS101_DSIM_SLICE23	0x00180018	/* CAL schreibt es bei 2 Slices nicht */
+#define GS101_DSIM_SLICE23	0x00180018	/* CAL does not write it with 2 slices */
 /* 0x04887CFF: CAL-Felder plus Bit 26/23 (Video-Mode-Bits, im Command-Mode ohne Wirkung) */
 #define GS101_DSIM_CONFIG	(DSIM_CFG_BURST_MODE | DSIM_CFG_HSE_DISABLE |		\
 				 DSIM_CFG_CPRS_EN |					\
@@ -69,7 +69,7 @@ static const u16 gs101_b_dphyctl[] = {
 	0x0af, 0x0c8, 0x0e1, 0x0fa, 0x113, 0x12c, 0x145,
 	0x15e, 0x177, 0x190, 0x1a9, 0x1c2, 0x1db, 0x1f4,
 };
-/* dphy_timing[], Zeile 1120 Mbit/s; weitere Takte erst bei Bedarf (5e) */
+/* dphy_timing[], row 1120 Mbit/s; further clocks only when needed (5e) */
 static const struct gs101_dphy_timing gs101_timing_1120 = {
 	.clk_prepare = 44, .clk_zero = 18, .clk_post = 4, .clk_trail = 64,
 	.hs_prepare = 44, .hs_zero = 7, .hs_trail = 57, .lpx = 33, .hs_exit = 6,
@@ -88,11 +88,11 @@ int gs101_dsim_rate_idx(u32 fps)
 }
 
 /*
- * CAL dsim_reg_get_cmd_timer() + dsim_reg_set_cmd_te_ctrl1(): TE-Schutz
- * (Bits 31:16) = 95 %, TE-Timeout (Bits 15:0) = 110 % der Bildperiode, in
- * Einheiten von 100 Worttakten (Worttakt = HS-Takt / 16). Der TE-Schutz
- * verdeckt TE-Flanken: Mit den 60-Hz-Werten (15,8 ms) an einem Panel in
- * 90 Hz (TE alle 11,1 ms) löst nur jedes zweite TE aus.
+ * CAL dsim_reg_get_cmd_timer() + dsim_reg_set_cmd_te_ctrl1(): TE guard
+ * (bits 31:16) = 95 %, TE timeout (bits 15:0) = 110 % of the frame period, in
+ * units of 100 word clocks (word clock = HS clock / 16). The TE guard
+ * hides TE edges: with the 60 Hz values (15.8 ms) on a panel at
+ * 90 Hz (TE every 11.1 ms) only every second TE triggers.
  */
 u32 gs101_dsim_te_ctrl1(u32 hs_mbps, u32 fps)
 {
@@ -106,11 +106,11 @@ u32 gs101_dsim_te_ctrl1(u32 hs_mbps, u32 fps)
 }
 
 /*
- * Android dsim_calc_underrun() (exynos_drm_dsim.c): längste LP-Zeit
- * zwischen zwei Bildern = längste Bildzeit (Periode mit te_var Prozent
- * Toleranz, minus te_idle_us) minus kürzeste Übertragungszeit eines Bildes,
- * in Einheiten von 100 Worttakten, aufgerundet. 0, wenn die Übertragung
- * nicht in die Periode passt (Android: Fehler, Wert bleibt).
+ * Android dsim_calc_underrun() (exynos_drm_dsim.c): longest LP time
+ * between two frames = longest frame time (period with te_var percent
+ * tolerance, minus te_idle_us) minus shortest transfer time of a frame,
+ * in units of 100 word clocks, rounded up. 0 if the transfer does not
+ * fit into the period (Android: error, value stays).
  */
 u32 gs101_dsim_underrun(u32 hs_mbps, u32 fps)
 {
@@ -134,9 +134,9 @@ u32 gs101_dsim_underrun(u32 hs_mbps, u32 fps)
 }
 
 /*
- * Registerwerte je Bildrate. 60 Hz: die Bootloader-Werte wie seit 5b
- * (bestehende Abweichung von der CAL, Spec 5b Abschnitt 3); 90 Hz: CAL.
- * TE_CTRL0 (stablevfp) hängt nicht von der Bildrate ab.
+ * Register values per frame rate. 60 Hz: the bootloader values as since 5b
+ * (existing deviation from the CAL, spec 5b section 3); 90 Hz: CAL.
+ * TE_CTRL0 (stablevfp) does not depend on the frame rate.
  */
 int gs101_dsim_rate_regs(u32 fps, struct gs101_dsim_rate *r)
 {
@@ -155,7 +155,7 @@ int gs101_dsim_rate_regs(u32 fps, struct gs101_dsim_rate *r)
 	}
 }
 
-/* Escape-Teiler wie dsim_reg_set_clocks(): einmal aufrunden, wenn zu schnell */
+/* Escape divider like dsim_reg_set_clocks(): round up once if too fast */
 u32 gs101_dsim_esc_div(u32 hs_mbps, u32 esc_mhz)
 {
 	u32 word = hs_mbps / 16, div;
@@ -250,9 +250,9 @@ static void seq_clocks(struct gs101_seq *s, u32 esc_div,
 }
 
 /*
- * dsim_reg_set_lanes_dphy(): Takt- und Datenlanes an bzw. aus und auf
- * „bereit“ warten. Die CAL schreibt ~0; nur Bit 0 schaltet, Bit 1 meldet
- * die PHY (Dump: 0x3).
+ * dsim_reg_set_lanes_dphy(): clock and data lanes on or off and wait for
+ * "ready". The CAL writes ~0; only bit 0 switches, bit 1 is reported by
+ * the PHY (dump: 0x3).
  */
 static void seq_lanes(struct gs101_seq *s, bool on)
 {
@@ -268,7 +268,7 @@ static void seq_lanes(struct gs101_seq *s, bool on)
 		seq_poll(s, GS101_RG_DPHY, DPHY_MD_GNR_CON0(l), GNR_CON0_PHY_READY, ready);
 }
 
-/* dsim_reg_set_config() für Command-Mode mit DSC; @r: Werte der Bildrate */
+/* dsim_reg_set_config() for command mode with DSC; @r: values of the frame rate */
 static void seq_config(struct gs101_seq *s, const struct gs101_dsim_rate *r)
 {
 	seq_rmw(s, GS101_RG_DSIM, DSIM_SFR_CTRL, SFR_CTRL_SHADOW_REG_READ_EN,
@@ -283,7 +283,7 @@ static void seq_config(struct gs101_seq *s, const struct gs101_dsim_rate *r)
 	seq_w(s, GS101_RG_DSIM, DSIM_UNDERRUN_CTRL, r->underrun);
 	seq_w(s, GS101_RG_DSIM, DSIM_THRESHOLD, GS101_LINK_WIDTH);
 	seq_w(s, GS101_RG_DSIM, DSIM_RESOL, (GS101_LINK_LINES << 16) | GS101_LINK_WIDTH);
-	/* DSC: genau eine Zeile je Übertragung */
+	/* DSC: exactly one line per transfer */
 	seq_w(s, GS101_RG_DSIM, DSIM_NUM_OF_TRANSFER, GS101_LINK_LINES);
 	seq_rmw(s, GS101_RG_DSIM, DSIM_CONFIG,
 		DSIM_CFG_NUM_OF_DATA_LANE | DSIM_CFG_EOTP_EN |
@@ -291,7 +291,7 @@ static void seq_config(struct gs101_seq *s, const struct gs101_dsim_rate *r)
 		FIELD_PREP(DSIM_CFG_NUM_OF_DATA_LANE, GS101_DSIM_LANES - 1) |
 		DSIM_CFG_EOTP_EN |
 		FIELD_PREP(DSIM_CFG_PIXEL_FORMAT, GS101_DSIM_PIXFMT_RGB24));
-	/* CAL: „CPSR & VIDEO MODE can be set when shadow enable on“ */
+	/* CAL: "CPSR & VIDEO MODE can be set when shadow enable on" */
 	seq_rmw(s, GS101_RG_DSIM, DSIM_SFR_CTRL, SFR_CTRL_SHADOW_EN, SFR_CTRL_SHADOW_EN);
 	seq_w(s, GS101_RG_DSIM, DSIM_CONFIG, GS101_DSIM_CONFIG);
 	seq_w(s, GS101_RG_DSIM, DSIM_CPRS_CTRL,
@@ -303,7 +303,7 @@ static void seq_config(struct gs101_seq *s, const struct gs101_dsim_rate *r)
 	seq_w(s, GS101_RG_DSIM, DSIM_CMD_TE_CTRL1, r->te_ctrl1);
 }
 
-/* dsim_reg_init(): bis einschließlich dsim_reg_set_config() */
+/* dsim_reg_init(): up to and including dsim_reg_set_config() */
 static int seq_init(struct gs101_seq *s, bool sysreg, u32 fps)
 {
 	u32 esc_div = gs101_dsim_esc_div(GS101_DSI_HS_MBPS, GS101_DSI_ESC_MHZ);
@@ -320,14 +320,14 @@ static int seq_init(struct gs101_seq *s, bool sysreg, u32 fps)
 	if (b < 0)
 		return b;
 
-	if (sysreg)	/* D-PHY-Reset kommt aus dem SYSREG */
+	if (sysreg)	/* D-PHY reset comes from SYSREG */
 		seq_rmw(s, GS101_RG_SYSREG, SYSREG_DISP_MIPI_PHY_CON,
 			MIPI_PHY_CON_SEL_RESET_DPHY0, 0);
 	seq_rmw(s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_CLOCK_SEL, 0);	/* OSC */
 	seq_w(s, GS101_RG_DSIM, DSIM_SWRST, SWRST_RESET);
 	seq_poll(s, GS101_RG_DSIM, DSIM_SWRST, SWRST_RESET, 0);
 	seq_rmw(s, GS101_RG_DSIM, DSIM_CONFIG, DSIM_CFG_LANES_EN, DSIM_CFG_LANES_EN);
-	/* dsim_reg_set_esc_clk_on_lane(): (0x1F >> 1) | Taktlane = alle fünf */
+	/* dsim_reg_set_esc_clk_on_lane(): (0x1F >> 1) | clock lane = all five */
 	seq_rmw(s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_LANE_ESCCLK_EN,
 		CLK_CTRL_LANE_ESCCLK_EN);
 	seq_rmw(s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_WORDCLK_EN, CLK_CTRL_WORDCLK_EN);
@@ -344,7 +344,7 @@ static int seq_init(struct gs101_seq *s, bool sysreg, u32 fps)
 	return 0;
 }
 
-/* dsim_reg_start(): HS-Takt anfordern (nicht-kontinuierlich: ohne Warten) */
+/* dsim_reg_start(): request HS clock (non-continuous: no waiting) */
 static void seq_start(struct gs101_seq *s)
 {
 	seq_rmw(s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_TX_REQUEST_HSCLK,
@@ -354,10 +354,10 @@ static void seq_start(struct gs101_seq *s)
 }
 
 /*
- * dsim_reg_init() + dsim_reg_start(). Die PMU-Isolation schaltet der
- * Treiber vorher selbst aus (phy_power_on, gs101_dsim.c). @fps: Bildrate,
- * für die UNDERRUN_CTRL und CMD_TE_CTRL1 gelten (bei Android trägt sie
- * dsim->config.p_timing.vrefresh in dieselbe Folge).
+ * dsim_reg_init() + dsim_reg_start(). The driver switches the PMU isolation
+ * off itself beforehand (phy_power_on, gs101_dsim.c). @fps: frame rate
+ * that UNDERRUN_CTRL and CMD_TE_CTRL1 apply to (on Android,
+ * dsim->config.p_timing.vrefresh carries it into the same sequence).
  */
 int gs101_dsim_init_seq(bool sysreg, u32 fps, struct gs101_seq_op *ops, size_t max)
 {
@@ -370,7 +370,7 @@ int gs101_dsim_init_seq(bool sysreg, u32 fps, struct gs101_seq_op *ops, size_t m
 	return seq_end(&s);
 }
 
-/* Hibernation: dsim_reg_enter_ulps(1) bzw. (0) – ULPS für Takt- und Datenlanes anfordern */
+/* Hibernation: dsim_reg_enter_ulps(1) or (0) - request ULPS for clock and data lanes */
 static void seq_ulps_request(struct gs101_seq *s, bool an)
 {
 	u32 m = ESCMODE_TX_ULPS_CLK | ESCMODE_TX_ULPS_DATA;
@@ -386,7 +386,7 @@ static void seq_ulps_exit_request(struct gs101_seq *s, bool an)
 	seq_rmw(s, GS101_RG_DSIM, DSIM_ESCMODE, m, an ? m : 0);
 }
 
-/* dsim_reg_wait_enter_ulps_state(): alle vier Datenlanes und die Taktlane im ULPS */
+/* dsim_reg_wait_enter_ulps_state(): all four data lanes and the clock lane in ULPS */
 static void seq_ulps_wait_enter(struct gs101_seq *s)
 {
 	u32 m = DPHY_STATUS_ULPS_DAT | DPHY_STATUS_ULPS_CLK;
@@ -395,29 +395,29 @@ static void seq_ulps_wait_enter(struct gs101_seq *s)
 }
 
 /*
- * Hibernation, Eintritt: dsim_reg_stop_and_enter_ulps() für eine Samsung-DDI
- * (dsim_reg_set_smddi_ulps(…, 1)). Gegenüber gs101_dsim_stop_seq(): ULPS
- * vor „Lanes aus“, kein D-PHY-Reset über das SYSREG, Escape-Takt der Lanes
- * bleibt an. Interrupts maskiert der Treiber ohnehin (er pollt). Die
- * PMU-Isolation schaltet der Treiber danach selbst ein.
+ * Hibernation, entry: dsim_reg_stop_and_enter_ulps() for a Samsung DDI
+ * (dsim_reg_set_smddi_ulps(…, 1)). Compared with gs101_dsim_stop_seq(): ULPS
+ * before "lanes off", no D-PHY reset via SYSREG, escape clock of the lanes
+ * stays on. The driver masks interrupts anyway (it polls). The driver
+ * switches the PMU isolation on itself afterwards.
  */
 int gs101_dsim_ulps_enter_seq(struct gs101_seq_op *ops, size_t max)
 {
 	struct gs101_seq s = { .ops = ops, .max = max };
 
 	seq_w(&s, GS101_RG_DSIM, DSIM_INTSRC, ~0U);
-	/* 1. Taktlane aus dem HS-Modus, auf Stop-Zustand warten */
+	/* 1. clock lane out of HS mode, wait for stop state */
 	seq_rmw(&s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_TX_REQUEST_HSCLK, 0);
 	seq_poll(&s, GS101_RG_DSIM, DSIM_DPHY_STATUS, DPHY_STATUS_STOPSTATE_CLK,
 		 DPHY_STATUS_STOPSTATE_CLK);
-	/* 2. ULPS anfordern, warten, Anforderung löschen */
+	/* 2. request ULPS, wait, clear request */
 	seq_ulps_request(&s, true);
 	seq_ulps_wait_enter(&s);
 	seq_ulps_request(&s, false);
-	/* 3. Command-Mode: kein Warten auf Leerlauf; OSC, D-PHY aus, PLL aus, Reset */
+	/* 3. command mode: no waiting for idle; OSC, D-PHY off, PLL off, reset */
 	seq_rmw(&s, GS101_RG_DSIM, DSIM_CLK_CTRL, CLK_CTRL_CLOCK_SEL, 0);
 	seq_lanes(&s, false);
-	/* dsim_reg_set_clocks(…, 0): Escape-Teiler 0xFF (ESCCLK aus), PLL aus */
+	/* dsim_reg_set_clocks(…, 0): escape divider 0xFF (ESCCLK off), PLL off */
 	seq_rmw(&s, GS101_RG_DSIM, DSIM_CLK_CTRL,
 		CLK_CTRL_ESCCLK_EN | CLK_CTRL_ESC_PRESCALER,
 		FIELD_PREP(CLK_CTRL_ESC_PRESCALER, 0xff));
@@ -429,15 +429,15 @@ int gs101_dsim_ulps_enter_seq(struct gs101_seq_op *ops, size_t max)
 }
 
 /*
- * Hibernation, Austritt wie _dsim_exit_ulps_locked(): volles dsim_reg_init(),
- * dann dsim_reg_exit_ulps_and_start() für eine Samsung-DDI: ULPS anfordern
- * und abwarten, verlassen und abwarten, 100 µs (Kommentar der CAL: 1 ms
- * Twakeup, Code 100 µs), beide Anforderungen löschen, dsim_reg_start().
- * Die PMU-Isolation schaltet der Treiber vorher selbst aus. @fps wie bei
- * gs101_dsim_init_seq(): Jeder Austritt aus der Hibernation richtet den
- * DSIM neu ein und muss die laufende Bildrate schreiben – mit den
- * 60-Hz-Werten an einem Panel in 90 Hz kämen nur 45 Bilder/s (Plan 5e.1,
- * Abschnitt 1.4 und 6).
+ * Hibernation, exit like _dsim_exit_ulps_locked(): full dsim_reg_init(),
+ * then dsim_reg_exit_ulps_and_start() for a Samsung DDI: request ULPS
+ * and wait, exit and wait, 100 µs (CAL comment: 1 ms Twakeup, code
+ * 100 µs), clear both requests, dsim_reg_start().
+ * The driver switches the PMU isolation off itself beforehand. @fps as for
+ * gs101_dsim_init_seq(): every exit from hibernation sets up the DSIM
+ * again and must write the current frame rate - with the 60 Hz values on
+ * a panel at 90 Hz only 45 frames/s would come (plan 5e.1,
+ * sections 1.4 and 6).
  */
 int gs101_dsim_ulps_exit_seq(bool sysreg, u32 fps, struct gs101_seq_op *ops, size_t max)
 {
@@ -459,8 +459,8 @@ int gs101_dsim_ulps_exit_seq(bool sysreg, u32 fps, struct gs101_seq_op *ops, siz
 }
 
 /*
- * dsim_reg_stop() im Command-Mode (kein Warten auf Video-Leerlauf). Die
- * PMU-Isolation schaltet der Treiber danach selbst ein (phy_power_off).
+ * dsim_reg_stop() in command mode (no waiting for video idle). The
+ * driver switches the PMU isolation on itself afterwards (phy_power_off).
  */
 int gs101_dsim_stop_seq(bool sysreg, struct gs101_seq_op *ops, size_t max)
 {

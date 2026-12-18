@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * DECON0 – Display-Controller des gs101, in DRM die CRTC.
+ * DECON0 - display controller of the gs101, the CRTC in DRM.
  *
- * Beim Boot übernimmt er den Bootloader-Zustand (Command-Mode, Hardware-
- * Trigger per TE des Panels, Fenster 5 → DPP L0, DSC0+DSC1 → DSIM0). Ab dem
- * ersten Display aus stoppt der Treiber DECON0, setzt ihn samt DSC zurück
- * und baut beim Einschalten alles selbst wieder auf (Phase 5c, Abläufe in
- * gs101_decon_seq.c). Übertragen wird nur bei Änderung (Spec 5a 4.2):
- * Commit → Start + Shadow-Update + Trigger entmaskieren, IRQ Bildstart →
- * Trigger maskieren und Flip-Ereignis (wie Android, 5e.1 Schritt 6; mit
- * gs101_drm.flip_bei_start=0 erst beim IRQ Bildende wie bis r294).
+ * At boot it adopts the bootloader state (command mode, hardware
+ * trigger via the panel's TE, window 5 → DPP L0, DSC0+DSC1 → DSIM0). From
+ * the first display off on, the driver stops DECON0, resets it together with
+ * DSC and rebuilds everything itself on enable (phase 5c, sequences in
+ * gs101_decon_seq.c). Transfers only happen on change (spec 5a 4.2):
+ * commit → start + shadow update + unmask trigger, IRQ frame start →
+ * mask trigger and flip event (like Android, 5e.1 step 6; with
+ * gs101_drm.flip_bei_start=0 only at IRQ frame done as up to r294).
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <linux/clk.h>
 #include <linux/component.h>
@@ -57,32 +57,32 @@ module_param_named(decon_keep, gs101_decon_keep, bool, 0644);
 MODULE_PARM_DESC(decon_keep, "DECON, DSC und DPP bei Display aus nie stoppen oder zurücksetzen (Verhalten 5b, Notschalter Spec 5c 4.5)");
 
 /*
- * 5e.1 Schritt 6: Android meldet den Flip beim Bildstart
- * (decon_check_fs_pending_locked → decon_send_vblank_event_locked): Die
- * Schattenregister sind übernommen, der alte Puffer wird nicht mehr gelesen.
- * Der Compositor bekommt so die ganze Bildperiode für das nächste Bild statt
- * Periode minus Bilddauer (4,8 ms; bei 90 Hz blieben 6,3 ms → 45 Bilder/s).
+ * 5e.1 step 6: Android reports the flip at frame start
+ * (decon_check_fs_pending_locked → decon_send_vblank_event_locked): the
+ * shadow registers have been taken over, the old buffer is no longer read.
+ * The compositor thus gets the whole frame period for the next frame instead
+ * of period minus frame duration (4.8 ms; at 90 Hz 6.3 ms would remain → 45 frames/s).
  */
 static bool gs101_flip_bei_start = true;
 module_param_named(flip_bei_start, gs101_flip_bei_start, bool, 0644);
 MODULE_PARM_DESC(flip_bei_start, "Flip-Ereignis beim Bildstart wie Android (5e.1 Schritt 6); 0 = beim Bildende wie bis r294 (Notschalter, gilt ab dem nächsten Commit)");
 
 /*
- * 5e.1 Schritt 3: Wechsel zwischen den Modi 60 und 90 Hz ohne Aus/An wie
- * Androids decon_check_modeset (seamless_mode_changed); mit 0 läuft er als
- * voller Modeset (Panel-Reset, etwa 0,3 s dunkel) – außer aus der
- * Hibernation, siehe gs101_decon_atomic_check.
+ * 5e.1 step 3: switch between the modes 60 and 90 Hz without off/on like
+ * Android's decon_check_modeset (seamless_mode_changed); with 0 it runs as a
+ * full modeset (panel reset, about 0.3 s dark) - except from
+ * hibernation, see gs101_decon_atomic_check.
  */
 static bool gs101_seamless = true;
 module_param_named(seamless, gs101_seamless, bool, 0644);
 MODULE_PARM_DESC(seamless, "Moduswechsel 60/90 Hz nahtlos wie Android (5e.1 Schritt 3); 0 = voller Modeset mit Aus/An (Notschalter; aus der Hibernation immer nahtlos)");
 
-/* wer das Flip-Ereignis geschickt hat (Zähler in debugfs) */
+/* who sent the flip event (counters in debugfs) */
 enum gs101_flip_src {
 	GS101_FLIP_START,	/* IRQ Bildstart (Android) */
 	GS101_FLIP_DONE,	/* IRQ Bildende (flip_bei_start=0) */
-	GS101_FLIP_WD,		/* Wächter: Bild blieb aus */
-	GS101_FLIP_OTHER,	/* kein Start möglich, Abschalten */
+	GS101_FLIP_WD,		/* watchdog: frame did not come */
+	GS101_FLIP_OTHER,	/* no start possible, disable */
 	GS101_FLIP_SRCS,
 };
 
@@ -105,7 +105,7 @@ struct gs101_decon {
 	phys_addr_t win_phys;
 	phys_addr_t sub_phys;
 	phys_addr_t wincon_phys;
-	/* Phase 5d.2: Energiedomänen, CMU_DISP nach dem An zurückschreiben */
+	/* Phase 5d.2: power domains, write back CMU_DISP after power-on */
 	struct gs101_pd pd;
 	void __iomem *cmu_disp;
 	void __iomem *sysreg_disp;
@@ -115,54 +115,54 @@ struct gs101_decon {
 	unsigned int disp_restores;
 	unsigned int disp_restore_errors;
 	unsigned int rpm_suspends;	/* Hibernation Schritt 4: Gates per Runtime-PM aus */
-	unsigned int rpm_resumes;	/* … und wieder an */
+	unsigned int rpm_resumes;	/* ... and on again */
 	bool sleep_forced;		/* Systemschlaf: Gates per force_suspend aus (Durchsicht) */
-	bool irqs_off;			/* bei abgegebener Domäne: kein Registerzugriff im IRQ */
+	bool irqs_off;			/* with released domain: no register access in the IRQ */
 	/*
-	 * TRIG_CON, INT_PEND und das Flip-Ereignis: Commit, IRQ und Wächter
-	 * (Androids decon->slock). Reihenfolge: reg_lock, darin
-	 * drm->event_lock, darin stat_lock.
+	 * TRIG_CON, INT_PEND and the flip event: commit, IRQ and watchdog
+	 * (Android's decon->slock). Order: reg_lock, inside it
+	 * drm->event_lock, inside that stat_lock.
 	 */
 	spinlock_t reg_lock;
 	struct drm_crtc crtc;
-	struct drm_pending_vblank_event *event;	/* unter reg_lock und drm->event_lock */
+	struct drm_pending_vblank_event *event;	/* under reg_lock and drm->event_lock */
 	struct delayed_work watchdog;
-	unsigned int wd_retries;	/* Runden des Wächters für das laufende Bild */
-	bool frame_active;		/* Bildstart gesehen, Bildende noch nicht */
+	unsigned int wd_retries;	/* watchdog rounds for the running frame */
+	bool frame_active;		/* frame start seen, frame done not yet */
 	/* 5e.1 Schritt 6, alle unter reg_lock */
 	bool flip_start;		/* flip_bei_start, je Commit festgehalten */
-	bool armed;			/* Commit ausgelöst, sein Bildstart steht aus */
+	bool armed;			/* commit triggered, its frame start is pending */
 	bool started;			/* Bildstart des letzten Commits gesehen */
-	ktime_t armed_at;		/* Auslösen (Trigger entmaskiert) */
+	ktime_t armed_at;		/* trigger time (trigger unmasked) */
 	unsigned int flips[GS101_FLIP_SRCS];
-	unsigned int overlaps;		/* Commit ausgelöst, während ein Bild lief */
-	unsigned int done_timeouts;	/* Wächter: Bildende blieb aus (Flip war schon raus) */
+	unsigned int overlaps;		/* commit triggered while a frame was running */
+	unsigned int done_timeouts;	/* watchdog: frame done did not come (flip was already out) */
 	int irqs[3];
 	unsigned int frame_starts;
 	unsigned int frame_dones;
 	unsigned int timeouts;
 	/*
-	 * 5e.1 Schritt 1, Messmittel (unter stat_lock, IRQ): Abstand der
-	 * Bildstarts und Bilddauer (Bildstart → Bildende) der letzten
-	 * GS101_FRAME_RING Bilder, je in µs. Der Port überträgt nur bei
-	 * Änderung: Bei stehendem Bild kommt nichts dazu, Pausen stehen als
-	 * große Abstände im Ring.
+	 * 5e.1 step 1, measuring aid (under stat_lock, IRQ): interval between
+	 * frame starts and frame duration (frame start → frame done) of the last
+	 * GS101_FRAME_RING frames, each in µs. The port only transfers on
+	 * change: with a static frame nothing is added, pauses appear as
+	 * large intervals in the ring.
 	 */
 	spinlock_t stat_lock;
 	ktime_t last_start;
-	bool start_seen;		/* last_start gültig */
-	bool start_open;		/* Bildstart ohne Bildende */
+	bool start_seen;		/* last_start valid */
+	bool start_open;		/* frame start without frame done */
 	u32 gaps[GS101_FRAME_RING];
 	u32 durs[GS101_FRAME_RING];
-	u32 waits[GS101_FRAME_RING];	/* Schritt 6: Auslösen im Commit → Bildstart */
-	unsigned int n_gaps;		/* je gezählt, Ringindex = n % GS101_FRAME_RING */
+	u32 waits[GS101_FRAME_RING];	/* step 6: trigger in the commit → frame start */
+	unsigned int n_gaps;		/* each counted, ring index = n % GS101_FRAME_RING */
 	unsigned int n_durs;
 	unsigned int n_waits;
 	unsigned int extra_irqs;	/* INT_PEND_EXTRA ≠ 0 (Review 5c: Dauerfeuer erkennen) */
 	u32 last_extra;
 	/*
-	 * Phase 5c: Zustand und Abläufe; geändert nur im Commit-Ablauf, den
-	 * DRM je CRTC der Reihe nach abarbeitet (Commit-Abhängigkeiten)
+	 * Phase 5c: state and sequences; changed only in the commit path, which
+	 * DRM processes per CRTC in order (commit dependencies)
 	 */
 	struct gs101_seq_ctx seq;
 	enum gs101_decon_state state;
@@ -170,7 +170,7 @@ struct gs101_decon {
 	unsigned int stops;
 	unsigned int inst_stops;
 	unsigned int resets;
-	unsigned int nachgeholt;	/* r272: Stopp nach aus-ohne-reset im Flush nachgeholt */
+	unsigned int nachgeholt;	/* r272: stop after off-without-reset made up in the flush */
 	unsigned int init_errors;
 	unsigned int start_errors;
 	struct gs101_seq_buf init_seq;
@@ -182,7 +182,7 @@ struct gs101_decon {
 	/* Hibernation Schritt 4 (gs101_hiber.c); Android: decon->hibernation */
 	struct gs101_hiber hiber;
 	/* 5e.3 Schritt 3: Seitenfehler der SysMMU (Handler unten) */
-	bool iommu_handler;		/* bei der SysMMU angemeldet */
+	bool iommu_handler;		/* registered with the SysMMU */
 	unsigned int iommu_faults;
 	unsigned long iommu_fault_iova;	/* zuletzt */
 	struct ratelimit_state iommu_rs;
@@ -193,14 +193,14 @@ static inline struct gs101_decon *to_decon(struct drm_crtc *crtc)
 	return container_of(crtc, struct gs101_decon, crtc);
 }
 
-/* Bildzähler ohne root lesbar: steht er still, wird nichts übertragen */
+/* Frame counter readable without root: if it stands still, nothing is transferred */
 static ssize_t frame_count_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
 	struct gs101_decon *decon = dev_get_drvdata(dev);
 	u32 n = 0;
 
-	/* Domäne aus: Register nicht lesbar (SError), der Zähler steht ohnehin auf 0 */
+	/* domain off: registers not readable (SError), the counter is 0 anyway */
 	if (gs101_pd_active(&decon->pd)) {
 		n = readl(decon->main + DECON_FRAME_COUNT);
 		gs101_pd_idle(&decon->pd);
@@ -215,7 +215,7 @@ static struct attribute *gs101_decon_attrs[] = {
 };
 ATTRIBUTE_GROUPS(gs101_decon);
 
-/* 5e.3: Betriebsart des DECON als Kunde der SysMMU (ab Schritt 4 im DT) */
+/* 5e.3: operating mode of the DECON as client of the SysMMU (in the DT from step 4) */
 static const char *gs101_decon_iommu_mode(struct gs101_decon *decon)
 {
 	switch (samsung_iommu_client_mode(decon->dev)) {
@@ -233,7 +233,7 @@ static u32 gs101_decon_us(ktime_t from, ktime_t to)
 	return min_t(s64, max_t(s64, ktime_us_delta(to, from), 0), U32_MAX);
 }
 
-/* IRQ Bildstart; @armed: wann der Commit dieses Bildes ausgelöst hat, sonst NULL */
+/* IRQ frame start; @armed: when the commit of this frame triggered, else NULL */
 static void gs101_decon_note_start(struct gs101_decon *decon, const ktime_t *armed)
 {
 	ktime_t now = ktime_get();
@@ -266,7 +266,7 @@ static void gs101_decon_note_done(struct gs101_decon *decon)
 	spin_unlock_irqrestore(&decon->stat_lock, flags);
 }
 
-/* Kennwerte eines Rings ausgeben; @n: bisher gezählte Werte */
+/* print statistics of a ring; @n: values counted so far */
 static void gs101_decon_stat_show(struct seq_file *s, struct gs101_decon *decon,
 				  const char *name, const u32 *ring, const unsigned int *n,
 				  bool classes)
@@ -330,7 +330,7 @@ static int gs101_decon_show(struct seq_file *s, void *data)
 	seq_printf(s, "EXTRA-IRQs     %u (zuletzt 0x%08x)\n", READ_ONCE(decon->extra_irqs),
 		   READ_ONCE(decon->last_extra));
 	seq_printf(s, "frame_active   %d\n", READ_ONCE(decon->frame_active));
-	/* 5e.1 Schritt 1: Bildrate und Messwerte, ohne Registerzugriff */
+	/* 5e.1 step 1: frame rate and measurements, without register access */
 	if (decon->crtc.dev)
 		gs101_dsim_rate_show(decon->crtc.dev, s);
 	gs101_decon_stat_show(s, decon, "Bildabstand   ", decon->gaps, &decon->n_gaps, true);
@@ -352,7 +352,7 @@ static int gs101_decon_show(struct seq_file *s, void *data)
 	return 0;
 }
 
-/* Bereiche wie scripts/dpu-regdump.py, dazu CLOCK_CON (Reset-Messung 5c) */
+/* Regions like scripts/dpu-regdump.py, plus CLOCK_CON (reset measurement 5c) */
 static const struct gs101_reg_range gs101_decon_main_ranges[] = {
 	{ 0x0000, 0x0350 }, { 0x0800, 0x0B50 },
 	{ DECON_CLOCK_CON, DECON_CLOCK_CON + 4 },
@@ -415,9 +415,9 @@ static int gs101_decon_run(struct gs101_decon *decon, const struct gs101_seq_buf
 }
 
 /*
- * Vorgemerktes Flip-Ereignis abschicken (IRQ, Wächter, Abschalten); wie
- * Androids decon_send_vblank_event_locked unter der Sperre des DECON. Ein
- * später Bildstart gehört danach zu keinem Commit mehr.
+ * Send the pending flip event (IRQ, watchdog, disable); like
+ * Android's decon_send_vblank_event_locked under the DECON lock. A
+ * late frame start then no longer belongs to any commit.
  */
 static bool gs101_decon_finish_locked(struct gs101_decon *decon, enum gs101_flip_src src)
 {
@@ -451,9 +451,9 @@ static bool gs101_decon_finish(struct gs101_decon *decon, enum gs101_flip_src sr
 }
 
 /*
- * Ereignis des laufenden Commits übernehmen (Androids
- * decon_arm_event_locked): Steht wider Erwarten noch eins aus, geht es
- * jetzt raus.
+ * Take over the event of the current commit (Android's
+ * decon_arm_event_locked): if, unexpectedly, one is still pending, it goes
+ * out now.
  */
 static void gs101_decon_take_event_locked(struct gs101_decon *decon)
 {
@@ -486,11 +486,11 @@ static void gs101_decon_watchdog(struct work_struct *work)
 	}
 
 	/*
-	 * Steht das Ereignis noch aus, kam mit flip_bei_start kein Bildstart
-	 * (Android: „framestart timeout“ in decon_wait_for_flip_done, dort
-	 * ebenfalls Ereignis erzwingen und Trigger maskieren), sonst kein
-	 * Bildende. Ist es schon raus und das Bild läuft noch, fehlt nur das
-	 * Bildende (Android: „wait for frame done timed out“ beim Abschalten).
+	 * If the event is still pending, with flip_bei_start no frame start came
+	 * (Android: "framestart timeout" in decon_wait_for_flip_done, which also
+	 * forces the event and masks the trigger), otherwise no
+	 * frame done. If it is already out and the frame is still running, only the
+	 * frame done is missing (Android: "wait for frame done timed out" on disable).
 	 */
 	gs101_decon_set_trigger(decon, false);
 	if (gs101_decon_finish(decon, GS101_FLIP_WD)) {
@@ -520,11 +520,11 @@ static irqreturn_t gs101_decon_irq(int irq, void *data)
 	u32 pend, extra;
 
 	/*
-	 * 5e.1 Schritt 6: INT_PEND lesen und löschen, Trigger und Flip-Ereignis
-	 * in einem Stück gegen den Commit (Androids decon->slock): Der Flush
-	 * löscht unter derselben Sperre einen alten Bildstart, bevor er das
-	 * Ereignis stellt – ein Bildstart, der hier mit gestelltem Commit
-	 * ankommt, hat dessen Schattenregister übernommen.
+	 * 5e.1 step 6: read and clear INT_PEND, trigger and flip event
+	 * in one piece against the commit (Android's decon->slock): under the same
+	 * lock the flush clears an old frame start before it arms the
+	 * event - a frame start that arrives here with an armed commit
+	 * has taken over its shadow registers.
 	 */
 	spin_lock(&decon->reg_lock);
 	pend = readl(decon->main + DECON_INT_PEND);
@@ -540,9 +540,9 @@ static irqreturn_t gs101_decon_irq(int irq, void *data)
 
 	if (start) {
 		/*
-		 * Einzelbild: sofort wieder maskieren. Android maskiert nach
-		 * flip_done im Commit-Ablauf (decon_wait_for_flip_done), also
-		 * ebenfalls gleich nach dem Bildstart.
+		 * Single frame: mask again immediately. Android masks after
+		 * flip_done in the commit path (decon_wait_for_flip_done), i.e.
+		 * likewise right after the frame start.
 		 */
 		gs101_decon_trigger_locked(decon, false);
 		WRITE_ONCE(decon->frame_active, true);
@@ -563,8 +563,8 @@ static irqreturn_t gs101_decon_irq(int irq, void *data)
 		gs101_decon_finish_locked(decon, decon->flip_start ? GS101_FLIP_START :
 					  GS101_FLIP_DONE);
 	/*
-	 * Mit dem Flip beim Bildstart kann der nächste Commit schon ausgelöst
-	 * haben, während dieses Bild noch lief: Dann gehört der Wächter ihm.
+	 * With the flip at frame start the next commit may already have
+	 * triggered while this frame was still running: then the watchdog belongs to it.
 	 */
 	if (done && gs101_done_stops_watchdog(decon->event))
 		cancel_delayed_work(&decon->watchdog);
@@ -585,9 +585,9 @@ static enum drm_mode_status gs101_decon_mode_valid(struct drm_crtc *crtc,
 	if (mode->hdisplay != GS101_MODE_W || mode->vdisplay != GS101_MODE_H)
 		return MODE_BAD;
 	/*
-	 * 5e.1 Schritt 3: wie Android nur 60 und 90 Hz; mit dem Notschalter
-	 * gs101_drm.nur_60hz fällt der 90-Hz-Modus schon aus der Liste des
-	 * Connectors (drm_mode_validate_pipeline) und aus jedem Modeset.
+	 * 5e.1 step 3: like Android only 60 and 90 Hz; with the kill switch
+	 * gs101_drm.nur_60hz the 90 Hz mode already drops out of the connector's
+	 * list (drm_mode_validate_pipeline) and out of every modeset.
 	 */
 	if (!gs101_mode_rate_ok(drm_mode_vrefresh(mode), READ_ONCE(gs101_nur_60hz)))
 		return MODE_VSYNC;
@@ -602,25 +602,25 @@ static int gs101_decon_atomic_check(struct drm_crtc *crtc,
 	struct gs101_decon *decon = to_decon(crtc);
 	int ret = 0;
 
-	/* ohne Ebene würde DECON einen womöglich schon freigegebenen Puffer lesen */
+	/* without a plane the DECON would read a possibly already freed buffer */
 	if (cs->active && !(cs->plane_mask & drm_plane_mask(crtc->primary)))
 		ret = -EINVAL;
 	/*
-	 * 5e.1 Schritt 3, wie Androids decon_check_modeset: Unterscheiden sich
-	 * alter und neuer Modus nur im Takt (60 <-> 90 Hz) und läuft die Anzeige
-	 * (auch im Self-Refresh), ist es kein Modeset – mode_changed fällt weg,
-	 * die Ausgänge werden nicht ab- und eingeschaltet. Die Bildrate stellt
-	 * der Flush vor dem Bild um (gs101_dsim_flush_begin, Androids
-	 * decon_seamless_mode_set). Aus dem Self-Refresh bleibt active_changed:
-	 * Erst läuft der Austritt, dann der Wechsel.
+	 * 5e.1 step 3, like Android's decon_check_modeset: if old and new mode
+	 * differ only in the clock (60 <-> 90 Hz) and the display is running
+	 * (also in self refresh), it is not a modeset - mode_changed is dropped,
+	 * the outputs are not switched off and on. The flush switches the frame
+	 * rate before the frame (gs101_dsim_flush_begin, Android's
+	 * decon_seamless_mode_set). From self refresh active_changed remains:
+	 * first the exit runs, then the switch.
 	 *
-	 * Der Notschalter seamless=0 wirkt nur bei laufendem DECON. Aus dem
-	 * Self-Refresh kennt der DRM-Kern keinen Abschaltzweig
-	 * (crtc_needs_disable, die Panel-Bridge überspringt ihr Einschalten):
-	 * Mit mode_changed liefe dort nur der Austritt – ohne Panel-Reset und
-	 * mit der Warnung aus gs101_decon_atomic_enable –, die Bildrate stellte
-	 * trotzdem der Flush um. Darum dort immer nahtlos; wer den vollen
-	 * Modeset erzwingen will, schaltet dazu die Hibernation aus.
+	 * The kill switch seamless=0 only works with the DECON running. From
+	 * self refresh the DRM core knows no disable branch
+	 * (crtc_needs_disable, the panel bridge skips its enable):
+	 * with mode_changed only the exit would run there - without panel reset and
+	 * with the warning from gs101_decon_atomic_enable -, the flush would switch
+	 * the frame rate anyway. Therefore always seamless there; whoever wants to
+	 * force the full modeset switches hibernation off for that.
 	 */
 	if (gs101_mode_seamless(READ_ONCE(gs101_seamless) || old->self_refresh_active,
 				cs->mode_changed, cs->connectors_changed,
@@ -628,9 +628,9 @@ static int gs101_decon_atomic_check(struct drm_crtc *crtc,
 				drm_mode_equal_no_clocks(&old->mode, &cs->mode)))
 		cs->mode_changed = false;
 	/*
-	 * Hibernation wie Androids decon_atomic_check: bei jedem Check mit
-	 * aktivem CRTC den Zeitgeber vor den Commit schieben (sperren und
-	 * entsperren), auch für Test-Commits
+	 * Hibernation like Android's decon_atomic_check: on every check with an
+	 * active CRTC push the timer behind the commit (block and
+	 * unblock), also for test commits
 	 */
 	if (cs->active) {
 		gs101_hiber_block(&decon->hiber);
@@ -639,7 +639,7 @@ static int gs101_decon_atomic_check(struct drm_crtc *crtc,
 	return ret;
 }
 
-/* DECON + DSC zurücksetzen; Zustand danach „aus“ bzw. „fehler“ */
+/* reset DECON + DSC; state afterwards "off" or "error" */
 static int gs101_decon_reset(struct gs101_decon *decon)
 {
 	int ret = gs101_decon_run(decon, &decon->reset_seq, "DECON-Reset");
@@ -662,19 +662,19 @@ static void gs101_decon_log(struct gs101_decon *decon, const char *what, int ret
 }
 
 /*
- * 5e.3 Schritt 3: Seitenfehler der SysMMU, wie Androids
- * dpu_sysmmu_fault_handler (exynos_drm_decon.c): nur festhalten und den
- * Stand von DECON und Ebene ausgeben, Rückgabe 0 – was danach geschieht,
- * entscheidet der SysMMU-Treiber (Android: panic-action; im Port Interrupt
- * löschen und weiterlaufen, Panik mit samsung_iommu.fehler_panik=1). Läuft
- * im IRQ-Thread der SysMMU. Abweichung: Android gibt jedes Mal alle
- * Register aus (decon_dump_all), hier gedrosselt – im Stall-Modus folgt bei
- * fehlender Abbildung Fehler auf Fehler. Wie Android nichts, solange der
- * DECON nicht läuft (decon_is_effectively_active); gezählt wird trotzdem.
+ * 5e.3 step 3: SysMMU page fault, like Android's
+ * dpu_sysmmu_fault_handler (exynos_drm_decon.c): only record and print the
+ * state of DECON and plane, return 0 - what happens next is decided by
+ * the SysMMU driver (Android: panic-action; in the port clear the interrupt
+ * and carry on, panic with samsung_iommu.fehler_panik=1). Runs
+ * in the IRQ thread of the SysMMU. Deviation: Android prints all
+ * registers every time (decon_dump_all), here ratelimited - in stall mode a
+ * missing mapping causes fault after fault. Like Android nothing while the
+ * DECON is not running (decon_is_effectively_active); counted anyway.
  *
- * Angemeldet wird beim Binden; ohne SysMMU am DECON (bis Schritt 3, oder
- * SysMMU-Knoten „disabled“) gibt es nichts anzumelden. Auslösen kann er
- * erst mit einer Übersetzungsdomäne (samsung_iommu.durchlass=0, Schritt 5).
+ * Registered at bind time; without a SysMMU at the DECON (up to step 3, or
+ * SysMMU node "disabled") there is nothing to register. It can only fire
+ * with a translation domain (samsung_iommu.durchlass=0, step 5).
  */
 static int gs101_decon_iommu_fault(struct device *dev, unsigned long iova,
 				   int flags, void *token)
@@ -708,7 +708,7 @@ static void gs101_decon_iommu_init(struct gs101_decon *decon)
 	ret = samsung_iommu_register_fault_handler(decon->dev, gs101_decon_iommu_fault,
 						   decon);
 	decon->iommu_handler = !ret;
-	/* -ENODEV: der DECON hängt an keiner SysMMU */
+	/* -ENODEV: the DECON is not attached to any SysMMU */
 	if (ret && ret != -ENODEV)
 		dev_warn(decon->dev, "Fehler-Handler der SysMMU nicht angemeldet: %d\n", ret);
 	dev_info(decon->dev, "DMA-Gerät der Anzeige, SysMMU: %s\n",
@@ -716,10 +716,10 @@ static void gs101_decon_iommu_init(struct gs101_decon *decon)
 }
 
 /*
- * Phase 5d.2: genpd meldet „DPU geht gleich an“ (PRE_ON). Das Elternteil
- * DISP ist dann schon an und seine Zugriffsrechte sind hergestellt (EL3).
- * Hat das Aus CMU_DISP gelöscht, hier zurückschreiben – wie Android vor dem
- * An der DPU (pmucal disp_save). Kein Abbruch des Einschaltens.
+ * Phase 5d.2: genpd reports "DPU is about to power on" (PRE_ON). The parent
+ * DISP is already on then and its access rights are established (EL3).
+ * If the power-off cleared CMU_DISP, write it back here - like Android before
+ * powering on the DPU (pmucal disp_save). Does not abort the power-on.
  */
 static int gs101_decon_pd_notify(struct notifier_block *nb, unsigned long action,
 				 void *data)
@@ -744,16 +744,16 @@ static int gs101_decon_pd_notify(struct notifier_block *nb, unsigned long action
 	return NOTIFY_OK;
 }
 
-/* devm: Notifier vor dem Freigeben von @decon abmelden (Probe-Fehler) */
+/* devm: unregister the notifier before @decon is freed (probe error) */
 static void gs101_decon_pd_nb_remove(void *data)
 {
 	dev_pm_genpd_remove_notifier(data);
 }
 
 /*
- * Phase 5d.2: Domänen abgeben, wenn der DECON steht und zurückgesetzt ist.
- * Vorher die IRQs abschalten: Bei stromloser Domäne darf der Handler kein
- * Register lesen.
+ * Phase 5d.2: release the domains when the DECON is stopped and reset.
+ * Disable the IRQs first: with the domain unpowered the handler must not
+ * read any register.
  */
 static void gs101_decon_power_off(struct gs101_decon *decon)
 {
@@ -784,13 +784,13 @@ static int gs101_decon_power_on(struct gs101_decon *decon)
 }
 
 /*
- * CRTC an: vor Panel-prepare und DSIM-Init. Übernommen bzw. nicht
- * gestoppt → nur IRQs an (wie 5b); sonst eigene Init nach decon_reg_init.
- * Nach einem gescheiterten Stopp erst erneut stoppen: zurückgesetzt wird
- * nur ein stehender DECON (CAL, Review 5c). Gestartet wird erst im
- * Commit, wenn die Ebene steht (Spec 5c 4.4).
+ * CRTC on: before panel prepare and DSIM init. Adopted or not
+ * stopped → only IRQs on (like 5b); otherwise own init after decon_reg_init.
+ * After a failed stop, stop again first: only a stopped DECON is
+ * reset (CAL, review 5c). Starting happens only in the
+ * commit, once the plane is set up (spec 5c 4.4).
  */
-/* Einrichten nach gs101_decon_enable_act(); Domäne gehalten, Trigger maskiert */
+/* Set up after gs101_decon_enable_act(); domain held, trigger masked */
 static void gs101_decon_einrichten(struct gs101_decon *decon,
 				   enum gs101_decon_enable_act act)
 {
@@ -800,7 +800,7 @@ static void gs101_decon_einrichten(struct gs101_decon *decon,
 		decon->inst_stops++;
 		ret = gs101_decon_run(decon, &decon->inst_seq, "DECON-Stopp sofort");
 		if (ret) {
-			/* steht noch nicht: kein Reset, keine Init, kein Start (bleibt aus-ohne-reset) */
+			/* still not stopped: no reset, no init, no start (stays off-without-reset) */
 			gs101_decon_log(decon, "Einschalten ohne Init", ret);
 			return;
 		}
@@ -817,7 +817,7 @@ static void gs101_decon_einrichten(struct gs101_decon *decon,
 		if (decon->inits == 1 || ret)
 			gs101_decon_log(decon, "eigene Init", ret);
 	}
-	/* im Zustand fehler keine IRQs: es wird ohnehin nicht gestartet */
+	/* no IRQs in state error: it will not be started anyway */
 	if (decon->state == GS101_DECON_ADOPTED || decon->state == GS101_DECON_ON)
 		gs101_decon_run(decon, &decon->irq_seq, "DECON-IRQ");
 }
@@ -829,10 +829,10 @@ static void gs101_decon_atomic_enable(struct drm_crtc *crtc,
 	int ret;
 
 	/*
-	 * Hibernation (Schritt 4): Austritt wie Androids decon_exit_hibernation
-	 * – Domänen und Takte an, volle Init (decon_reg_init samt DSC), IRQs.
-	 * Android warnt, wenn der alte Zustand kein Self-Refresh war oder sich
-	 * Modus/Connector ändern.
+	 * Hibernation (step 4): exit like Android's decon_exit_hibernation
+	 * - domains and clocks on, full init (decon_reg_init including DSC), IRQs.
+	 * Android warns if the old state was not self refresh or if
+	 * mode/connector change.
 	 */
 	if (decon->state == GS101_DECON_HIBERNATION) {
 		struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(state, crtc);
@@ -841,7 +841,7 @@ static void gs101_decon_atomic_enable(struct drm_crtc *crtc,
 			     crtc->state->connectors_changed);
 	}
 
-	/* Phase 5d.2: erst Domänen und Takte, dann der erste Registerzugriff */
+	/* Phase 5d.2: domains and clocks first, then the first register access */
 	ret = gs101_decon_power_on(decon);
 	if (ret) {
 		WRITE_ONCE(decon->state, GS101_DECON_ERROR);
@@ -852,21 +852,21 @@ static void gs101_decon_atomic_enable(struct drm_crtc *crtc,
 }
 
 /*
- * CRTC aus: nach DSIM-Stopp und Panel-unprepare. Stoppen wie
- * decon_reg_stop (per-frame, sonst sofort), dann DECON + DSC zurücksetzen,
- * zuletzt die Ebene (DPP-Reset, gs101_dpp.c) – aber nur, wenn der DECON
- * steht: sonst liest der DMA womöglich noch (Spec 5c 4.3, Review 5c).
+ * CRTC off: after DSIM stop and panel unprepare. Stop like
+ * decon_reg_stop (per frame, otherwise instantly), then reset DECON + DSC,
+ * finally the plane (DPP reset, gs101_dpp.c) - but only if the DECON
+ * is stopped: otherwise the DMA may still be reading (spec 5c 4.3, review 5c).
  *
- * Hibernation (Schritt 4) wie Androids decon_disable: Mit
- * self_refresh_active im neuen Zustand derselbe Stopp, danach Zustand
- * „hibernation“ und Referenz abgeben (decon_enter_hibernation). Abweichung
- * (Plan 2.3): Android stoppt dort ohne Reset (Reset nur nach
- * Zeitüberschreitung) und setzt die DPP ohne Reset zurück; der Port nimmt
- * den erprobten Display-aus-Weg mit Reset von DECON, DSC und DPP – bei
- * abgeschalteter Domäne ohnehin ohne Wirkung, und die Prüfstufe pd_keep=1
- * braucht keinen zweiten Weg. Display aus aus der Hibernation setzt nur
- * den Zustand (Android ebenso): Der DECON steht schon und hat seine
- * Referenz abgegeben.
+ * Hibernation (step 4) like Android's decon_disable: with
+ * self_refresh_active in the new state the same stop, then state
+ * "hibernation" and drop the reference (decon_enter_hibernation). Deviation
+ * (plan 2.3): Android stops there without reset (reset only after a
+ * timeout) and resets the DPP without reset; the port takes the
+ * proven display-off path with reset of DECON, DSC and DPP - without effect
+ * anyway with the domain off, and the test stage pd_keep=1
+ * needs no second path. Display off from hibernation only sets
+ * the state (Android likewise): the DECON is already stopped and has dropped
+ * its reference.
  */
 static void gs101_decon_atomic_disable(struct drm_crtc *crtc,
 				       struct drm_atomic_commit *state)
@@ -885,21 +885,21 @@ static void gs101_decon_atomic_disable(struct drm_crtc *crtc,
 		return;
 	}
 	if (act == GS101_DECON_DIS_HIBER_OFF) {
-		/* kein Registerzugriff: Wächter und IRQs sind seit dem Eintritt aus */
+		/* no register access: watchdog and IRQs have been off since the entry */
 		cancel_delayed_work_sync(&decon->watchdog);
 		gs101_decon_finish(decon, GS101_FLIP_OTHER);
 		WRITE_ONCE(decon->frame_active, false);
 		WRITE_ONCE(decon->state, GS101_DECON_OFF);
-		/* hielt pd_keep die Referenz beim Eintritt, jetzt nachholen */
+		/* if pd_keep held the reference at entry, catch up now */
 		gs101_decon_power_off(decon);
 		return;
 	}
 
 	/*
-	 * Phase 5d.2, Review: Ist das Einschalten der Domäne gescheitert, hält
-	 * der DECON keine Referenz – die Domäne ist womöglich aus. Dann nur das
-	 * Ereignis abschließen; Zustand bleibt fehler, das nächste An versucht
-	 * es erneut (Reset + Init).
+	 * Phase 5d.2, review: if powering on the domain failed, the DECON
+	 * holds no reference - the domain may be off. Then only complete the
+	 * event; the state stays error, the next power-on tries
+	 * again (reset + init).
 	 */
 	if (!decon->pd.held) {
 		cancel_delayed_work_sync(&decon->watchdog);
@@ -910,12 +910,12 @@ static void gs101_decon_atomic_disable(struct drm_crtc *crtc,
 	gs101_decon_set_trigger(decon, false);
 	writel(readl(decon->main + DECON_INT_EN) & ~INT_EN_MASTER,
 	       decon->main + DECON_INT_EN);
-	/* ein schon angenommener Bildstart darf frame_active nicht danach setzen */
+	/* a frame start already accepted must not set frame_active after this */
 	for (i = 0; i < ARRAY_SIZE(decon->irqs); i++)
 		synchronize_irq(decon->irqs[i]);
 	cancel_delayed_work_sync(&decon->watchdog);
 	gs101_decon_finish(decon, GS101_FLIP_OTHER);
-	/* das letzte Bild ist fertig oder verworfen; nichts läuft mehr (Ledger 5a) */
+	/* the last frame is done or discarded; nothing is running any more (ledger 5a) */
 	WRITE_ONCE(decon->frame_active, false);
 	if (gs101_decon_keep)
 		return;
@@ -939,14 +939,14 @@ static void gs101_decon_atomic_disable(struct drm_crtc *crtc,
 
 	if (gs101_decon_may_reset_dpp(decon->state))
 		drm_atomic_helper_disable_planes_on_crtc(old, false);
-	/* Phase 5d.2: zuletzt, nach DPP und DSIM – das letzte Gerät schaltet ab */
+	/* Phase 5d.2: last, after DPP and DSIM - the last device switches off */
 	gs101_decon_power_off(decon);
 }
 
 /*
- * Vor dem DSIM-Stopp (gs101_dsim.c, Encoder-disable): kein neues Bild
- * auslösen und ein laufendes zu Ende gehen lassen. Der CRTC selbst wird
- * erst nach dem Encoder abgeschaltet (drm_atomic_helper_commit_modeset_disables).
+ * Before the DSIM stop (gs101_dsim.c, encoder disable): trigger no new frame
+ * and let a running one finish. The CRTC itself is only switched off
+ * after the encoder (drm_atomic_helper_commit_modeset_disables).
  */
 void gs101_decon_quiesce(struct drm_crtc *crtc)
 {
@@ -954,9 +954,9 @@ void gs101_decon_quiesce(struct drm_crtc *crtc)
 	bool active;
 
 	/*
-	 * Domäne nie angegangen (Einschalten gescheitert): kein Registerzugriff
-	 * (Review 5d.2). Hibernation: steht schon (Display aus aus der
-	 * Hibernation), mit pd_keep=1 auch bei gehaltener Referenz.
+	 * Domain never powered on (power-on failed): no register access
+	 * (review 5d.2). Hibernation: already stopped (display off from
+	 * hibernation), with pd_keep=1 also while holding the reference.
 	 */
 	if (!decon->pd.held || decon->state == GS101_DECON_HIBERNATION)
 		return;
@@ -992,11 +992,11 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 	bool ready;
 
 	/*
-	 * Rettung (r272): Scheiterte der Sofort-Stopp im Einschalten, hing
-	 * meist noch ein halbes Bild am gestoppten DSIM (der CRTC wird vor dem
-	 * Encoder eingeschaltet; r269, ULPS-Probe: danach 63× „kein Start“ bis
-	 * zum nächsten Display aus). Hier im Flush läuft der DSIM wieder – den
-	 * Stopp samt Reset und Init einmal je Commit nachholen.
+	 * Recovery (r272): if the instant stop during enable failed, there was
+	 * usually still half a frame hanging on the stopped DSIM (the CRTC is
+	 * enabled before the encoder; r269, ULPS probe: afterwards 63× "no start"
+	 * until the next display off). Here in the flush the DSIM is running again -
+	 * make up the stop including reset and init once per commit.
 	 */
 	if (decon->state == GS101_DECON_OFF_NORESET && decon->pd.held) {
 		decon->nachgeholt++;
@@ -1006,8 +1006,8 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 	}
 
 	/*
-	 * Nach einem Reset steht RDMA_BASEADDR_Y8 auf 0, ein halb
-	 * eingerichteter DECON überträgt Unbekanntes: dann nicht starten
+	 * After a reset RDMA_BASEADDR_Y8 is 0, a half set-up
+	 * DECON transfers something unknown: then do not start
 	 */
 	ready = gs101_dpp_ready(crtc->primary);
 	if (!gs101_decon_may_start(decon->state, ready)) {
@@ -1021,13 +1021,13 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 		return;
 	}
 	/*
-	 * 5e.1 Schritte 3 und 5, wie Androids decon_atomic_flush →
-	 * decon_seamless_mode_set vor decon_reg_start: Weicht die Bildrate von
-	 * Panel oder DSIM von der des Modus ab (nahtloser Moduswechsel, oder
-	 * das Panel ist im Leerlauf auf 60 Hz abgesenkt), erst der Panel-Befehl,
-	 * dann die DSIM-Register. Die Sperre der Bildrate bleibt bis nach dem
-	 * Auslösen gehalten: Umschalten von Hand (debugfs „hz“) und die
-	 * Leerlauf-Absenkung kommen nie zwischen Bildrate und Bild.
+	 * 5e.1 steps 3 and 5, like Android's decon_atomic_flush →
+	 * decon_seamless_mode_set before decon_reg_start: if the frame rate of
+	 * panel or DSIM deviates from that of the mode (seamless mode switch, or
+	 * the panel has been lowered to 60 Hz while idle), first the panel command,
+	 * then the DSIM registers. The frame-rate lock stays held until after the
+	 * trigger: switching by hand (debugfs "hz") and the
+	 * idle lowering never come between frame rate and frame.
 	 */
 	dsim = gs101_dsim_flush_begin(crtc, gs101_mode_hz(drm_mode_vrefresh(&crtc->state->mode)));
 	/* decon_reg_start(): EN|EN_F, Shadow-Update, RUN_STATUS; im Betrieb ohne Wirkung */
@@ -1037,13 +1037,13 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 				     readl(decon->main + DECON_GLOBAL_CON));
 	}
 	/*
-	 * Genau ein Bild auslösen; kommt keins, schickt der Wächter das
-	 * Ereignis. Wie Androids decon_atomic_flush unter der Sperre: einen
-	 * noch anstehenden Bildstart löschen (decon_reg_start: „to ensure next
-	 * frame start reflects new update“), Ereignis stellen, entmaskieren.
-	 * Der Trigger ist bis hier maskiert (IRQ Bildstart bzw. Wächter); läuft
-	 * das vorige Bild noch, startet dieses mit dem nächsten TE danach –
-	 * die Register oben sind Schattenregister.
+	 * Trigger exactly one frame; if none comes, the watchdog sends the
+	 * event. Like Android's decon_atomic_flush under the lock: clear a
+	 * still pending frame start (decon_reg_start: "to ensure next
+	 * frame start reflects new update"), arm the event, unmask.
+	 * The trigger is masked up to here (IRQ frame start or watchdog); if
+	 * the previous frame is still running, this one starts with the next TE after it -
+	 * the registers above are shadow registers.
 	 */
 	decon->wd_retries = 0;
 	spin_lock_irqsave(&decon->reg_lock, flags);
@@ -1080,20 +1080,20 @@ static const struct drm_crtc_funcs gs101_decon_crtc_funcs = {
 };
 
 /*
- * Hibernation Schritt 4: cmu_dpu-Gates im Runtime-PM wie Androids
- * decon_runtime_suspend/_resume (aclk, aclk_disp). Begründung und
- * Invariante „aktiv ⇒ Domäne und Takte an“ bei gs101_pd_clk_on()
- * (gs101_drm_drv.c). Die Rückrufe fassen keine DECON-Register an: Über den
- * Gerätelink weckt ein DSI-Befehl in der Hibernation den DECON nur
- * (Domäne, Takte), Zustand und Register bleiben (Android ebenso).
+ * Hibernation step 4: cmu_dpu gates in runtime PM like Android's
+ * decon_runtime_suspend/_resume (aclk, aclk_disp). Rationale and
+ * invariant "active ⇒ domain and clocks on" at gs101_pd_clk_on()
+ * (gs101_drm_drv.c). The callbacks touch no DECON registers: via the
+ * device link a DSI command in hibernation only wakes the DECON
+ * (domain, clocks), state and registers stay (Android likewise).
  *
- * Wie Android nie bei laufendem DECON (an, übernommen). Abweichung: Android
- * liefert dann -EINVAL; das bliebe als runtime_error stehen und sperrte die
- * Runtime-PM des DECON bis zum Neustart. Hier -EBUSY: Das Gerät bleibt in
- * einem stimmigen Zustand (Takte wie der Status), der nächste Versuch geht
- * wieder. Im Systemschlaf (pm_runtime_force_suspend/_resume, Runtime-PM
- * aus) nur eine Warnung – sonst scheiterte der Schlaf, wenn die Anzeige
- * nie gebunden wurde (simpledrm, DECON „übernommen“).
+ * Like Android never with the DECON running (on, adopted). Deviation: Android
+ * returns -EINVAL then; that would stay as runtime_error and block the
+ * runtime PM of the DECON until reboot. Here -EBUSY: the device stays in
+ * a consistent state (clocks match the status), the next attempt works
+ * again. In system sleep (pm_runtime_force_suspend/_resume, runtime PM
+ * off) only a warning - otherwise sleep would fail if the display
+ * was never bound (simpledrm, DECON "adopted").
  */
 static int gs101_decon_rpm_check(struct gs101_decon *decon, const char *what)
 {
@@ -1136,21 +1136,21 @@ static int gs101_decon_runtime_resume(struct device *dev)
 }
 
 /*
- * Systemschlaf: Die Referenz aus device_prepare() hält den DECON (und über
- * den Gerätelink der DSIM) aktiv, das Display aus im Suspend des DRM-Masters
- * gibt also keine Gates frei. Darum hier in suspend_late, vor CMU_DPU
- * (Lieferant, schläft später) und vor dem Domänen-Aus in der noirq-Phase,
- * wie das Muster von CMU_DPU (clk-gs101.c, gs101_cmu_suspend_noirq).
+ * System sleep: the reference from device_prepare() keeps the DECON (and via
+ * the device link the DSIM) active, so the display off in the DRM master's
+ * suspend releases no gates. Therefore here in suspend_late, before CMU_DPU
+ * (supplier, sleeps later) and before the domain power-off in the noirq phase,
+ * following the pattern of CMU_DPU (clk-gs101.c, gs101_cmu_suspend_noirq).
  */
 static int gs101_decon_suspend_late(struct device *dev)
 {
 	struct gs101_decon *decon = dev_get_drvdata(dev);
 
 	/*
-	 * Durchsicht: Läuft der DECON noch (Stopp gescheitert, „übernommen“
-	 * ohne gebundene Anzeige mit simpledrm-Dauerübertragung), die Gates an
-	 * lassen wie bis r269 – sonst gingen sie mitten in laufendem DMA aus.
-	 * Sie fallen dann mit der Domäne in der noirq-Phase.
+	 * Review: if the DECON is still running (stop failed, "adopted"
+	 * without a bound display with simpledrm continuous transfer), leave the
+	 * gates on as up to r269 - otherwise they would go off in the middle of
+	 * running DMA. They then go away with the domain in the noirq phase.
 	 */
 	decon->sleep_forced = gs101_decon_may_power_off(READ_ONCE(decon->state));
 	if (!decon->sleep_forced) {
@@ -1199,11 +1199,11 @@ static int gs101_decon_bind(struct device *dev, struct device *master,
 	decon->hiber.crtc = &decon->crtc;
 
 	/*
-	 * 5e.3 Schritt 3: GEM-Puffer gegen den DECON anlegen und abbilden, wie
-	 * Androids priv->iommu_client (decon_bind) – der DECON ist der Kunde
-	 * der SysMMU, nicht die DPP. Ohne IOMMU wie bisher am DPP: 32-Bit-Maske
-	 * (Probe), Puffer aus dem globalen CMA-Bereich (cma=…, keine
-	 * memory-region am Gerät).
+	 * 5e.3 step 3: allocate and map GEM buffers against the DECON, like
+	 * Android's priv->iommu_client (decon_bind) - the DECON is the client
+	 * of the SysMMU, not the DPP. Without IOMMU as before at the DPP: 32-bit mask
+	 * (probe), buffers from the global CMA area (cma=..., no
+	 * memory-region on the device).
 	 */
 	drm_dev_set_dma_dev(drm, dev);
 	ret = gs101_dpp_link_decon(primary, dev);
@@ -1214,8 +1214,8 @@ static int gs101_decon_bind(struct device *dev, struct device *master,
 }
 
 /*
- * Nach dem Abmelden des DRM-Geräts dürfen weder IRQ noch Wächter es noch
- * anfassen. (Praktisch unerreichbar: kein Entladen, suppress_bind_attrs.)
+ * After the DRM device is unregistered, neither IRQ nor watchdog may
+ * touch it. (Practically unreachable: no unloading, suppress_bind_attrs.)
  */
 static void gs101_decon_unbind(struct device *dev, struct device *master,
 			       void *data)
@@ -1241,7 +1241,7 @@ static const struct component_ops gs101_decon_component_ops = {
 	.unbind = gs101_decon_unbind,
 };
 
-/* alle Abläufe einmal bauen (gs101_decon_seq.c) */
+/* build all sequences once (gs101_decon_seq.c) */
 static int gs101_decon_build(struct gs101_decon *d)
 {
 	return gs101_seq_fill(&d->init_seq,
@@ -1278,18 +1278,18 @@ static int gs101_decon_probe(struct platform_device *pdev)
 	spin_lock_init(&decon->reg_lock);
 	spin_lock_init(&decon->stat_lock);
 	INIT_DELAYED_WORK(&decon->watchdog, gs101_decon_watchdog);
-	/* SysMMU-Seitenfehler: höchstens zwei Ausgaben je 10 s */
+	/* SysMMU page faults: at most two messages per 10 s */
 	ratelimit_state_init(&decon->iommu_rs, 10 * HZ, 2);
 	platform_set_drvdata(pdev, decon);
 
 	/*
-	 * 5e.3 Schritt 3: Der DECON ist das DMA-Gerät der Karte. Wie Androids
-	 * decon_probe 32 Bit – RDMA_BASEADDR_Y8 hat 32 Bit, mit SysMMU liegen
-	 * damit auch die IOVA unter 4 GiB. Abweichungen: Android setzt nur
-	 * dma_set_mask(); hier auch die kohärente Maske, weil die GEM-Puffer
-	 * über dma_alloc_wc() kommen (Android: dma-buf-Heaps), und die
-	 * Segmentgröße (Vorgabe 64 KiB), damit ein importierter Puffer hinter
-	 * der SysMMU in einem Stück abgebildet werden kann (Plan 5e.3, 5.3).
+	 * 5e.3 step 3: the DECON is the DMA device of the card. Like Android's
+	 * decon_probe 32 bits - RDMA_BASEADDR_Y8 has 32 bits, with SysMMU the
+	 * IOVAs are thus also below 4 GiB. Deviations: Android only sets
+	 * dma_set_mask(); here also the coherent mask, because the GEM buffers
+	 * come from dma_alloc_wc() (Android: dma-buf heaps), and the
+	 * segment size (default 64 KiB), so that an imported buffer behind
+	 * the SysMMU can be mapped in one piece (plan 5e.3, 5.3).
 	 */
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
@@ -1308,7 +1308,7 @@ static int gs101_decon_probe(struct platform_device *pdev)
 	decon->wincon = gs101_map(pdev, "wincon", &decon->wincon_phys);
 	if (IS_ERR(decon->wincon))
 		return PTR_ERR(decon->wincon);
-	/* Phase 5d.2: CMU_DISP/SYSREG_DISP nach einem Aus der Domäne DISP */
+	/* Phase 5d.2: CMU_DISP/SYSREG_DISP after a power-off of domain DISP */
 	decon->cmu_disp = gs101_map(pdev, "cmu-disp", &phys);
 	if (IS_ERR(decon->cmu_disp))
 		return dev_err_probe(dev, PTR_ERR(decon->cmu_disp), "cmu-disp\n");
@@ -1332,9 +1332,9 @@ static int gs101_decon_probe(struct platform_device *pdev)
 	decon->pdseq.base[GS101_RG_SYSREGDISP] = decon->sysreg_disp;
 
 	/*
-	 * Die Domänen sind an und die cmu_dpu-Takte laufen schon (Bootloader);
-	 * Runtime-PM „aktiv“ mit Referenz, Takte nur hochzählen (Phase 5d.2).
-	 * Ab hier gehören die Takte zum Runtime-Zustand (Rückrufe oben).
+	 * The domains are on and the cmu_dpu clocks are already running (bootloader);
+	 * runtime PM "active" with a reference, only count the clocks up (phase 5d.2).
+	 * From here on the clocks belong to the runtime state (callbacks above).
 	 */
 	ret = gs101_pd_init(&decon->pd, dev, true);
 	if (ret)
@@ -1361,7 +1361,7 @@ static int gs101_decon_probe(struct platform_device *pdev)
 			boot.win_end);
 	decon->state = GS101_DECON_ADOPTED;
 
-	/* INT_EN-Hauptschalter ist aus (Bootloader) – IRQs kommen erst nach atomic_enable */
+	/* INT_EN master switch is off (bootloader) - IRQs come only after atomic_enable */
 	BUILD_BUG_ON(ARRAY_SIZE(irq_names) != ARRAY_SIZE(decon->irqs));
 	for (i = 0; i < ARRAY_SIZE(irq_names); i++) {
 		int irq = platform_get_irq_byname(pdev, irq_names[i]);

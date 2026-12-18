@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * KUnit-Tests des Ablauf-Ausführers gs101_seq_run() (gs101_seq.c). Statt
- * MMIO liegen die „Register“ in normalem Speicher; readl/writel greifen
- * darauf zu. Dazu der Fall aus dem 5b-Review „STOPSTATE bleibt 0“: Der
- * DSIM-Stopp meldet das Zeitlimit, schaltet PLL und Lanes aber trotzdem aus.
+ * KUnit tests of the sequence executor gs101_seq_run() (gs101_seq.c).
+ * Instead of MMIO the "registers" live in normal memory; readl/writel
+ * access them. Plus the case from the 5b review "STOPSTATE stays 0": the
+ * DSIM stop reports the timeout but still switches PLL and lanes off.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <kunit/device.h>
 #include <kunit/test.h>
@@ -23,7 +23,7 @@ struct gs101_seq_fix {
 	u32 *rg[GS101_RG_COUNT];
 };
 
-/* Speicher für die Bereiche aus @mask (BIT(GS101_RG_…)), die übrigen fehlen */
+/* Memory for the regions in @mask (BIT(GS101_RG_…)), the others are missing */
 static struct gs101_seq_fix *fix_new(struct kunit *test, unsigned long mask)
 {
 	struct gs101_seq_fix *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
@@ -56,7 +56,7 @@ static void gs101_test_seq_ops(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, gs101_seq_run(&f->ctx, ops, ARRAY_SIZE(ops), "Test", false), 0);
 	KUNIT_EXPECT_EQ(test, r[0x020 / 4], 0x110U);
-	KUNIT_EXPECT_EQ(test, r[0xFFC / 4], 0x50U);	/* nur die Maske 0xF0 geschrieben */
+	KUNIT_EXPECT_EQ(test, r[0xFFC / 4], 0x50U);	/* only mask 0xF0 written */
 }
 
 static void gs101_test_seq_timeout(struct kunit *test)
@@ -70,23 +70,23 @@ static void gs101_test_seq_timeout(struct kunit *test)
 	};
 	u32 *r = f->rg[GS101_RG_DECON];
 
-	/* ohne „best effort“: Abbruch beim ersten Zeitlimit */
+	/* without "best effort": abort at the first timeout */
 	KUNIT_EXPECT_EQ(test, gs101_seq_run(&f->ctx, ops, ARRAY_SIZE(ops), "Test", false),
 			-ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, r[0x014 / 4], 0U);
-	/* mit „best effort“: alle Schritte, der erste Fehler kommt zurück */
+	/* with "best effort": all steps, the first error is returned */
 	KUNIT_EXPECT_EQ(test, gs101_seq_run(&f->ctx, ops, ARRAY_SIZE(ops), "Test", true),
 			-ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, r[0x014 / 4], 0xA5U);
 	KUNIT_EXPECT_EQ(test, r[0x01C / 4], 0x5AU);
 }
 
-/* Programmierfehler brechen auch mit „best effort“ ab */
+/* programming errors abort even with "best effort" */
 static void gs101_test_seq_invalid(struct kunit *test)
 {
 	struct gs101_seq_fix *f = fix_new(test, BIT(GS101_RG_DPP));
 	static const struct gs101_seq_op missing[] = {
-		{ GS101_RG_DMA, GS101_OP_WRITE, 0x000, ~0U, 1 },	/* nicht abgebildet */
+		{ GS101_RG_DMA, GS101_OP_WRITE, 0x000, ~0U, 1 },	/* not mapped */
 		{ GS101_RG_DPP, GS101_OP_WRITE, 0x000, ~0U, 1 },
 	};
 	static const struct gs101_seq_op kind[] = {
@@ -108,7 +108,7 @@ static void gs101_test_seq_invalid(struct kunit *test)
 			-EINVAL);
 }
 
-/* SYSREG: ohne Regmap übersprungen, nur per RMW erlaubt */
+/* SYSREG: skipped without regmap, only allowed via RMW */
 static void gs101_test_seq_sysreg(struct kunit *test)
 {
 	struct gs101_seq_fix *f = fix_new(test, BIT(GS101_RG_DSIM));
@@ -128,8 +128,8 @@ static void gs101_test_seq_sysreg(struct kunit *test)
 }
 
 /*
- * Review 5b: Hängt der Link, kommt STOPSTATE nie. Der Stopp läuft „best
- * effort“ weiter: Zeitlimit zurück, HS-Takt, Lanes und PLL trotzdem aus.
+ * Review 5b: if the link hangs, STOPSTATE never comes. The stop continues
+ * "best effort": timeout returned, HS clock, lanes and PLL off anyway.
  */
 static void gs101_test_seq_dsim_stuck(struct kunit *test)
 {
@@ -145,7 +145,7 @@ static void gs101_test_seq_dsim_stuck(struct kunit *test)
 	n = gs101_dsim_stop_seq(false, ops, GS101_SEQ_MAX_OPS);
 	KUNIT_ASSERT_GT(test, n, 0);
 
-	/* Link wie nach eigener Init: HS-Takt an, PLL und Lanes an; STOPSTATE 0 */
+	/* Link as after own init: HS clock on, PLL and lanes on; STOPSTATE 0 */
 	f->rg[GS101_RG_DSIM][DSIM_CLK_CTRL / 4] = 0x06131F04;
 	dphy[DPHY_PLL_CON(0) / 4] = 0x00001202;
 	dphy[DPHY_MC_GNR_CON0 / 4] = GNR_CON0_PHY_ENABLE;

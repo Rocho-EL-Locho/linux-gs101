@@ -1,16 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Register der gs101-Anzeigekette – nur die benutzten.
- * Quelle: Android kernel/google-modules/display, samsung/cal_9845/regs-*.h.
+ * Registers of the gs101 display chain - only the ones used.
+ * Source: Android kernel/google-modules/display, samsung/cal_9845/regs-*.h.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #ifndef __GS101_REGS_H__
 #define __GS101_REGS_H__
 
 #include <linux/bits.h>
 
-/* DECON0 „main“ (0x1C300000) */
+/* DECON0 "main" (0x1C300000) */
 #define DECON_VERSION			0x0000
 #define DECON_FRAME_COUNT		0x0004
 #define DECON_GLOBAL_CON		0x0020
@@ -34,14 +34,14 @@
 #define DECON_INT_PEND_EXTRA		0x0074
 #define DECON_DATA_PATH_CON_0		0x0200
 
-/* DECON „win“ (0x1C310000) und „wincon“ (0x1C330000), je Fenster 0x1000 */
+/* DECON "win" (0x1C310000) and "wincon" (0x1C330000), 0x1000 per window */
 #define DECON_WIN_OFFSET(w)		(0x1000 * (w))
 #define WIN_END_POSITION		0x0010
 #define WINCON_CON_WIN			0x0000
 #define  WIN_CHMAP_GET(v)		(((v) >> 4) & 0x7)
 #define  WIN_EN				BIT(0)
 
-/* Vom Bootloader benutztes Fenster und dessen Datenpfad DSC0+DSC1 → DSIM0 */
+/* Window used by the bootloader and its data path DSC0+DSC1 → DSIM0 */
 #define GS101_BOOT_WIN			5
 #define GS101_BOOT_DATA_PATH		0xB1
 
@@ -60,7 +60,7 @@
 /* DPP, Ebene L0 (0x1C0D0000) */
 #define DPP_COM_VERSION			0x0000
 
-/* DSIM0 (0x1C2C0000) – RXFIFO (0x60) nie „zum Anschauen“ lesen: Lesen entnimmt */
+/* DSIM0 (0x1C2C0000) - never read RXFIFO (0x60) "just to look": reading pops */
 #define DSIM_VERSION			0x0000
 #define DSIM_LINK_STATUS0		0x0008
 #define DSIM_LINK_STATUS1		0x000C
@@ -86,9 +86,9 @@
 #define  FIFOCTRL_EMPTY_PL_SFR		BIT(8)
 
 /*
- * Phase 5b: zusätzlich für Init und Stopp von DSIM0 und D-PHY
- * (cal_9845/regs-dsim.h, dsim_reg.c). Feldnamen mit DSIM_CFG_ statt
- * CONFIG_, damit sie nicht wie Kconfig-Symbole aussehen.
+ * Phase 5b: additionally for init and stop of DSIM0 and D-PHY
+ * (cal_9845/regs-dsim.h, dsim_reg.c). Field names with DSIM_CFG_ instead
+ * of CONFIG_, so they do not look like Kconfig symbols.
  */
 #define DSIM_SWRST			0x0004
 #define  SWRST_RESET			BIT(0)
@@ -144,7 +144,7 @@
 #define DSIM_CMD_TE_CTRL1		0x0088
 #define DSIM_REGS_END			0x011C	/* letztes Register im Regdump */
 
-/* D-PHY von DSIM0 („dphy“, 0x1C2E0100) und Bias („dphy-bias“, 0x1C2E0000) */
+/* D-PHY of DSIM0 ("dphy", 0x1C2E0100) and bias ("dphy-bias", 0x1C2E0000) */
 #define DPHY_BIAS_CON(n)		(0x0000 + 4 * (n))
 #define DPHY_PLL_CON(n)			(0x0000 + 4 * (n))
 #define  PLL_CON0_PLL_EN		BIT(12)
@@ -179,14 +179,14 @@
 
 /* SYSREG_DISP (0x1C221000), DISP_DPU_MIPI_PHY_CON */
 #define SYSREG_DISP_MIPI_PHY_CON	0x0008
-#define  MIPI_PHY_CON_SEL_RESET_DPHY0	BIT(4)	/* 0 = Reset kommt aus dem SYSREG */
+#define  MIPI_PHY_CON_SEL_RESET_DPHY0	BIT(4)	/* 0 = reset comes from SYSREG */
 #define  MIPI_PHY_CON_M_RESETN_M0	BIT(0)	/* 0 = D-PHY von DSIM0 im Reset */
 #define SYSREG_DISP_SIZE		0x0010
 
 /*
- * Phase 5c: DECON0, DSC, Fenster, DPU_DMA und DPP für Init, Stopp und
- * Reset (cal_9845/regs-decon.h, regs-dpp.h). Was die Software-Resets
- * löschen, ist gemessen: Spec 5c Abschnitt 3.1.
+ * Phase 5c: DECON0, DSC, windows, DPU_DMA and DPP for init, stop and
+ * reset (cal_9845/regs-decon.h, regs-dpp.h). What the software resets
+ * clear is measured: spec 5c section 3.1.
  */
 #define  GLOBAL_CON_SRESET		BIT(28)
 #define  GLOBAL_CON_TEN_BPC_MODE	BIT(20)
@@ -218,7 +218,7 @@
 #define DECON_CLOCK_CON			0x5000
 #define  CLOCK_CON_GATING_MASK		0x11011111	/* Auto-CG + QACTIVE (CAL set_clkgate_mode) */
 
-/* DECON „win“ je Fenster (DECON_WIN_OFFSET) */
+/* DECON "win" per window (DECON_WIN_OFFSET) */
 #define WIN_FUNC_CON_0			0x0004
 #define WIN_FUNC_CON_1			0x0008
 #define WIN_START_POSITION		0x000C
@@ -227,7 +227,7 @@
 #define WIN_START_TIME_CON		0x001C
 #define GS101_WINDOWS			6
 
-/* DECON „sub“ (0x1C320000): DSC-Encoder 0/1 und DSIM-Schnittstellen */
+/* DECON "sub" (0x1C320000): DSC encoder 0/1 and DSIM interfaces */
 #define DSC_OFFSET(i)			(0x1000 * (i))
 #define DSC_CONTROL_0			0x0000
 #define DSC_CONTROL_1			0x0004
@@ -249,7 +249,7 @@
 #define  IDMA_IC_MAX_MASK		GENMASK(23, 16)
 #define  IDMA_SBWC_LOSSY		BIT(14)
 #define  IDMA_ROT_MASK			GENMASK(6, 4)
-#define  IDMA_CSET_EN			BIT(3)	/* muss 0 bleiben */
+#define  IDMA_CSET_EN			BIT(3)	/* must stay 0 */
 #define  IDMA_SBWC_EN			BIT(2)
 #define  IDMA_AFBC_EN			BIT(1)
 #define  IDMA_BLOCK_EN			BIT(0)
@@ -274,10 +274,10 @@
 #define DPP_COM_IMG_SIZE		0x003C
 
 /*
- * CMU_DISP (0x1C200000) und SYSREG_DISP (0x1C220000), Phase 5d.2: was ein
- * Aus der Domäne DISP löscht (Vorab-Test 3, docs/phase5/2026-10-13-vorab-5d2/).
- * Nur Register, die es laut cal-if/gs101/cmucal-sfr.c gibt – Lesen nicht
- * vorhandener Adressen hängt das Gerät auf (Logbuch 2026-10-13 12:00).
+ * CMU_DISP (0x1C200000) and SYSREG_DISP (0x1C220000), phase 5d.2: what a
+ * power-off of domain DISP clears (pre-test 3, docs/phase5/2026-10-13-vorab-5d2/).
+ * Only registers that exist according to cal-if/gs101/cmucal-sfr.c - reading
+ * non-existent addresses hangs the device (log 2026-10-13 12:00).
  */
 #define CMU_DISP_PLL_CON0_BUS_USER	0x0600	/* MUX_SEL Bit 4: 1 = Bus-Takt, 0 = OSCCLK */
 #define CMU_DISP_CONTROLLER_OPTION	0x0800	/* Auto-Gating + Energieverwaltung */

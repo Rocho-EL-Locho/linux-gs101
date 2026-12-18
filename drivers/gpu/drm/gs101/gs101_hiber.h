@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Hibernation der Anzeige (DRM-Self-Refresh) nach Androids
- * exynos_drm_hibernation.h. Plan: Pixel6-Repo,
- * docs/phase5/2026-11-25-decon-hibernation-plan.md, Schritt 4.
+ * Display hibernation (DRM self refresh) after Android's
+ * exynos_drm_hibernation.h. Plan: Pixel6 repo,
+ * docs/phase5/2026-11-25-decon-hibernation-plan.md, step 4.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #ifndef __GS101_HIBER_H__
 #define __GS101_HIBER_H__
@@ -32,13 +32,13 @@ struct gs101_hiber {
 	struct delayed_work dwork;
 	bool enabled;			/* Schalter gs101_drm.hibernation */
 	struct dentry *file;
-	/* debugfs „hibernation“, unter stat_lock */
+	/* debugfs "hibernation", under stat_lock */
 	spinlock_t stat_lock;
 	unsigned int entries;		/* Eintritte (Commit mit Self-Refresh fertig) */
-	unsigned int exits;		/* Austritte in „an“ */
-	unsigned int exits_off;		/* aus der Hibernation ganz aus */
+	unsigned int exits;		/* exits to "on" */
+	unsigned int exits_off;		/* from hibernation to fully off */
 	unsigned int busy;		/* Eintritts-Commit -EBUSY (normaler Commit offen) */
-	unsigned int blocked;		/* Versuch bei Sperre und laufendem DECON */
+	unsigned int blocked;		/* attempt while blocked and DECON running */
 	unsigned int errors;		/* andere Fehler des Eintritts-Commits */
 	int last_err;
 	bool in_sr;

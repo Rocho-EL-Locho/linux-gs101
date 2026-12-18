@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Hardware-unabhängige Helfer des gs101-Anzeigetreibers (siehe gs101_hw.h).
+ * Hardware-independent helpers of the gs101 display driver (see gs101_hw.h).
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <linux/errno.h>
 #include <linux/math64.h>
@@ -15,16 +15,16 @@
 #include "gs101_hw.h"
 #include "gs101_regs.h"
 
-/* RDMA_SRC_SIZE/RDMA_IMG_SIZE: Höhe in Bit 31:16, Breite in Bit 15:0 */
+/* RDMA_SRC_SIZE/RDMA_IMG_SIZE: height in bits 31:16, width in bits 15:0 */
 u32 gs101_rdma_size(u32 width, u32 height)
 {
 	return ((height & 0xffff) << 16) | (width & 0xffff);
 }
 
 /*
- * TRIG_CON wie Android decon_reg_set_trigger() im Hardware-Trigger-Modus:
- * entmaskiert = HW_TRIG_EN, maskiert = HW_TRIG_MASK_DECON. Übrige Bits
- * (Polarität, Slave-Masken) bleiben wie vom Bootloader gesetzt.
+ * TRIG_CON like Android decon_reg_set_trigger() in hardware trigger mode:
+ * unmasked = HW_TRIG_EN, masked = HW_TRIG_MASK_DECON. Other bits
+ * (polarity, slave masks) stay as set by the bootloader.
  */
 u32 gs101_trig_con(u32 cur, bool unmask)
 {
@@ -33,12 +33,12 @@ u32 gs101_trig_con(u32 cur, bool unmask)
 }
 
 /*
- * Wächter (gs101_decon.c): Ist ein Bild gestartet, aber noch nicht fertig,
- * liest der DPP womöglich noch – das Flip-Ereignis darf dann nicht raus,
- * sonst gibt DRM den Puffer frei, während er gescannt wird. Erst nach
- * GS101_WD_MAX_RETRIES Runden aufgeben. Mit dem Flip beim Bildstart (5e.1
- * Schritt 6) ist das Ereignis dann meist schon raus; steht es noch aus,
- * läuft das Bild davor – ebenfalls warten.
+ * Watchdog (gs101_decon.c): if a frame has started but is not finished yet,
+ * the DPP may still be reading - the flip event must not go out then,
+ * otherwise DRM frees the buffer while it is being scanned. Give up only
+ * after GS101_WD_MAX_RETRIES rounds. With the flip at frame start (5e.1
+ * step 6) the event has then mostly gone out already; if it is still
+ * pending, the frame before it is running - wait as well.
  */
 enum gs101_wd_action gs101_watchdog_action(bool frame_active, unsigned int retries)
 {
@@ -48,12 +48,12 @@ enum gs101_wd_action gs101_watchdog_action(bool frame_active, unsigned int retri
 }
 
 /*
- * 5e.1 Schritt 6: Wann geht das Flip-Ereignis raus (IRQ des DECON)?
- * @at_start: wie Android beim Bildstart (decon_check_fs_pending_locked),
- * sonst beim Bildende wie bis r294. @own_start: Dieser IRQ meldet den
- * Bildstart des ausgelösten Commits. @done: Dieser IRQ meldet ein Bildende.
- * @started: Der Bildstart des letzten Commits ist gesehen (auch in diesem
- * IRQ) – ein Bildende davor gehört zum vorigen Bild und meldet nichts.
+ * 5e.1 step 6: when does the flip event go out (DECON IRQ)?
+ * @at_start: like Android at frame start (decon_check_fs_pending_locked),
+ * otherwise at frame done as up to r294. @own_start: this IRQ reports the
+ * frame start of the triggered commit. @done: this IRQ reports a frame done.
+ * @started: the frame start of the last commit has been seen (also in this
+ * IRQ) - a frame done before that belongs to the previous frame and reports nothing.
  */
 bool gs101_flip_now(bool at_start, bool own_start, bool done, bool started)
 {
@@ -61,9 +61,9 @@ bool gs101_flip_now(bool at_start, bool own_start, bool done, bool started)
 }
 
 /*
- * Das Bildende räumt den Wächter nur ab, wenn kein Flip-Ereignis aussteht:
- * Mit dem Flip beim Bildstart löst der nächste Commit schon aus, während
- * das Bild noch läuft – der Wächter gehört dann ihm.
+ * Frame done clears the watchdog only if no flip event is pending:
+ * with the flip at frame start the next commit already triggers while
+ * the frame is still running - the watchdog then belongs to it.
  */
 bool gs101_done_stops_watchdog(bool event_pending)
 {
@@ -71,28 +71,28 @@ bool gs101_done_stops_watchdog(bool event_pending)
 }
 
 /*
- * 5e.1 Schritt 3: Bildrate eines DRM-Modus. Der Connector bietet wie Android
- * genau 60 und 90 Hz (s6e3fc3_modes); mode_valid lässt nichts anderes durch.
+ * 5e.1 step 3: frame rate of a DRM mode. Like Android the connector offers
+ * exactly 60 and 90 Hz (s6e3fc3_modes); mode_valid lets nothing else through.
  */
 unsigned int gs101_mode_hz(int vrefresh)
 {
 	return vrefresh == 90 ? 90 : 60;
 }
 
-/* mode_valid des CRTC: nur 60 und 90 Hz, mit dem Notschalter nur_60hz nur 60 */
+/* mode_valid of the CRTC: only 60 and 90 Hz, with kill switch nur_60hz only 60 */
 bool gs101_mode_rate_ok(int vrefresh, bool nur_60hz)
 {
 	return vrefresh == 60 || (vrefresh == 90 && !nur_60hz);
 }
 
 /*
- * Nahtloser Moduswechsel wie Androids decon_check_modeset zusammen mit
- * exynos_panel_atomic_check (seamless_possible) und s6e3fc3_is_mode_seamless:
- * Der alte Zustand ist effektiv aktiv (an oder Self-Refresh), der neue aktiv,
- * der Connector bleibt und die Modi unterscheiden sich nur im Takt
- * (@same_timings = drm_mode_equal_no_clocks). Dann nimmt der Check
- * mode_changed zurück: kein Aus/An, die Bildrate stellt der Flush um.
- * @allowed: Schalter gs101_drm.seamless.
+ * Seamless mode switch like Android's decon_check_modeset together with
+ * exynos_panel_atomic_check (seamless_possible) and s6e3fc3_is_mode_seamless:
+ * the old state is effectively active (on or self refresh), the new one active,
+ * the connector stays and the modes differ only in the clock
+ * (@same_timings = drm_mode_equal_no_clocks). Then the check reverts
+ * mode_changed: no off/on, the flush switches the frame rate.
+ * @allowed: switch gs101_drm.seamless.
  */
 bool gs101_mode_seamless(bool allowed, bool mode_changed, bool connectors_changed,
 			 bool old_active, bool new_active, bool same_timings)
@@ -102,14 +102,14 @@ bool gs101_mode_seamless(bool allowed, bool mode_changed, bool connectors_change
 }
 
 /*
- * Was der Flush vor dem Bild umstellen muss (Androids
- * decon_seamless_mode_set: erst Panel, dann DSIM). @soll: Bildrate des Modus
- * (bzw. die von Hand festgelegte), @panel_soll/@panel_sent: was das Panel
- * sich gemerkt hat und was es zuletzt bekam (0 = unbekannt oder aus),
- * @dsim_hz: DSIM-Rate. Nach dem Einschalten stimmt alles (Init mit der
- * Bildrate des Modus): Dann darf kein Befehl gehen, der DSIM sperrt Befehle
- * zwischen TE-an und erstem Bild. Während der Leerlauf-Absenkung steht das
- * Panel auf 60, der DSIM auf 90: nur der Panel-Befehl.
+ * What the flush must switch before the frame (Android's
+ * decon_seamless_mode_set: panel first, then DSIM). @soll: frame rate of the
+ * mode (or the one fixed by hand), @panel_soll/@panel_sent: what the panel
+ * has remembered and what it got last (0 = unknown or off),
+ * @dsim_hz: DSIM rate. After enabling everything matches (init with the
+ * frame rate of the mode): then no command may go out, the DSIM blocks
+ * commands between TE-on and the first frame. During idle lowering the
+ * panel is at 60, the DSIM at 90: only the panel command.
  */
 unsigned int gs101_rate_act(unsigned int soll, unsigned int panel_soll,
 			    unsigned int panel_sent, unsigned int dsim_hz)
@@ -124,10 +124,10 @@ unsigned int gs101_rate_act(unsigned int soll, unsigned int panel_soll,
 }
 
 /*
- * DSIM-Rate nach dem Panel-Befehl (@panel_ret wie s6e3fc3_set_refresh):
- * Scheiterte er, ist die Bildrate des Panels unbekannt – dann 90 Hz, nie
- * unter die Panel-Rate (TE-Schutz 15,8 ms verdeckte jedes zweite TE eines
- * 90-Hz-Panels, Plan 4.1).
+ * DSIM rate after the panel command (@panel_ret like s6e3fc3_set_refresh):
+ * if it failed, the panel's frame rate is unknown - then 90 Hz, never
+ * below the panel rate (TE guard 15.8 ms hid every second TE of a
+ * 90 Hz panel, plan 4.1).
  */
 unsigned int gs101_rate_dsim_after_panel(unsigned int soll, int panel_ret)
 {
@@ -135,9 +135,9 @@ unsigned int gs101_rate_dsim_after_panel(unsigned int soll, int panel_ret)
 }
 
 /*
- * 5e.1 Schritt 5: Leerlauf-Absenkung nur, wenn der Schalter panel_idle
- * gesetzt ist, der Modus 90 Hz hat und niemand die Bildrate von Hand
- * festgelegt hat (debugfs „hz“). Bei 60 Hz gibt es nichts abzusenken.
+ * 5e.1 step 5: idle lowering only if the switch panel_idle is
+ * set, the mode has 90 Hz and nobody has fixed the frame rate by hand
+ * (debugfs "hz"). At 60 Hz there is nothing to lower.
  */
 bool gs101_idle_wanted(bool panel_idle, unsigned int modus_hz, unsigned int fest_hz)
 {
@@ -145,8 +145,8 @@ bool gs101_idle_wanted(bool panel_idle, unsigned int modus_hz, unsigned int fest
 }
 
 /*
- * Einzustellende Bildrate: von Hand festgelegt, sonst die des Modus, mit dem
- * Deckel (Energiesparmodus, Androids PRIORITY_LOW_POWER_MODE) höchstens 60.
+ * Frame rate to set: fixed by hand, otherwise that of the mode, with the
+ * cap (power saving mode, Android's PRIORITY_LOW_POWER_MODE) at most 60.
  */
 unsigned int gs101_rate_soll(unsigned int fest_hz, unsigned int modus_hz, bool deckel)
 {
@@ -156,11 +156,11 @@ unsigned int gs101_rate_soll(unsigned int fest_hz, unsigned int modus_hz, bool d
 }
 
 /*
- * Spielt gerade ein Video mit höchstens 30 Bildern/s? SurfaceFlinger wählt
- * dafür je Inhalt 60 Hz (24, 25 und 30 passen dort so gut wie bei 90). Hier
- * zählt der Abstand der Bilder @abstand_us: nach GS101_VIDEO_BILDER
- * langsamen in Folge ja, ein schnelles Bild (Bedienung, Animation) beendet
- * es sofort. @bilder merkt sich der Aufrufer.
+ * Is a video with at most 30 frames/s playing? SurfaceFlinger picks
+ * 60 Hz per content for that (24, 25 and 30 fit there as well as at 90). Here
+ * the interval between frames @abstand_us counts: after GS101_VIDEO_BILDER
+ * slow ones in a row yes, one fast frame (interaction, animation) ends
+ * it immediately. The caller keeps @bilder.
  */
 bool gs101_video_takt(unsigned int *bilder, s64 abstand_us)
 {
@@ -173,10 +173,10 @@ bool gs101_video_takt(unsigned int *bilder, s64 abstand_us)
 }
 
 /*
- * Zustand nach Display aus (CAL decon_reg_stop): erst per-frame stoppen,
- * scheitert das, sofort. Zurückgesetzt wird nur nach einem gelungenen
- * Stopp. @perframe, @instant, @reset sind die Ergebnisse der Abläufe;
- * nicht gelaufene Abläufe zählen nicht (@instant 0, @reset -ECANCELED).
+ * State after display off (CAL decon_reg_stop): first stop per frame,
+ * if that fails, instantly. Reset only after a successful
+ * stop. @perframe, @instant, @reset are the results of the sequences;
+ * sequences that did not run do not count (@instant 0, @reset -ECANCELED).
  */
 enum gs101_decon_state gs101_decon_stop_state(int perframe, int instant, int reset)
 {
@@ -186,9 +186,9 @@ enum gs101_decon_state gs101_decon_stop_state(int perframe, int instant, int res
 }
 
 /*
- * Start im Commit nur mit eingerichtetem DECON und fertiger Ebene: Nach
- * einem Reset steht RDMA_BASEADDR_Y8 auf 0, ein halb eingerichteter
- * DECON (fehler, aus-ohne-reset) würde Unbekanntes übertragen (Review 5c).
+ * Start in the commit only with a set-up DECON and a ready plane: after
+ * a reset RDMA_BASEADDR_Y8 is 0, a half set-up DECON (error,
+ * off-without-reset) would transfer something unknown (review 5c).
  */
 bool gs101_decon_may_start(enum gs101_decon_state s, bool dpp_ready)
 {
@@ -196,8 +196,8 @@ bool gs101_decon_may_start(enum gs101_decon_state s, bool dpp_ready)
 }
 
 /*
- * Den DPP (IDMA) erst zurücksetzen, wenn der DECON steht: Nach einem
- * gescheiterten Stopp liest der DMA womöglich noch (Spec 5c 4.3, Review 5c).
+ * Reset the DPP (IDMA) only when the DECON is stopped: after a
+ * failed stop the DMA may still be reading (spec 5c 4.3, review 5c).
  */
 bool gs101_decon_may_reset_dpp(enum gs101_decon_state s)
 {
@@ -205,10 +205,10 @@ bool gs101_decon_may_reset_dpp(enum gs101_decon_state s)
 }
 
 /*
- * Phase 5d.2: Der DECON gibt seine Runtime-PM-Referenz (und damit die
- * Domänen DPU/DISP) nur ab, wenn er gestoppt und zurückgesetzt ist. Nach
- * einem gescheiterten Stopp oder Reset könnte er noch laufen. Hibernation
- * (Schritt 4): Der Eintritt stoppt und setzt zurück wie Display aus.
+ * Phase 5d.2: the DECON drops its runtime PM reference (and with it the
+ * domains DPU/DISP) only when it is stopped and reset. After
+ * a failed stop or reset it could still be running. Hibernation
+ * (step 4): the entry stops and resets like display off.
  */
 bool gs101_decon_may_power_off(enum gs101_decon_state s)
 {
@@ -216,16 +216,16 @@ bool gs101_decon_may_power_off(enum gs101_decon_state s)
 }
 
 /*
- * Phase 5d.2: Hat ein Aus der Domäne DISP CMU_DISP gelöscht? Dann steht der
- * Bus-Takt-Mux auf OSCCLK (Reset 0) bzw. die Auto-Gating-Option auf 0
- * (Vorab-Test 3). Bootloader-Werte: Mux 0x10, Option 0xF1000000.
+ * Phase 5d.2: has a power-off of domain DISP cleared CMU_DISP? Then the
+ * bus clock mux is at OSCCLK (reset 0) or the auto-gating option at 0
+ * (pre-test 3). Bootloader values: mux 0x10, option 0xF1000000.
  */
 bool gs101_disp_needs_restore(u32 bus_user, u32 option)
 {
 	return bus_user != 0x00000010 || option != 0xF1000000;
 }
 
-/* CRTC an: was vor dem ersten Commit nötig ist (Spec 5c 4.4, Review 5c) */
+/* CRTC on: what is needed before the first commit (spec 5c 4.4, review 5c) */
 enum gs101_decon_enable_act gs101_decon_enable_act(enum gs101_decon_state s)
 {
 	switch (s) {
@@ -244,12 +244,12 @@ enum gs101_decon_enable_act gs101_decon_enable_act(enum gs101_decon_state s)
 }
 
 /*
- * Hibernation (Schritt 4), CRTC aus, wie Androids decon_disable: Mit
- * @self_refresh (neuer Zustand self_refresh_active) tritt ein laufender
- * DECON in die Hibernation ein; steht er schon dort, bleibt alles, wie es
- * ist. Ohne @self_refresh (Display aus) wird ein DECON in der Hibernation
- * nur „aus“ – er ist schon gestoppt und hat seine Referenz abgegeben.
- * Ein DECON in einem Fehlerzustand geht den gewohnten Weg (Stopp, Reset).
+ * Hibernation (step 4), CRTC off, like Android's decon_disable: with
+ * @self_refresh (new state self_refresh_active) a running DECON enters
+ * hibernation; if it is already there, everything stays as it
+ * is. Without @self_refresh (display off) a DECON in hibernation only
+ * becomes "off" - it is already stopped and has dropped its reference.
+ * A DECON in an error state takes the usual path (stop, reset).
  */
 enum gs101_decon_disable_act gs101_decon_disable_act(enum gs101_decon_state s,
 						     bool self_refresh)
@@ -262,10 +262,10 @@ enum gs101_decon_disable_act gs101_decon_disable_act(enum gs101_decon_state s,
 }
 
 /*
- * Zustand nach dem Stopp beim Hibernation-Eintritt: gestoppt und
- * zurückgesetzt heißt „hibernation“. Ein gescheiterter Stopp oder Reset
- * bleibt, was er ist (aus-ohne-reset, fehler): Dann gibt der DECON seine
- * Referenz nicht ab, und das nächste An stoppt bzw. setzt erneut zurück.
+ * State after the stop at hibernation entry: stopped and
+ * reset means "hibernation". A failed stop or reset stays what it is
+ * (off-without-reset, error): then the DECON does not drop its
+ * reference, and the next power-on stops or resets again.
  */
 enum gs101_decon_state gs101_decon_hiber_state(enum gs101_decon_state stopped)
 {
@@ -273,8 +273,8 @@ enum gs101_decon_state gs101_decon_hiber_state(enum gs101_decon_state stopped)
 }
 
 /*
- * Runtime-Rückrufe des DECON (cmu_dpu-Gates) wie Androids
- * decon_runtime_suspend/_resume: nicht, solange er läuft (an, übernommen).
+ * Runtime callbacks of the DECON (cmu_dpu gates) like Android's
+ * decon_runtime_suspend/_resume: not while it is running (on, adopted).
  */
 bool gs101_decon_rpm_ok(enum gs101_decon_state s)
 {
@@ -282,9 +282,9 @@ bool gs101_decon_rpm_ok(enum gs101_decon_state s)
 }
 
 /*
- * Encoder aus wie Androids dsim_encoder_disable: Self-Refresh im neuen
- * Zustand = Eintritt (nur Referenz abgeben); aus dem Self-Refresh ganz aus
- * = erst Referenz holen (ULPS-Austritt), dann der gewohnte Stopp.
+ * Encoder off like Android's dsim_encoder_disable: self refresh in the new
+ * state = entry (only drop the reference); from self refresh to fully off
+ * = first get the reference (ULPS exit), then the usual stop.
  */
 enum gs101_dsim_disable_act gs101_dsim_disable_act(bool was_self_refresh,
 						   bool self_refresh)
@@ -295,12 +295,12 @@ enum gs101_dsim_disable_act gs101_dsim_disable_act(bool was_self_refresh,
 }
 
 /*
- * Androids is_hibernaton_blocked/_exynos_hibernation_run: Eintritt nur,
- * wenn eingeschaltet, nichts sperrt und der DECON läuft. Gesperrt bei
- * laufendem DECON liefert Android -EBUSY, sonst nichts. „Übernommen“ zählt
- * hier als laufend (Abweichung: Android sperrt im Zustand HANDOVER, der
- * dort mit dem ersten Einschalten endet; im Port bleibt „übernommen“ bis
- * zum ersten Display aus, Phase 5c).
+ * Android's is_hibernaton_blocked/_exynos_hibernation_run: entry only
+ * if enabled, nothing blocks and the DECON is running. Blocked with the
+ * DECON running, Android returns -EBUSY, otherwise nothing. "Adopted" counts
+ * as running here (deviation: Android blocks in state HANDOVER, which
+ * ends there with the first enable; in the port "adopted" stays until
+ * the first display off, phase 5c).
  */
 enum gs101_hiber_try gs101_hiber_try(bool enabled, int block_cnt,
 				     enum gs101_decon_state s)
@@ -312,7 +312,7 @@ enum gs101_hiber_try gs101_hiber_try(bool enabled, int block_cnt,
 	return GS101_HIBER_TRY_ENTER;
 }
 
-/* Shadow-Update für DECON (global + Kompression) und das Bootloader-Fenster */
+/* Shadow update for DECON (global + compression) and the bootloader window */
 u32 gs101_shd_up_req(void)
 {
 	return SHD_REG_UP_REQ_GLOBAL | SHD_REG_UP_REQ_CMP |
@@ -320,10 +320,10 @@ u32 gs101_shd_up_req(void)
 }
 
 /*
- * Formatcode für RDMA_IN_CTRL_0. Offen laut Spec 4.2: Der Bootloader nutzt 0
- * mit korrekten Farben für a8r8g8b8 (= DRM ARGB8888), die Android-Tabelle
- * nennt 3 bzw. 7. Vorgabe ist die Bootloader-Belegung; die Gegenprobe mit
- * Testbild passiert in Aufgabe 5 (debugfs dpp_format_override).
+ * Format code for RDMA_IN_CTRL_0. Open according to spec 4.2: the bootloader
+ * uses 0 with correct colours for a8r8g8b8 (= DRM ARGB8888), the Android table
+ * says 3 or 7. Default is the bootloader assignment; the cross-check with a
+ * test image happens in task 5 (debugfs dpp_format_override).
  */
 int gs101_dpp_format(u32 fourcc)
 {
@@ -338,9 +338,9 @@ int gs101_dpp_format(u32 fourcc)
 }
 
 /*
- * Der DPP hat im genutzten Pfad kein Stride-Register: Die Pufferbreite samt
- * Polsterung (pitch / 4) steht in RDMA_SRC_SIZE, der sichtbare Bereich in
- * RDMA_IMG_SIZE. Verlangt wird ein Vollbild ab (0,0) ohne Skalierung.
+ * The DPP has no stride register in the path used: the buffer width including
+ * padding (pitch / 4) is in RDMA_SRC_SIZE, the visible area in
+ * RDMA_IMG_SIZE. A full screen from (0,0) without scaling is required.
  */
 int gs101_dpp_check_layout(const struct gs101_layout *l)
 {
@@ -357,10 +357,10 @@ int gs101_dpp_check_layout(const struct gs101_layout *l)
 }
 
 /*
- * RDMA_BASEADDR_Y8 hat 32 Bit: Der ganze Puffer muss unter 4 GiB liegen,
- * sonst liest der DPP an einer abgeschnittenen Adresse. Geprüft wird im
- * atomic_check, damit ein solcher Commit gar nicht erst ein Bild auslöst
- * (sonst zeigte der DPP weiter den alten, danach freigegebenen Puffer).
+ * RDMA_BASEADDR_Y8 has 32 bits: the whole buffer must be below 4 GiB,
+ * otherwise the DPP reads at a truncated address. Checked in
+ * atomic_check, so that such a commit does not trigger a frame at all
+ * (otherwise the DPP would keep showing the old, then freed buffer).
  */
 int gs101_dpp_check_addr(u64 addr, u64 size)
 {
@@ -370,11 +370,11 @@ int gs101_dpp_check_addr(u64 addr, u64 size)
 }
 
 /*
- * 5e.3 Schritt 3 (Fehler-Handler der SysMMU): Liegt @addr in dem Bild, das
- * der DMA gerade liest? @base = RDMA_BASEADDR_Y8, @src_size = RDMA_SRC_SIZE
- * (Höhe in Bit 31:16, Breite in Bit 15:0, 4 Byte je Pixel). Ein Fehler
- * innerhalb heißt „Abbildung fehlt oder schon gelöst“, außerhalb „der DMA
- * liest über das Bild hinaus“ (Vorabruf) oder die Adresse stimmt nicht.
+ * 5e.3 step 3 (SysMMU fault handler): is @addr inside the frame that
+ * the DMA is currently reading? @base = RDMA_BASEADDR_Y8, @src_size = RDMA_SRC_SIZE
+ * (height in bits 31:16, width in bits 15:0, 4 bytes per pixel). A fault
+ * inside means "mapping missing or already removed", outside "the DMA
+ * reads beyond the frame" (prefetch) or the address is wrong.
  */
 bool gs101_dpp_addr_in_frame(u64 addr, u32 base, u32 src_size)
 {
@@ -435,7 +435,7 @@ u32 gs101_dsi_hdr_word(const u8 *hdr, bool bta)
 	return hdr[0] | (hdr[1] << 8) | (hdr[2] << 16) | (bta ? PKTHDR_BTA : 0);
 }
 
-/* Bis zu 4 Nutzdaten-Bytes ab @off, little endian, wie sie DSIM_PAYLOAD erwartet */
+/* Up to 4 payload bytes from @off, little endian, as DSIM_PAYLOAD expects them */
 u32 gs101_dsi_payload_word(const u8 *buf, size_t len, size_t off)
 {
 	u32 v = 0;
@@ -447,10 +447,10 @@ u32 gs101_dsi_payload_word(const u8 *buf, size_t len, size_t off)
 }
 
 /*
- * Wertet das erste Wort aus DSIM_RXFIFO aus (wie Android dsim_read_data()).
- * Kurze Antworten landen direkt in @buf (Rückgabe: Anzahl Bytes). Bei langen
- * liefert @long_len die Nutzdatenlänge, begrenzt auf @rx_len; der Aufrufer
- * holt sie wortweise mit gs101_dsi_rx_unpack() (Rückgabe 0).
+ * Evaluates the first word from DSIM_RXFIFO (like Android dsim_read_data()).
+ * Short responses go directly into @buf (return: number of bytes). For long
+ * ones @long_len returns the payload length, limited to @rx_len; the caller
+ * fetches it word by word with gs101_dsi_rx_unpack() (return 0).
  */
 int gs101_dsi_rx_header(u32 word, u8 *buf, size_t rx_len, size_t *long_len)
 {
@@ -509,7 +509,7 @@ static int gs101_cmp_u32(const void *a, const void *b)
 	return x < y ? -1 : x > y;
 }
 
-/* @us wird dabei sortiert (Kopie übergeben); @n = 0 liefert lauter Nullen */
+/* @us gets sorted (pass a copy); @n = 0 yields all zeros */
 void gs101_frame_stat(u32 *us, unsigned int n, struct gs101_frame_stat *st)
 {
 	unsigned int i;

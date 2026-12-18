@@ -1,34 +1,35 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Hibernation der Anzeige wie Androids exynos_drm_hibernation.c: Steht das
- * Bild 50 ms, ohne dass etwas sperrt, schickt die Steuerung selbst einen
- * Atomic-Commit mit active = 0 und self_refresh_active = 1. DECON und DSIM
- * gehen dann in ihre Self-Refresh-Zweige (gs101_decon.c, gs101_dsim.c): der
- * DECON stoppt und gibt seine Referenz ab, der DSIM geht per Runtime-PM in
- * ULPS, das Panel zeigt weiter seinen Bildspeicher. Den Austritt löst jeder
- * folgende Commit aus; das erledigt der DRM-Kern (Duplizieren setzt active
- * auf effectively_active). Für Userspace bleibt die Anzeige an.
+ * Display hibernation like Android's exynos_drm_hibernation.c: if the
+ * frame stands still for 50 ms without anything blocking, the controller
+ * itself sends an atomic commit with active = 0 and self_refresh_active = 1.
+ * DECON and DSIM then take their self-refresh branches (gs101_decon.c,
+ * gs101_dsim.c): the DECON stops and drops its reference, the DSIM goes into
+ * ULPS via runtime PM, the panel keeps showing its frame buffer. Any
+ * following commit triggers the exit; the DRM core takes care of that
+ * (duplicating sets active to effectively_active). For userspace the display
+ * stays on.
  *
- * Wer sperrt: CRTC-atomic_check (nur den Zeitgeber schieben), der äußere
- * Commit-Tail (gs101_drm_drv.c), die Rettung (gs101_dsim.c), der
- * Systemschlaf und der Schalter. Plan: Pixel6-Repo,
- * docs/phase5/2026-11-25-decon-hibernation-plan.md, Schritt 4.
+ * Who blocks: CRTC atomic_check (only pushes the timer), the outer
+ * commit tail (gs101_drm_drv.c), the recovery (gs101_dsim.c), system
+ * sleep and the switch. Plan: Pixel6 repo,
+ * docs/phase5/2026-11-25-decon-hibernation-plan.md, step 4.
  *
- * Abweichungen von Android (Plan 2.3):
- * - Arbeit auf einer eigenen geordneten Workqueue statt auf dem DECON-
- *   kthread (SCHED_FIFO): Der Port hat keinen; seine Commits laufen auf
- *   system_dfl_wq. Die Reihenfolge sichern Sperrzähler, lock und die
- *   Commit-Abhängigkeiten des DRM-Kerns.
- * - Ausgeschaltet stellt hibernation_block() keinen Zeitgeber: Schalter 0
- *   entspricht Android ohne DT-Eigenschaft „hibernation“ (kein Objekt,
- *   nichts geplant). So bleibt das Verhalten mit 0 wie vor Schritt 4.
- * - Systemschlaf: sperren und die Arbeit abbrechen, statt einzutreten; der
- *   DRM-Master schaltet die Anzeige danach ganz ab (kein AOD unter Phosh).
- * - Kein Merker hibernation_exit im CRTC-Zustand: Er dient bei Android der
- *   Stall-Regel für den nicht blockierenden Austritt (early_wakeup) und
- *   skip_update – beides übernimmt der Port nicht (Plan Schritt 7).
+ * Deviations from Android (plan 2.3):
+ * - Work on an own ordered workqueue instead of the DECON kthread
+ *   (SCHED_FIFO): the port has none; its commits run on
+ *   system_dfl_wq. Ordering is ensured by the block counter, lock and the
+ *   commit dependencies of the DRM core.
+ * - When disabled, hibernation_block() arms no timer: switch 0
+ *   corresponds to Android without the DT property "hibernation" (no object,
+ *   nothing scheduled). So the behaviour with 0 stays as before step 4.
+ * - System sleep: block and cancel the work instead of entering; the
+ *   DRM master then switches the display fully off (no AOD under Phosh).
+ * - No hibernation_exit flag in the CRTC state: on Android it serves the
+ *   stall rule for the non-blocking exit (early_wakeup) and
+ *   skip_update - the port adopts neither (plan step 7).
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <linux/debugfs.h>
 #include <linux/device.h>
@@ -47,16 +48,16 @@
 #define GS101_HIBER_MS	50
 
 /*
- * Schalter gs101_drm.hibernation (Vorgabe 0). Umschalten wie Androids
- * debugfs „hibernation“ (exynos_drm_debug.c): 0 = sperren, austreten,
- * aus; 1 = an, sperren; danach entsperren und den Zeitgeber stellen.
- * gs101_hiber_inst ist die gestartete Instanz (DECON0); beides unter
- * kernel_param_lock, den der Kern auch beim Schreiben über sysfs hält.
+ * Switch gs101_drm.hibernation (default 0). Toggling like Android's
+ * debugfs "hibernation" (exynos_drm_debug.c): 0 = block, exit,
+ * off; 1 = on, block; then unblock and arm the timer.
+ * gs101_hiber_inst is the started instance (DECON0); both under
+ * kernel_param_lock, which the core also holds when writing via sysfs.
  */
 static bool gs101_hiber_param;
 static struct gs101_hiber *gs101_hiber_inst;
 
-/* Schalter gs101_drm.hibernation gesetzt? (Messhilfe ulps-probe sperrt sich dann) */
+/* switch gs101_drm.hibernation set? (measuring aid ulps-probe then refuses) */
 bool gs101_hiber_switch_on(void)
 {
 	return READ_ONCE(gs101_hiber_param);
@@ -65,8 +66,8 @@ bool gs101_hiber_switch_on(void)
 static bool gs101_hiber_enabled(struct gs101_hiber *h)
 {
 	/*
-	 * Androids is_hibernation_enabled (der Port ist immer im Command-Mode);
-	 * dazu sperren die Notschalter decon_keep und dsim_keep (Plan Schritt 4)
+	 * Android's is_hibernation_enabled (the port is always in command mode);
+	 * in addition the kill switches decon_keep and dsim_keep block (plan step 4)
 	 */
 	return READ_ONCE(h->enabled) && !READ_ONCE(gs101_decon_keep) &&
 	       !READ_ONCE(gs101_dsim_keep);
@@ -83,7 +84,7 @@ static void gs101_hiber_schedule(struct gs101_hiber *h)
 	mod_delayed_work(h->wq, &h->dwork, msecs_to_jiffies(GS101_HIBER_MS));
 }
 
-/* hibernation_block: sperren und den Zeitgeber auf +50 ms stellen */
+/* hibernation_block: block and set the timer to +50 ms */
 int gs101_hiber_block(struct gs101_hiber *h)
 {
 	int n = atomic_inc_return(&h->block_cnt);
@@ -98,7 +99,7 @@ static void gs101_hiber_unblock(struct gs101_hiber *h)
 	WARN_ON(!atomic_add_unless(&h->block_cnt, -1, 0));
 }
 
-/* hibernation_unblock_enter: entsperren, und sperrt nichts mehr, Zeitgeber +50 ms */
+/* hibernation_unblock_enter: unblock, and if nothing blocks any more, timer +50 ms */
 void gs101_hiber_unblock_enter(struct gs101_hiber *h)
 {
 	gs101_hiber_unblock(h);
@@ -107,8 +108,8 @@ void gs101_hiber_unblock_enter(struct gs101_hiber *h)
 }
 
 /*
- * exynos_crtc_self_refresh_update: Eintritt (@enable) bzw. Austritt per
- * Atomic-Commit, nur wenn alle Connectoren self_refresh_aware sind.
+ * exynos_crtc_self_refresh_update: entry (@enable) or exit via
+ * atomic commit, only if all connectors are self_refresh_aware.
  */
 static int gs101_hiber_sr_update(struct gs101_hiber *h, bool enable, bool nonblock)
 {
@@ -138,15 +139,15 @@ retry:
 		ret = -ENOTCONN;
 		goto out;
 	}
-	/* schon im gewünschten Zustand (Software-Zustand, unter der CRTC-Sperre) */
+	/* already in the requested state (software state, under the CRTC lock) */
 	if (crtc->state->active == !enable)
 		goto out;
 	/*
-	 * Austritt nur aus dem Self-Refresh: gs101_hiber_block_exit versucht ihn
-	 * auch ohne DECON-Zustand HIBERNATION (siehe dort) und darf ein per
-	 * DPMS ausgeschaltetes Display (active 0, kein Self-Refresh) nicht
-	 * einschalten. Android braucht das nicht, es ruft den Austritt nur bei
-	 * DECON in der Hibernation.
+	 * Exit only from self refresh: gs101_hiber_block_exit also tries it
+	 * without DECON state HIBERNATION (see there) and must not switch on a
+	 * display that was switched off via DPMS (active 0, no self refresh).
+	 * Android does not need this, it only calls the exit with the
+	 * DECON in hibernation.
 	 */
 	if (!enable && !crtc->state->self_refresh_active)
 		goto out;
@@ -174,9 +175,9 @@ out_drop_locks:
 }
 
 /*
- * Androids exynos_hibernation_check: keine Kamera in Betrieb (gs101/Oriole
- * hat kein Kind „camera-operation“ im DECON-Knoten → nie) und kein
- * DQE-Dimmen (Port ohne DQE). Bleibt als Stelle für spätere Bedingungen.
+ * Android's exynos_hibernation_check: no camera in operation (gs101/Oriole
+ * has no child "camera-operation" in the DECON node → never) and no
+ * DQE dimming (port without DQE). Kept as the place for later conditions.
  */
 static bool gs101_hiber_check(struct gs101_hiber *h)
 {
@@ -212,7 +213,7 @@ static int gs101_hiber_run(struct gs101_hiber *h, bool nonblock)
 		return rc;
 	spin_lock_irqsave(&h->stat_lock, flags);
 	if (rc == -EBUSY) {
-		/* Android: „aborted due to normal commit pending“ */
+		/* Android: "aborted due to normal commit pending" */
 		h->busy++;
 	} else {
 		h->errors++;
@@ -247,19 +248,19 @@ static void gs101_hiber_cancel(struct gs101_hiber *h)
 }
 
 /*
- * hibernation_block_exit: sperren, Arbeit abbrechen und – ist die
- * Hibernation eingeschaltet – synchron austreten. Nie unter Modeset-Sperren
- * oder aus einem Commit aufrufen: Der Austritt ist ein blockierender Commit,
- * und das Abbrechen wartet auf eine Arbeit, die selbst Sperren nimmt.
+ * hibernation_block_exit: block, cancel the work and - if hibernation
+ * is enabled - exit synchronously. Never call under modeset locks
+ * or from a commit: the exit is a blocking commit, and cancelling
+ * waits for a work that takes locks itself.
  *
- * Abweichung: Android tritt nur aus, wenn der DECON schon im Zustand
- * HIBERNATION steht. Hat die Arbeit den Eintritts-Commit aber eben erst
- * nicht blockierend abgeschickt, steht der Self-Refresh nur im
- * Software-Zustand, und der Eintritt käme nach der Sperre noch. Darum hier
- * immer den Austritts-Commit versuchen: gs101_hiber_sr_update prüft unter
- * der CRTC-Sperre den Software-Zustand und tut bei „aktiv“ nichts, sonst
- * wartet der blockierende Commit auf den Eintritt und tritt gleich aus.
- * Das macht den Rückfall „Schalter 0“ verlässlich.
+ * Deviation: Android only exits if the DECON is already in state
+ * HIBERNATION. But if the work has only just sent the entry commit
+ * non-blocking, the self refresh exists only in the software state, and
+ * the entry would still come after the block. Therefore always try the
+ * exit commit here: gs101_hiber_sr_update checks the software state under
+ * the CRTC lock and does nothing if "active", otherwise the blocking commit
+ * waits for the entry and exits right away.
+ * This makes the fallback "switch 0" reliable.
  */
 void gs101_hiber_block_exit(struct gs101_hiber *h)
 {
@@ -275,9 +276,10 @@ void gs101_hiber_block_exit(struct gs101_hiber *h)
 }
 
 /*
- * Systemschlaf (Abweichung zu exynos_hibernation_suspend, Plan 2.3): nur
- * sperren und die Eintrittsarbeit abbrechen; die Anzeige schaltet danach
- * drm_mode_config_helper_suspend ganz ab, auch aus dem Self-Refresh.
+ * System sleep (deviation from exynos_hibernation_suspend, plan 2.3): only
+ * block and cancel the entry work; afterwards
+ * drm_mode_config_helper_suspend switches the display fully off, also from
+ * self refresh.
  */
 void gs101_hiber_suspend(struct gs101_hiber *h)
 {
@@ -294,11 +296,11 @@ void gs101_hiber_resume(struct gs101_hiber *h)
 static void gs101_hiber_set_enabled(struct gs101_hiber *h, bool en)
 {
 	if (!en) {
-		/* erst austreten, dann ausschalten */
+		/* exit first, then switch off */
 		gs101_hiber_block_exit(h);
 		WRITE_ONCE(h->enabled, false);
 	} else {
-		/* einschalten und sperren, damit unblock_enter den Zeitgeber stellt */
+		/* switch on and block, so that unblock_enter arms the timer */
 		WRITE_ONCE(h->enabled, true);
 		gs101_hiber_block(h);
 	}
@@ -326,9 +328,9 @@ module_param_cb(hibernation, &gs101_hiber_param_ops, &gs101_hiber_param, 0644);
 MODULE_PARM_DESC(hibernation, "Anzeige-Hibernation wie Android: DECON aus und DSIM in ULPS nach 50 ms Stillstand (Hibernation-Plan Schritt 4, 0 = aus, wie vorher)");
 
 /*
- * Ein-/Austritt aus dem inneren Commit-Tail (gs101_drm_drv.c): @t0..@t1 =
- * Abschalten und Einschalten der Ausgänge (DECON-Stopp/Init, Domänen,
- * ULPS-Austritt; der ULPS-Eintritt folgt asynchron nach dem Autosuspend).
+ * Entry/exit from the inner commit tail (gs101_drm_drv.c): @t0..@t1 =
+ * disabling and enabling of the outputs (DECON stop/init, domains,
+ * ULPS exit; the ULPS entry follows asynchronously after autosuspend).
  */
 void gs101_hiber_note(struct gs101_hiber *h, bool old_sr, bool new_sr,
 		      bool new_active, ktime_t t0, ktime_t t1)
@@ -369,7 +371,7 @@ static int gs101_hiber_show(struct seq_file *s, void *unused)
 	u64 total;
 	bool in;
 
-	/* erste Zeile wie Androids debugfs „hibernation“ */
+	/* first line like Android's debugfs "hibernation" */
 	seq_printf(s, "%s, block_cnt(%d)\n", READ_ONCE(h->enabled) ? "enabled" : "disabled",
 		   atomic_read(&h->block_cnt));
 	seq_printf(s, "Schalter        %s%s\n", READ_ONCE(h->enabled) ? "an" : "aus",
@@ -393,7 +395,7 @@ static int gs101_hiber_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(gs101_hiber);
 
-/* devm: debugfs weg, Arbeit abbrechen (vor der Workqueue, devm rückwärts) */
+/* devm: remove debugfs, cancel work (before the workqueue, devm in reverse) */
 static void gs101_hiber_release(void *data)
 {
 	struct gs101_hiber *h = data;
@@ -425,9 +427,9 @@ int gs101_hiber_init(struct gs101_hiber *h, struct device *dev,
 }
 
 /*
- * Nach drm_dev_register (gs101_drm_drv.c): erst dann darf die Arbeit
- * committen. Übernimmt den Schalter (Kernel-Zeile oder vor dem Binden
- * gesetzt); ist er an, wie beim Umschalten sperren und entsperren.
+ * After drm_dev_register (gs101_drm_drv.c): only then may the work
+ * commit. Takes over the switch (kernel command line or set before
+ * bind); if it is on, block and unblock as when toggling.
  */
 void gs101_hiber_start(struct gs101_hiber *h)
 {
@@ -441,7 +443,7 @@ void gs101_hiber_start(struct gs101_hiber *h)
 		 READ_ONCE(h->enabled) ? "an" : "aus");
 }
 
-/* Vor drm_dev_unregister: Schalter abkoppeln, nichts mehr planen */
+/* Before drm_dev_unregister: detach the switch, schedule nothing more */
 void gs101_hiber_stop(struct gs101_hiber *h)
 {
 	kernel_param_lock(THIS_MODULE);

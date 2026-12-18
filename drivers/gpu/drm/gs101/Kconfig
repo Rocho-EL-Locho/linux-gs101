@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Lokal für das Pixel 6, nicht für upstream.
+# Local for the Pixel 6, not for upstream.
 config DRM_GS101
 	tristate "DRM-Anzeige für Google gs101 (Pixel 6)"
 	depends on DRM && OF && COMMON_CLK
@@ -13,8 +13,8 @@ config DRM_GS101
 	select DRM_MIPI_DSI
 	select DRM_PANEL_BRIDGE
 	help
-	  DECON0, DPP L0 und DSIM0 des gs101. Übernimmt die vom Bootloader
-	  eingerichtete Anzeigekette (Phase 5a). Modulname: gs101-drm.
+	  DECON0, DPP L0 and DSIM0 of the gs101. Takes over the display chain
+	  set up by the bootloader (phase 5a). Module name: gs101-drm.
 
 config DRM_GS101_KUNIT_TEST
 	bool "KUnit-Tests der gs101-Anzeigehelfer" if !KUNIT_ALL_TESTS

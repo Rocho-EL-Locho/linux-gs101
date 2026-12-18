@@ -146,15 +146,15 @@ static const char * const tensor_gs101_ufs_phy_clks[] = {
 };
 
 /*
- * Lokal (Pixel 6, S.2.3): wie Androids ufs30_cal_done_wait (PHY_EMB_CAL_WAIT,
- * gs101/ufs-cal-if.c) höchstens 100 × 40 µs warten und danach ohne Fehler
- * weitermachen. Nach einem vorzeitig abgebrochenen Systemschlaf ist die PHY
- * nicht stromlos und steht noch im Hibern8-Zustand (PLL aus), die Meldung
- * „cal done“ kommt dann nicht. Mainline gab -ETIMEDOUT zurück: phy_power_on
- * scheiterte, power_count blieb 0, der Takt-Freigabezähler um eins erhöht,
- * und weil exynos_ufs_phy_init() dann phy_exit() übersprang, wuchs init_count –
- * ab da lief samsung_ufs_phy_init() nicht mehr und die PRE_INIT-Kalibrierung
- * fehlte vor jedem weiteren Verbindungsaufbau.
+ * Local (Pixel 6, S.2.3): like Android's ufs30_cal_done_wait (PHY_EMB_CAL_WAIT,
+ * gs101/ufs-cal-if.c) wait at most 100 x 40 µs and then carry on
+ * without error. After a prematurely aborted system sleep the PHY is
+ * not unpowered and is still in the Hibern8 state (PLL off), so the
+ * "cal done" indication does not come. Mainline returned -ETIMEDOUT: phy_power_on
+ * failed, power_count stayed 0, the clock enable count was incremented by one,
+ * and since exynos_ufs_phy_init() then skipped phy_exit(), init_count grew -
+ * from then on samsung_ufs_phy_init() no longer ran and the PRE_INIT calibration
+ * was missing before every further link startup.
  */
 static int gs101_phy_wait_for_calibration(struct phy *phy, u8 lane)
 {

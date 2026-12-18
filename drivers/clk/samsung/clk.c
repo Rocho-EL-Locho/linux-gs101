@@ -390,10 +390,10 @@ void __init samsung_clk_of_register_fixed_ext(struct samsung_clk_provider *ctx,
 
 #ifdef CONFIG_PM_SLEEP
 /*
- * Lokal (Pixel 6, S.2.3): Auf gs101 sichert gs101-sleep.c die Takt-Register
- * nach Androids Tabelle save_sleep. Das Sichern der Mainline-Listen (CMU_TOP,
- * CMU_MISC, SYSREG) im syscore-Suspend setzt das Gerät hart zurück
- * (pm_test=core, 2026-11-11) und entfällt dort.
+ * Local (Pixel 6, S.2.3): on gs101, gs101-sleep.c saves the clock registers
+ * according to Android's table save_sleep. Saving the mainline lists (CMU_TOP,
+ * CMU_MISC, SYSREG) in syscore suspend hard-resets the device
+ * (pm_test=core, 2026-11-11) and is skipped there.
  */
 static bool samsung_clk_syscore_aus(void)
 {

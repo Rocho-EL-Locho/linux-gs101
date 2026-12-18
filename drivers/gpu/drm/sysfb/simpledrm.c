@@ -890,10 +890,10 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 DEFINE_DRM_GEM_FOPS(simpledrm_fops);
 
 /*
- * Lokal (Pixel 6): Userspace-Abbildungen write-combined. Mesa (panfrost)
- * liest importierte Puffer ohne Cache-Sync über deren mmap und setzt dabei
- * WC voraus; gecacht kämen veraltete Zeilen (Blöcke in der App-Übersicht).
- * Die Kernel-Abbildung zum Kopieren bleibt gecacht (Sync in drm_sysfb).
+ * Local (Pixel 6): userspace mappings write-combined. Mesa (panfrost)
+ * reads imported buffers through their mmap without cache sync and assumes
+ * WC; cached, stale lines would appear (blocks in the app overview).
+ * The kernel mapping used for copying stays cached (sync in drm_sysfb).
  */
 static int simpledrm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 {
@@ -907,10 +907,10 @@ static int simpledrm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct 
 }
 
 /*
- * Lokal (Pixel 6): Beim Anheften (Export an panfrost) die CPU-Caches der
- * Seiten zurückschreiben. Der Kernel nullt neue Seiten über den Cache; der
- * Import bildet mit DMA_ATTR_SKIP_CPU_SYNC ab. Ohne Clean verdrängt die CPU
- * später die schmutzigen Null-Zeilen über das GPU-Ergebnis (64-Byte-Lücken).
+ * Local (Pixel 6): on pinning (export to panfrost) write back the CPU caches
+ * of the pages. The kernel zeroes new pages through the cache; the import
+ * maps with DMA_ATTR_SKIP_CPU_SYNC. Without a clean, the CPU later evicts
+ * the dirty zero lines over the GPU result (64-byte gaps).
  */
 static int simpledrm_gem_pin(struct drm_gem_object *obj)
 {
@@ -1013,9 +1013,9 @@ static int simpledrm_probe(struct platform_device *pdev)
 	dev = &sysfb->dev;
 
 	/*
-	 * Lokal (Pixel 6): Die Puffer werden nur für den Cache-Sync per DMA-API
-	 * abgebildet. Mit der 32-Bit-Standardmaske landeten Seiten über 4 GiB in
-	 * swiotlb-Bounce-Puffern, deren Rückkopie die GPU-Daten überschriebe.
+	 * Local (Pixel 6): the buffers are mapped via the DMA API only for the
+	 * cache sync. With the 32-bit default mask, pages above 4 GiB ended up in
+	 * swiotlb bounce buffers whose copy-back would overwrite the GPU data.
 	 */
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
 	if (ret)

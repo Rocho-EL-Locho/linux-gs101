@@ -241,11 +241,11 @@ static drm_sysfb_blit_func drm_sysfb_get_blit_func(u32 dst_format, u32 src_forma
 }
 
 /*
- * Lokal (Pixel 6): Eine nicht-kohärente GPU (panfrost) rendert in die hier
- * angelegten Scanout-Puffer. Vor dem Kopieren in den Framebuffer die
- * CPU-Cache-Zeilen der gelesenen Zeilen verwerfen, sonst liest die gecachte
- * Abbildung veraltete Daten (Streifen). Die DMA-Abbildung dafür entsteht in
- * begin_fb_access (dort ist die Reservierungssperre ohnehin üblich).
+ * Local (Pixel 6): a non-coherent GPU (panfrost) renders into the scanout
+ * buffers allocated here. Before copying into the framebuffer, invalidate the
+ * CPU cache lines of the rows read, otherwise the cached mapping reads
+ * stale data (stripes). The DMA mapping for this is created in
+ * begin_fb_access (the reservation lock is customary there anyway).
  */
 static void drm_sysfb_prepare_sync(struct drm_device *dev, struct drm_gem_object *obj)
 {

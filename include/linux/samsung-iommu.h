@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Schnittstelle des SysMMU-v8-Treibers (samsung-iommu) für seine Kunden.
+ * Interface of the SysMMU v8 driver (samsung-iommu) for its clients.
  *
- * Android meldet einen Seitenfehler über iommu_register_device_fault_handler()
- * an den Kunden. Der Kern dieses Baums kennt das für Geräte an der
- * DMA-Domäne nicht mehr (iommu_set_fault_handler() geht nur an eigenen
- * Domänen); darum hält der Treiber den Handler je Kunde selbst.
+ * Android reports a page fault to the client via
+ * iommu_register_device_fault_handler(). The core of this tree no longer
+ * supports that for devices on the DMA domain (iommu_set_fault_handler()
+ * only works on own domains); so the driver keeps the handler per client.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #ifndef __LINUX_SAMSUNG_IOMMU_H
 #define __LINUX_SAMSUNG_IOMMU_H
@@ -18,18 +18,18 @@
 struct device;
 
 /*
- * Läuft im IRQ-Thread der SysMMU (darf schlafen). @flags: IOMMU_FAULT_READ
- * oder IOMMU_FAULT_WRITE. Rückgabe wie bei Android: -EAGAIN = Fehler
- * behoben, nur kurz melden; alles andere = Vorgabe des Treibers (Dump,
- * Interrupt löschen bzw. Panik mit samsung_iommu.fehler_panik=1).
+ * Runs in the SysMMU IRQ thread (may sleep). @flags: IOMMU_FAULT_READ
+ * or IOMMU_FAULT_WRITE. Return as on Android: -EAGAIN = fault handled,
+ * only report briefly; anything else = driver default (dump, clear
+ * interrupt, or panic with samsung_iommu.fehler_panik=1).
  */
 typedef int (*samsung_iommu_fault_handler_t)(struct device *dev,
 					     unsigned long iova, int flags,
 					     void *token);
 
 /* Betriebsart eines Kunden, samsung_iommu_client_mode() */
-#define SAMSUNG_IOMMU_DURCHLASS		0	/* Identitätsdomäne, SysMMU unberührt */
-#define SAMSUNG_IOMMU_UEBERSETZUNG	1	/* Übersetzungsdomäne angebunden */
+#define SAMSUNG_IOMMU_DURCHLASS		0	/* identity domain, SysMMU untouched */
+#define SAMSUNG_IOMMU_UEBERSETZUNG	1	/* translation domain attached */
 
 #if IS_ENABLED(CONFIG_SAMSUNG_IOMMU)
 int samsung_iommu_register_fault_handler(struct device *dev,

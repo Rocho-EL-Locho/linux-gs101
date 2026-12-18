@@ -2,21 +2,21 @@
 /*
  * Copyright (c) 2020 Samsung Electronics Co., Ltd.
  *
- * Fehlerbehandlung der SysMMU v8 (Google gs101), portiert aus der
- * gleichnamigen Datei von Androids Treiber samsung-iommu. Auslesen und Dump
- * unverändert.
+ * Fault handling of the SysMMU v8 (Google gs101), ported from the file of
+ * the same name in Android's samsung-iommu driver. Readout and dump
+ * unchanged.
  *
- * Abweichungen von Android:
- *  - kein Secure-Zweig (kein Secure-IRQ, secure_base wird nie angefasst);
- *  - der Kunde wird über seinen Handler aus
- *    samsung_iommu_register_fault_handler() benachrichtigt, ohne Handler
- *    über report_iommu_fault() (Android: iommu_report_device_fault() über
- *    die Gruppe);
- *  - statt „panic-action“ (Scan-to-DRAM) wird der Interrupt gelöscht und
- *    gezählt, Panik nur mit samsung_iommu.fehler_panik=1;
- *  - ein Interrupt ohne angebundene Domäne oder bei ruhender SysMMU sperrt
- *    die Interruptleitung, ohne ein Register anzufassen;
- *  - der ausführliche Dump ist gedrosselt.
+ * Deviations from Android:
+ *  - no secure branch (no secure IRQ, secure_base is never touched);
+ *  - the client is notified via its handler from
+ *    samsung_iommu_register_fault_handler(), without a handler via
+ *    report_iommu_fault() (Android: iommu_report_device_fault() via
+ *    the group);
+ *  - instead of "panic-action" (scan-to-DRAM) the interrupt is cleared and
+ *    counted, panic only with samsung_iommu.fehler_panik=1;
+ *  - an interrupt without an attached domain or with the SysMMU idle masks
+ *    the interrupt line without touching any register;
+ *  - the verbose dump is rate-limited.
  */
 
 #define pr_fmt(fmt) "sysmmu: " fmt
@@ -339,7 +339,7 @@ static void sysmmu_show_fault_information(struct sysmmu_drvdata *drvdata,
 	pr_crit("----------------------------------------------------------\n");
 }
 
-/* Android prüft den Status nicht auf 0 (__ffs(0) ist nicht definiert). */
+/* Android does not check the status for 0 (__ffs(0) is undefined). */
 static bool sysmmu_get_interrupt_info(struct sysmmu_drvdata *data, unsigned int *intr_type,
 				      unsigned int *vid, sysmmu_iova_t *addr)
 {
@@ -372,11 +372,11 @@ irqreturn_t samsung_sysmmu_irq(int irq, void *dev_id)
 	struct sysmmu_drvdata *drvdata = dev_id;
 
 	/*
-	 * Nur im Port: Ohne angebundene Domäne hat der Treiber die SysMMU nie
-	 * eingeschaltet, bei ruhender SysMMU kann die Energiedomäne aus sein
-	 * (Registerzugriff = Stillstand). In beiden Fällen kein Register
-	 * anfassen; die Leitung sperren, damit ein stehender Pegel keinen
-	 * Sturm auslöst. Das nächste Anbinden gibt sie wieder frei.
+	 * Port only: without an attached domain the driver has never switched
+	 * the SysMMU on; with the SysMMU idle the power domain may be off
+	 * (register access = hang). In both cases touch no register; mask the
+	 * line so that a stuck level does not cause an interrupt storm. The
+	 * next attach unmasks it again.
 	 */
 	if (!READ_ONCE(drvdata->rpm_resume) ||
 	    !READ_ONCE(drvdata->attached_count[0])) {
@@ -433,7 +433,7 @@ irqreturn_t samsung_sysmmu_irq_thread(int irq, void *dev_id)
 	drvdata->n_fehler++;
 	spin_unlock_irqrestore(&drvdata->lock, flags);
 
-	/* Android: iommu_report_device_fault() an jedes Gerät der Gruppe */
+	/* Android: iommu_report_device_fault() to every device of the group */
 	if (domain && client) {
 		int flags = IS_READ_FAULT(info) ? IOMMU_FAULT_READ :
 						  IOMMU_FAULT_WRITE;
@@ -457,16 +457,16 @@ irqreturn_t samsung_sysmmu_irq_thread(int irq, void *dev_id)
 	    __ratelimit(&drvdata->dump_rs))
 		sysmmu_show_fault_information(drvdata, itype, vid, addr);
 
-	/* Androids Verhalten (panic-action); ohne Scan-to-DRAM nur auf Wunsch */
+	/* Android's behaviour (panic-action); without scan-to-DRAM only on request */
 	if (samsung_iommu_fehler_panik) {
 		pm_runtime_put(drvdata->dev);
 		panic("%s", fault_msg);
 	}
 
 	/*
-	 * Abweichung von Android: Interrupt löschen und weiterlaufen. Im
-	 * Stall-Modus setzt das den angehaltenen Zugriff fort; steht die
-	 * Abbildung weiter aus, folgt der nächste Fehler.
+	 * Deviation from Android: clear the interrupt and continue. In stall
+	 * mode this resumes the stalled access; if the mapping is still
+	 * missing, the next fault follows.
 	 */
 	dev_err_ratelimited(drvdata->dev, "%s – Interrupt gelöscht, läuft weiter\n",
 			    fault_msg);

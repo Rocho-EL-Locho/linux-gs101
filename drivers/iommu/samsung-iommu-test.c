@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * KUnit-Tests des SysMMU-v8-Treibers (ohne Hardware).
+ * KUnit tests of the SysMMU v8 driver (without hardware).
  *
- * Diese Datei wird am Ende von samsung-iommu.c eingebunden. Die
- * Registerzugriffe des Treibers laufen im KUnit-Bau über das Modell unten:
- * ein Speicherbereich in der Größe des Registerblocks samt Protokoll aller
- * Schreibzugriffe in ihrer Reihenfolge.
+ * This file is included at the end of samsung-iommu.c. In the KUnit build
+ * the driver's register accesses go through the model below:
+ * a memory area the size of the register block plus a log of all
+ * writes in their order.
  *
- * Geprüft werden die Auswertung von VERSION/CAPA1 mit den am Gerät gelesenen
- * Werten, die Seitentabellen-Einträge (1 M / 64 K / 4 K), die Zähler der
- * Stufe-2-Tabellen, das Lösen über Abschnittsgrenzen, die Schreibfolgen beim
- * Ein- und Ausschalten gegen Androids Reihenfolge, die TLB-Eigenschaften der
- * drei DPU-Knoten und – als Kern von Schritt 2 – dass ohne angebundene
- * Domäne kein Register geschrieben wird; dazu die Schnittstelle für Kunden
- * (Fehler-Handler, Betriebsart) und – als Kern von Schritt 4 – dass ein
- * Kunde im Durchlass (Identitätsdomäne) keinen Schreibzugriff auslöst.
+ * Checked are the decoding of VERSION/CAPA1 with the values read on the
+ * device, the page table entries (1 M / 64 K / 4 K), the counters of the
+ * level 2 tables, unmapping across section boundaries, the write sequences at
+ * power-on and power-off against Android's order, the TLB properties of the
+ * three DPU nodes and - as the core of step 2 - that no register is written
+ * without an attached domain; plus the interface for clients
+ * (fault handler, operating mode) and - as the core of step 4 - that a
+ * client in bypass (identity domain) triggers no write.
  */
 
 #include <kunit/device.h>
@@ -25,7 +25,7 @@
 #define MODELL_GROESSE	0x10000
 #define MODELL_LOG_MAX	64
 
-/* Am Gerät gelesen (Schritt 1), alle drei DPU-SysMMUs gleich */
+/* Read on the device (step 1), all three DPU SysMMUs identical */
 #define DPU_VERSION	0x80200001
 #define DPU_CAPA1	0x0000E0A1
 #define DPU_CTRL	0x24
@@ -47,7 +47,7 @@ static u32 sysmmu_test_readl(const void __iomem *addr)
 {
 	unsigned long off = (unsigned long)addr - (unsigned long)modell.reg;
 
-	/* Kein Test aktiv oder fremde Adresse: echter Zugriff */
+	/* No test active or foreign address: real access */
 	if (!modell.reg || off >= MODELL_GROESSE)
 		return ioread32(addr);
 
@@ -84,7 +84,7 @@ static void modell_log_leeren(void)
 	KUNIT_EXPECT_EQ(test, modell.log[nr].wert, (u32)(val));	\
 } while (0)
 
-/* sysmmu,tlb_property der DPU-Knoten wie in gs101.dtsi (Android gs101-sysmmu.dtsi) */
+/* sysmmu,tlb_property of the DPU nodes as in gs101.dtsi (Android gs101-sysmmu.dtsi) */
 static const struct tlb_config dpu01_tlb[] = {
 	{ 1, TLB_CFG(BL1,  PREFETCH_PREDICTION), DIR_READ, SYSMMU_ID_MASK(0x2, 0x7) },
 	{ 2, TLB_CFG(BL32, PREFETCH_PREDICTION), DIR_READ, SYSMMU_ID_MASK(0x4, 0x7) },
@@ -105,7 +105,7 @@ static const struct tlb_config dpu2_tlb[] = {
 	{ 9, TLB_CFG(BL1,  PREFETCH_PREDICTION), DIR_WRITE, SYSMMU_ID_MASK(0x3, 0x7) },
 };
 
-/* Schreibzugriffe einer Einschaltfolge mit den TLB-Einträgen von dpu0/dpu1 */
+/* Writes of a power-on sequence with the TLB entries of dpu0/dpu1 */
 #define DPU01_N_EIN	(1 + 3 * ARRAY_SIZE(dpu01_tlb) + 5)
 
 struct sysmmu_test {
@@ -122,7 +122,7 @@ static void sysmmu_test_domain_frei(void *dom)
 	samsung_sysmmu_domain_free(dom);
 }
 
-/* SysMMU im Modell: Reset-Werte wie am Gerät, CAPA1 nach Wahl */
+/* SysMMU in the model: reset values as on the device, CAPA1 selectable */
 static void sysmmu_test_hw(struct kunit *test, u32 capa1,
 			   const struct tlb_config *tlb, int cnt)
 {
@@ -200,7 +200,7 @@ static void sysmmu_test_exit(struct kunit *test)
 	modell.reg = NULL;
 }
 
-/* VERSION 0x80200001 und CAPA1 0x0000E0A1 wie am Gerät gelesen */
+/* VERSION 0x80200001 and CAPA1 0x0000E0A1 as read on the device */
 static void sysmmu_test_hw_info(struct kunit *test)
 {
 	struct sysmmu_test *t = test->priv;
@@ -217,7 +217,7 @@ static void sysmmu_test_hw_info(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, data->reg_set, &sysmmu_reg_set[REG_IDX_VM][0]);
 	KUNIT_EXPECT_EQ(test, __max_vids(data), MAX_VIDS);
 
-	/* Das Erkennen liest nur und schreibt nichts */
+	/* Detection only reads and writes nothing */
 	sysmmu_test_hw(test, 0x000060A1, NULL, 0);
 	KUNIT_EXPECT_FALSE(test, data->no_block_mode);
 	modell_log_leeren();
@@ -269,7 +269,7 @@ static void sysmmu_test_map_4k(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, samsung_sysmmu_iova_to_phys(t->dom, 0x10004000),
 			(phys_addr_t)0);
 
-	/* IOMMU_CACHE setzt „shareable“, IOMMU_PRIV nimmt es wieder weg */
+	/* IOMMU_CACHE sets "shareable", IOMMU_PRIV removes it again */
 	mapped = 0;
 	KUNIT_ASSERT_EQ(test, 0,
 			samsung_sysmmu_map_pages(t->dom, 0x10008000, 0x987654000ULL,
@@ -330,7 +330,7 @@ static void sysmmu_test_map_1m(struct kunit *test)
 			(phys_addr_t)0x9002abcdeULL);
 }
 
-/* 4-K-Seiten beiderseits einer Abschnittsgrenze abbilden und am Stück lösen */
+/* Map 4 K pages on both sides of a section boundary and unmap in one go */
 static void sysmmu_test_unmap_grenze(struct kunit *test)
 {
 	struct sysmmu_test *t = test->priv;
@@ -357,7 +357,7 @@ static void sysmmu_test_unmap_grenze(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gather.start, 0x100fe000UL);
 	KUNIT_EXPECT_EQ(test, gather.end, 0x10101fffUL);
 
-	/* Stufe-2-Tabellen bleiben stehen, die Einträge sind leer */
+	/* Level 2 tables remain, the entries are empty */
 	sent = section_entry(t->domain->page_table, 0x100fe000);
 	KUNIT_ASSERT_TRUE(test, lv1ent_page(sent));
 	KUNIT_ASSERT_TRUE(test, lv1ent_page(sent + 1));
@@ -372,7 +372,7 @@ static void sysmmu_test_unmap_grenze(struct kunit *test)
 			(phys_addr_t)0);
 }
 
-/* Lösen in 1-M-Schritten über Abschnitte und eine Stufe-2-Tabelle hinweg */
+/* Unmap in 1 M steps across sections and a level 2 table */
 static void sysmmu_test_unmap_abschnitte(struct kunit *test)
 {
 	struct sysmmu_test *t = test->priv;
@@ -437,7 +437,7 @@ static void sysmmu_test_abschnitt_ueber_leerer_tabelle(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&t->domain->lv2entcnt[0x400]), 256);
 }
 
-/* Prüft die Einschaltfolge von dpu0/dpu1 ab Protokollstelle nr (ohne Blockmodus) */
+/* Checks the power-on sequence of dpu0/dpu1 from log position nr (without block mode) */
 static void sysmmu_erwarte_einschaltfolge(struct kunit *test, unsigned int nr)
 {
 	struct sysmmu_test *t = test->priv;
@@ -456,9 +456,9 @@ static void sysmmu_erwarte_einschaltfolge(struct kunit *test, unsigned int nr)
 	ERWARTE_SCHREIBEN(test, nr + 13, 0x20a4, 0x6a);
 	ERWARTE_SCHREIBEN(test, nr + 14, 0x20a8, 0x100);
 	ERWARTE_SCHREIBEN(test, nr + 15, 0x20b4, 0x70007);
-	/* CFG: nur QoS 15 mit Übersteuerung dazu */
+	/* CFG: only QoS 15 with override added */
 	ERWARTE_SCHREIBEN(test, ende - 5, REG_MMU_CFG, 0xf80);
-	/* VID 0: Tabellenbasis, TLB leeren, CTRL_VM mit Stall und An */
+	/* VID 0: table base, flush TLB, CTRL_VM with stall and enable */
 	ERWARTE_SCHREIBEN(test, ende - 4, 0x800c,
 			  virt_to_phys(t->domain->page_table) >> PT_BASE_SHIFT);
 	ERWARTE_SCHREIBEN(test, ende - 3, 0x8010, 1);
@@ -467,7 +467,7 @@ static void sysmmu_erwarte_einschaltfolge(struct kunit *test, unsigned int nr)
 	ERWARTE_SCHREIBEN(test, ende - 1, REG_MMU_CTRL, 0x25);
 }
 
-/* Schreibfolge von __sysmmu_enable wie am Gerät: VCR, kein Blockmodus */
+/* Write sequence of __sysmmu_enable as on the device: VCR, no block mode */
 static void sysmmu_test_einschalten_dpu(struct kunit *test)
 {
 	struct sysmmu_test *t = test->priv;
@@ -475,7 +475,7 @@ static void sysmmu_test_einschalten_dpu(struct kunit *test)
 
 	sysmmu_test_hw(test, DPU_CAPA1, dpu01_tlb, ARRAY_SIZE(dpu01_tlb));
 
-	/* Runtime-PM des Testgeräts ist aus: gilt als aktiv, Anbinden schaltet ein */
+	/* Runtime PM of the test device is off: counts as active, attaching switches on */
 	KUNIT_ASSERT_EQ(test, 0,
 			samsung_sysmmu_attach_client(t->domain, &t->client, t->dev));
 	KUNIT_EXPECT_EQ(test, modell.n_schreiben, DPU01_N_EIN);
@@ -485,7 +485,7 @@ static void sysmmu_test_einschalten_dpu(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, data->domain, t->dom);
 	KUNIT_EXPECT_FALSE(test, list_empty(&t->domain->sysmmu_list));
 
-	/* Abschalten ohne Blockmodus: nur TLB leeren, CTRL bleibt */
+	/* Power-off without block mode: only flush TLB, CTRL stays */
 	modell_log_leeren();
 	samsung_sysmmu_detach_client(&t->client, t->dev);
 	KUNIT_EXPECT_EQ(test, modell.n_schreiben, 1);
@@ -497,7 +497,7 @@ static void sysmmu_test_einschalten_dpu(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_empty(&t->domain->sysmmu_list));
 }
 
-/* Mit Blockmodus: zuerst Block, zuletzt An ohne Block; Abschalten = Block */
+/* With block mode: block first, finally enable without block; power-off = block */
 static void sysmmu_test_einschalten_block(struct kunit *test)
 {
 	struct sysmmu_test *t = test->priv;
@@ -524,7 +524,7 @@ static void sysmmu_test_einschalten_block(struct kunit *test)
 	ERWARTE_SCHREIBEN(test, 0, REG_MMU_CTRL, 0x26);
 }
 
-/* CFG wird nur um QoS geändert, fremde Bits bleiben; ohne „qos“ unverändert */
+/* CFG is changed only by QoS, foreign bits stay; without "qos" unchanged */
 static void sysmmu_test_cfg_bitweise(struct kunit *test)
 {
 	struct sysmmu_test *t = test->priv;
@@ -547,10 +547,10 @@ static void sysmmu_test_cfg_bitweise(struct kunit *test)
 }
 
 /*
- * Kern von Schritt 2: Ohne angebundene Domäne schreiben Runtime-Resume und
- * -Suspend sowie die Systemschlaf-Rückrufe kein Register. Ab Schritt 4 liest
- * jedes Resume genau einmal MMU_CTRL (Diagnose); mit samsung_iommu.lesen=0
- * auch das nicht.
+ * Core of step 2: without an attached domain, runtime resume and
+ * suspend as well as the system sleep callbacks write no register. Since
+ * step 4 every resume reads MMU_CTRL exactly once (diagnostics); with
+ * samsung_iommu.lesen=0 not even that.
  */
 static void sysmmu_test_ohne_kunden_kein_zugriff(struct kunit *test)
 {
@@ -565,12 +565,12 @@ static void sysmmu_test_ohne_kunden_kein_zugriff(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_resume(t->dev));
 	KUNIT_EXPECT_TRUE(test, data->rpm_resume);
-	/* TLB-Pflege einer Domäne ohne SysMMU erreicht keine Hardware */
+	/* TLB maintenance of a domain without SysMMU reaches no hardware */
 	samsung_sysmmu_flush_iotlb_all(t->dom);
 	samsung_sysmmu_iotlb_sync(t->dom, &gather);
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_suspend(t->dev));
 	KUNIT_EXPECT_FALSE(test, data->rpm_resume);
-	/* Systemschlaf bei ruhendem Gerät (Zustand „suspended“): nichts zu tun */
+	/* System sleep with the device idle (state "suspended"): nothing to do */
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_suspend(t->dev));
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_resume(t->dev));
 
@@ -603,9 +603,9 @@ static void sysmmu_test_rpm_aus(void *dev)
 }
 
 /*
- * Mit Kunde: Anbinden bei ruhender SysMMU merkt nur die Tabelle; jedes
- * Runtime-Resume programmiert vollständig neu; TLB-Pflege nur zwischen
- * Resume und Suspend.
+ * With client: attaching with the SysMMU idle only records the table; every
+ * runtime resume reprograms completely; TLB maintenance only between
+ * resume and suspend.
  */
 static void sysmmu_test_rpm_mit_kunde(struct kunit *test)
 {
@@ -618,7 +618,7 @@ static void sysmmu_test_rpm_mit_kunde(struct kunit *test)
 
 	sysmmu_test_hw(test, DPU_CAPA1, dpu01_tlb, ARRAY_SIZE(dpu01_tlb));
 
-	/* Runtime-PM an, Zustand „suspended“ */
+	/* Runtime PM on, state "suspended" */
 	pm_runtime_enable(t->dev);
 	KUNIT_ASSERT_EQ(test, 0,
 			kunit_add_action_or_reset(test, sysmmu_test_rpm_aus, t->dev));
@@ -630,7 +630,7 @@ static void sysmmu_test_rpm_mit_kunde(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, modell.n_lesen, 0);
 	KUNIT_EXPECT_EQ(test, data->pgtable[0], virt_to_phys(t->domain->page_table));
 
-	/* TLB-Pflege bei ruhender SysMMU: kein Zugriff */
+	/* TLB maintenance with the SysMMU idle: no access */
 	samsung_sysmmu_flush_iotlb_all(t->dom);
 	samsung_sysmmu_iotlb_sync(t->dom, &gather);
 	KUNIT_EXPECT_EQ(test, modell.n_schreiben, 0);
@@ -639,7 +639,7 @@ static void sysmmu_test_rpm_mit_kunde(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, modell.n_schreiben, DPU01_N_EIN);
 	sysmmu_erwarte_einschaltfolge(test, 0);
 
-	/* Bereich leeren: Anfang und Ende auf 4 K abgerundet, dann auslösen */
+	/* Flush range: start and end rounded down to 4 K, then trigger */
 	modell_log_leeren();
 	samsung_sysmmu_iotlb_sync(t->dom, &gather);
 	KUNIT_ASSERT_EQ(test, modell.n_schreiben, 3);
@@ -652,13 +652,13 @@ static void sysmmu_test_rpm_mit_kunde(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, modell.n_schreiben, 1);
 	ERWARTE_SCHREIBEN(test, 0, 0x8010, 1);
 
-	/* Suspend: Abschaltfolge (ohne Blockmodus nur TLB leeren) */
+	/* Suspend: power-off sequence (without block mode only flush TLB) */
 	modell_log_leeren();
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_suspend(t->dev));
 	KUNIT_ASSERT_EQ(test, modell.n_schreiben, 1);
 	ERWARTE_SCHREIBEN(test, 0, 0x8010, 1);
 
-	/* Energiedomäne aus/an: Register im Reset-Zustand, Resume schreibt alles neu */
+	/* Power domain off/on: registers in reset state, resume rewrites everything */
 	memset(modell.reg, 0, MODELL_GROESSE);
 	modell.reg[REG_MMU_CTRL / 4] = DPU_CTRL;
 	modell_log_leeren();
@@ -668,27 +668,27 @@ static void sysmmu_test_rpm_mit_kunde(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, data->n_enable, 2);
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_suspend(t->dev));
 
-	/* Lösen bei ruhender SysMMU: kein Zugriff, danach wieder unberührt */
+	/* Unmap with the SysMMU idle: no access, untouched afterwards */
 	modell_log_leeren();
 	samsung_sysmmu_detach_client(&t->client, t->dev);
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_resume(t->dev));
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_suspend(t->dev));
 	KUNIT_EXPECT_EQ(test, modell.n_schreiben, 0);
 	/*
-	 * nur die CTRL-Diagnose des Resume: CTRL steht noch auf 0x25, ohne
-	 * Kunden unerwartet, also CTRL zweimal und VERSION
+	 * only the resume's CTRL diagnostics: CTRL still reads 0x25, unexpected
+	 * without clients, hence CTRL twice and VERSION
 	 */
 	KUNIT_EXPECT_EQ(test, modell.n_lesen, 3);
 	KUNIT_EXPECT_EQ(test, data->n_ctrl_unerwartet, 1);
-	/* 0x25 nach dem Suspend ohne Aus der Domäne war mit Kunde erwartet */
+	/* 0x25 after the suspend without the domain going off was expected with a client */
 	KUNIT_EXPECT_EQ(test, data->n_ctrl_ergaenzt, 0);
 }
 
 /*
- * Zustand des Bootloaders (r292): CTRL liest 0 statt 0x24. Die
- * Einschaltfolge ergänzt die Reset-Bits und schreibt zuletzt 0x25 wie in
- * jeder späteren Sitzung; mit samsung_iommu.ctrl_reset=0 wörtlich Android
- * (0 | An = 0x01). Alle übrigen Schreibzugriffe sind dieselben.
+ * Bootloader state (r292): CTRL reads 0 instead of 0x24. The power-on
+ * sequence adds the reset bits and finally writes 0x25 as in every
+ * later session; with samsung_iommu.ctrl_reset=0 literally Android
+ * (0 | enable = 0x01). All other writes are the same.
  */
 static void sysmmu_test_einschalten_ctrl_null(struct kunit *test)
 {
@@ -707,7 +707,7 @@ static void sysmmu_test_einschalten_ctrl_null(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, data->n_ctrl_ergaenzt, 1);
 	samsung_sysmmu_detach_client(&t->client, t->dev);
 
-	/* Nur ein Bit fehlt (0x20): ebenfalls auf 0x25 */
+	/* Only one bit missing (0x20): also to 0x25 */
 	modell.reg[REG_MMU_CTRL / 4] = 0x20;
 	modell_log_leeren();
 	KUNIT_ASSERT_EQ(test, 0,
@@ -716,7 +716,7 @@ static void sysmmu_test_einschalten_ctrl_null(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, data->n_ctrl_ergaenzt, 2);
 	samsung_sysmmu_detach_client(&t->client, t->dev);
 
-	/* Fremde Bits bleiben, wie bei Android */
+	/* Foreign bits stay, as on Android */
 	modell.reg[REG_MMU_CTRL / 4] = 0x124;
 	modell_log_leeren();
 	KUNIT_ASSERT_EQ(test, 0,
@@ -725,7 +725,7 @@ static void sysmmu_test_einschalten_ctrl_null(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, data->n_ctrl_ergaenzt, 2);
 	samsung_sysmmu_detach_client(&t->client, t->dev);
 
-	/* Schalter aus: wörtlich Android */
+	/* Switch off: literally Android */
 	modell.reg[REG_MMU_CTRL / 4] = 0;
 	modell_log_leeren();
 	ctrl_reset = false;
@@ -739,11 +739,11 @@ static void sysmmu_test_einschalten_ctrl_null(struct kunit *test)
 }
 
 /*
- * Diagnose im Resume: Ein unerwartetes CTRL (hier 0 wie in r292) wird
- * gezählt und mit einem zweiten Lesen und MMU_VERSION näher bestimmt; im
- * Durchlass bleibt es beim Lesen. Mit Kunde ist 0x25 erwartet (kein
- * Zusatzlesen), 0 nicht – dann meldet die Diagnose, und die Einschaltfolge
- * ergänzt die Reset-Bits.
+ * Diagnostics in resume: an unexpected CTRL (here 0 as in r292) is
+ * counted and characterised by a second read and MMU_VERSION; in
+ * bypass it is limited to reading. With a client 0x25 is expected (no
+ * extra read), 0 is not - then the diagnostics report, and the power-on
+ * sequence adds the reset bits.
  */
 static void sysmmu_test_diagnose_ctrl_null(struct kunit *test)
 {
@@ -766,7 +766,7 @@ static void sysmmu_test_diagnose_ctrl_null(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, data->version_unerwartet, (u32)MMU_VERSION_DPU);
 	KUNIT_EXPECT_EQ(test, modell.reg[REG_MMU_CTRL / 4], 0U);
 
-	/* Block antwortet nicht: auch VERSION liest 0 */
+	/* Block does not answer: VERSION also reads 0 */
 	modell.reg[REG_MMU_VERSION / 4] = 0;
 	modell_log_leeren();
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_resume(t->dev));
@@ -777,7 +777,7 @@ static void sysmmu_test_diagnose_ctrl_null(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, data->version_unerwartet, 0U);
 	modell.reg[REG_MMU_VERSION / 4] = DPU_VERSION;
 
-	/* Mit Kunde (Runtime-PM an, ruhend): Anbinden merkt nur die Tabelle */
+	/* With client (runtime PM on, idle): attaching only records the table */
 	pm_runtime_enable(t->dev);
 	KUNIT_ASSERT_EQ(test, 0,
 			kunit_add_action_or_reset(test, sysmmu_test_rpm_aus, t->dev));
@@ -793,7 +793,7 @@ static void sysmmu_test_diagnose_ctrl_null(struct kunit *test)
 	sysmmu_erwarte_einschaltfolge(test, 0);
 	KUNIT_EXPECT_EQ(test, data->n_ctrl_ergaenzt, 1);
 
-	/* Suspend/Resume ohne Aus der Domäne: 0x25 ist erwartet, ein Lesen mehr */
+	/* Suspend/resume without the domain going off: 0x25 is expected, one more read */
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_suspend(t->dev));
 	modell_log_leeren();
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_resume(t->dev));
@@ -806,7 +806,7 @@ static void sysmmu_test_diagnose_ctrl_null(struct kunit *test)
 	samsung_sysmmu_detach_client(&t->client, t->dev);
 }
 
-/* Zwei Kunden derselben Domäne zählen; eine fremde Tabelle wird abgewiesen */
+/* Two clients of the same domain are counted; a foreign table is rejected */
 static void sysmmu_test_anbinden_mehrfach(struct kunit *test)
 {
 	struct sysmmu_test *t = test->priv;
@@ -847,8 +847,8 @@ static void sysmmu_test_kunde_weg(void *dev)
 }
 
 /*
- * Macht das Testgerät zum Kunden der Test-SysMMU, wie es der IOMMU-Kern nach
- * of_xlate und probe_device hinterlässt (dev->iommu mit Kundendaten).
+ * Makes the test device a client of the test SysMMU, as the IOMMU core leaves
+ * it after of_xlate and probe_device (dev->iommu with client data).
  */
 static void sysmmu_test_kunde(struct kunit *test)
 {
@@ -886,10 +886,10 @@ static int sysmmu_test_fehler_handler(struct device *dev, unsigned long iova,
 }
 
 /*
- * Schnittstelle für Kunden: Ein Gerät ohne SysMMU wird abgewiesen, der
- * Handler eines Kunden bekommt Adresse, Richtung und sein Token, und die
- * Betriebsart folgt der angebundenen Domäne. Nichts davon fasst ein Register
- * an.
+ * Interface for clients: a device without SysMMU is rejected, the
+ * handler of a client gets address, direction and its token, and the
+ * operating mode follows the attached domain. None of this touches a
+ * register.
  */
 static void sysmmu_test_kunden_schnittstelle(struct kunit *test)
 {
@@ -911,7 +911,7 @@ static void sysmmu_test_kunden_schnittstelle(struct kunit *test)
 
 	sysmmu_test_kunde(test);
 
-	/* Kunde ohne Handler: der Aufrufer fällt auf report_iommu_fault() zurück */
+	/* Client without handler: the caller falls back to report_iommu_fault() */
 	KUNIT_EXPECT_EQ(test, -ENOENT,
 			samsung_sysmmu_melde_kunden(t->dev, 0x1000, IOMMU_FAULT_READ));
 	KUNIT_EXPECT_EQ(test, -EINVAL,
@@ -934,19 +934,19 @@ static void sysmmu_test_kunden_schnittstelle(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, sysmmu_test_fehler.flags, IOMMU_FAULT_READ);
 	KUNIT_EXPECT_PTR_EQ(test, sysmmu_test_fehler.token, (void *)&token);
 
-	/* Rückgabe des Handlers geht unverändert an den IRQ-Thread (-EAGAIN) */
+	/* The handler's return value goes unchanged to the IRQ thread (-EAGAIN) */
 	sysmmu_test_fehler.ret = -EAGAIN;
 	KUNIT_EXPECT_EQ(test, -EAGAIN,
 			samsung_sysmmu_melde_kunden(t->dev, 0x2000, IOMMU_FAULT_WRITE));
 	KUNIT_EXPECT_EQ(test, sysmmu_test_fehler.flags, IOMMU_FAULT_WRITE);
 
-	/* Bis hierher kein Registerzugriff */
+	/* No register access up to here */
 	KUNIT_EXPECT_EQ(test, modell.n_schreiben, 0);
 	KUNIT_EXPECT_EQ(test, modell.n_lesen, 0);
 
 	/*
-	 * Betriebsart: Durchlass, mit Übersetzungsdomäne Übersetzung (das
-	 * Anbinden schaltet hier ein: ohne Runtime-PM gilt das Gerät als aktiv)
+	 * Operating mode: bypass, with a translation domain translation (attaching
+	 * switches on here: without runtime PM the device counts as active)
 	 */
 	KUNIT_EXPECT_EQ(test, SAMSUNG_IOMMU_DURCHLASS,
 			samsung_iommu_client_mode(t->dev));
@@ -965,11 +965,11 @@ static void sysmmu_test_kunden_schnittstelle(struct kunit *test)
 }
 
 /*
- * Kern von Schritt 4: Der DECON ist Kunde, die Vorgabe ist Durchlass. Die
- * Identitätsdomäne anzubinden fasst kein Register an, und danach schreiben
- * weder Runtime-Resume noch -Suspend – auch über viele Zyklen (Display
- * aus/an, Hibernation) und auch dann nicht, wenn CTRL nicht auf dem
- * Reset-Wert steht. Je Resume wird genau einmal MMU_CTRL gelesen.
+ * Core of step 4: the DECON is a client, the default is bypass. Attaching
+ * the identity domain touches no register, and afterwards neither
+ * runtime resume nor suspend writes - also over many cycles (display
+ * off/on, hibernation) and also not when CTRL is not at its
+ * reset value. Each resume reads MMU_CTRL exactly once.
  */
 static void sysmmu_test_durchlass_mit_kunde(struct kunit *test)
 {
@@ -985,12 +985,12 @@ static void sysmmu_test_durchlass_mit_kunde(struct kunit *test)
 	sysmmu_test_hw(test, DPU_CAPA1, dpu01_tlb, ARRAY_SIZE(dpu01_tlb));
 	sysmmu_test_kunde(test);
 
-	/* Vorgabe des Treibers: Identitätsdomäne (samsung_iommu.durchlass=1) */
+	/* Driver default: identity domain (samsung_iommu.durchlass=1) */
 	KUNIT_ASSERT_TRUE(test, durchlass);
 	KUNIT_EXPECT_EQ(test, IOMMU_DOMAIN_IDENTITY,
 			samsung_sysmmu_def_domain_type(t->dev));
 
-	/* Anbinden wie der IOMMU-Kern: attach_dev der Identitätsdomäne */
+	/* Attach like the IOMMU core: attach_dev of the identity domain */
 	KUNIT_ASSERT_EQ(test, 0,
 			ident->ops->attach_dev(ident, t->dev, NULL));
 	KUNIT_EXPECT_EQ(test, modell.n_schreiben, 0);
@@ -1001,11 +1001,11 @@ static void sysmmu_test_durchlass_mit_kunde(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, SAMSUNG_IOMMU_DURCHLASS,
 			samsung_iommu_client_mode(t->dev));
 
-	/* 50 Zyklen wie die Abnahme (Hibernation): je Resume ein Lesen, kein Schreiben */
+	/* 50 cycles like the acceptance test (hibernation): one read per resume, no write */
 	for (i = 0; i < 50; i++) {
 		KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_resume(t->dev));
 		KUNIT_EXPECT_TRUE(test, data->rpm_resume);
-		/* TLB-Pflege einer fremden Domäne erreicht die SysMMU nicht */
+		/* TLB maintenance of a foreign domain does not reach the SysMMU */
 		samsung_sysmmu_flush_iotlb_all(t->dom);
 		samsung_sysmmu_iotlb_sync(t->dom, &gather);
 		KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_suspend(t->dev));
@@ -1020,7 +1020,7 @@ static void sysmmu_test_durchlass_mit_kunde(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, data->n_ctrl_gleich, 50);
 	KUNIT_EXPECT_EQ(test, data->n_ctrl_abweichend, 0);
 
-	/* CTRL steht nicht auf dem Reset-Wert: gezählt und gemerkt, nicht korrigiert */
+	/* CTRL is not at the reset value: counted and recorded, not corrected */
 	modell.reg[REG_MMU_CTRL / 4] = DPU_CTRL | CTRL_MMU_ENABLE;
 	modell_log_leeren();
 	KUNIT_EXPECT_EQ(test, 0, samsung_sysmmu_runtime_resume(t->dev));
@@ -1036,7 +1036,7 @@ static void sysmmu_test_durchlass_mit_kunde(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, data->version_unerwartet, (u32)MMU_VERSION_DPU);
 	KUNIT_EXPECT_EQ(test, modell.reg[REG_MMU_CTRL / 4], 0x25U);
 
-	/* Erneutes Anbinden der Identitätsdomäne (Kern nach Fehlern): weiter nichts */
+	/* Re-attaching the identity domain (core after errors): nothing more */
 	modell_log_leeren();
 	KUNIT_EXPECT_EQ(test, 0,
 			ident->ops->attach_dev(ident, t->dev, NULL));
@@ -1044,14 +1044,14 @@ static void sysmmu_test_durchlass_mit_kunde(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, modell.n_lesen, 0);
 }
 
-/* TLB-Eigenschaften der drei DPU-Knoten gegen die TLB-Anzahl aus CAPA1 */
+/* TLB properties of the three DPU nodes against the TLB count from CAPA1 */
 static void sysmmu_test_tlb_eigenschaften(struct kunit *test)
 {
 	struct sysmmu_test *t = test->priv;
 	struct sysmmu_drvdata *data = t->data;
 	unsigned int i;
 
-	/* dpu0/dpu1: 5 Einträge, alle gültig bei 10 TLBs */
+	/* dpu0/dpu1: 5 entries, all valid with 10 TLBs */
 	sysmmu_test_hw(test, DPU_CAPA1, dpu01_tlb, ARRAY_SIZE(dpu01_tlb));
 	KUNIT_ASSERT_EQ(test, data->tlb_props.id_cnt, 5);
 	for (i = 0; i < 5; i++)
@@ -1059,7 +1059,7 @@ static void sysmmu_test_tlb_eigenschaften(struct kunit *test)
 	__sysmmu_set_tlb(data);
 	KUNIT_EXPECT_EQ(test, modell.n_schreiben, 1 + 3 * 5);
 
-	/* dpu2: 9 Einträge (5 lesend, 4 schreibend), der letzte braucht TLB 9 */
+	/* dpu2: 9 entries (5 read, 4 write), the last one needs TLB 9 */
 	sysmmu_test_hw(test, DPU_CAPA1, dpu2_tlb, ARRAY_SIZE(dpu2_tlb));
 	KUNIT_ASSERT_EQ(test, data->tlb_props.id_cnt, 9);
 	for (i = 0; i < 9; i++)
@@ -1075,7 +1075,7 @@ static void sysmmu_test_tlb_eigenschaften(struct kunit *test)
 	ERWARTE_SCHREIBEN(test, 26, 0x2128, 0x200);
 	ERWARTE_SCHREIBEN(test, 27, 0x2134, 0x70003);
 
-	/* Hätte die Hardware nur 6 TLBs, fielen die Einträge 6–9 weg */
+	/* If the hardware had only 6 TLBs, entries 6-9 would be dropped */
 	sysmmu_test_hw(test, 0x0000E061, dpu2_tlb, ARRAY_SIZE(dpu2_tlb));
 	KUNIT_EXPECT_EQ(test, data->num_tlb, 6);
 	for (i = 0; i < 5; i++)
@@ -1085,7 +1085,7 @@ static void sysmmu_test_tlb_eigenschaften(struct kunit *test)
 	__sysmmu_set_tlb(data);
 	KUNIT_EXPECT_EQ(test, modell.n_schreiben, 1 + 3 * 5);
 
-	/* Nur erlaubte Bits erreichen die Register */
+	/* Only permitted bits reach the registers */
 	KUNIT_EXPECT_EQ(test, MMU_TLB_CFG_MASK(0xffffffffU), 0xeeU);
 	KUNIT_EXPECT_EQ(test, MMU_TLB_MATCH_CFG_MASK(0xffffffffU), 0xffff0300U);
 }

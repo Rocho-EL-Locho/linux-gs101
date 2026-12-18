@@ -2,9 +2,9 @@
 /*
  * Copyright (c) 2020 Samsung Electronics Co., Ltd.
  *
- * SysMMU v8 (Google gs101), portiert aus dem gleichnamigen Kopf von Androids
- * Treiber samsung-iommu. Registersätze, Seitentabellenformat und Bitfelder
- * unverändert; weggelassen sind Secure-Zugriff, Gruppenknoten und PASID.
+ * SysMMU v8 (Google gs101), ported from the header of the same name in
+ * Android's samsung-iommu driver. Register sets, page table format and bit
+ * fields unchanged; secure access, group nodes and PASID are left out.
  */
 
 #ifndef __SAMSUNG_IOMMU_H
@@ -42,11 +42,11 @@ struct tlb_props {
 struct sysmmu_reg;
 
 struct sysmmu_drvdata {
-	/* Android: list[MAX_VIDS] an der Gruppe; hier Liste der Domäne */
+	/* Android: list[MAX_VIDS] on the group; here list of the domain */
 	struct list_head list;
 	struct iommu_device iommu;
 	struct device *dev;
-	/* Android: group; hier Domäne und erster Kunde für Fehlermeldungen */
+	/* Android: group; here domain and first client for fault reports */
 	struct iommu_domain *domain;
 	struct device *client;
 	void __iomem *sfrbase;
@@ -66,9 +66,9 @@ struct sysmmu_drvdata {
 	bool async_fault_mode;
 	bool hide_page_fault;
 
-	/* Ab hier nur im Port */
+	/* From here on port only */
 	int irq;
-	bool irq_gesperrt;	/* nach einem Interrupt ohne Kunden */
+	bool irq_gesperrt;	/* after an interrupt without client */
 	struct ratelimit_state dump_rs;
 	unsigned int n_resume;
 	unsigned int n_suspend;
@@ -76,20 +76,20 @@ struct sysmmu_drvdata {
 	unsigned int n_disable;	/* Abschaltfolgen (__sysmmu_disable) */
 	unsigned int n_fehler;
 	unsigned int n_irq_unerwartet;
-	/* Diagnose (Schritt 4): CTRL im Resume gegen den Reset-Wert */
+	/* Diagnostics (step 4): CTRL in resume against the reset value */
 	unsigned int n_ctrl_gleich;
 	unsigned int n_ctrl_abweichend;
 	u32 ctrl_resume;	/* zuletzt im Resume gelesen */
 	u32 ctrl_abweichend;	/* zuletzt abweichend gelesen */
-	/* Diagnose (vor Schritt 5): unerwartetes CTRL näher bestimmen */
+	/* Diagnostics (before step 5): characterise unexpected CTRL */
 	unsigned int n_ctrl_unerwartet;
-	unsigned int resume_unerwartet;	/* Nummer des Resume dazu */
+	unsigned int resume_unerwartet;	/* number of that resume */
 	u32 ctrl_zweit;		/* zweites Lesen von CTRL im selben Resume */
 	u32 version_unerwartet;	/* VERSION (roh) im selben Resume */
-	/* Einschaltfolgen, die fehlende Reset-Bits in CTRL ergänzt haben */
+	/* Power-on sequences that added missing reset bits in CTRL */
 	unsigned int n_ctrl_ergaenzt;
 
-	/* debugfs „lesen“ (Schritt 1) */
+	/* debugfs "lesen" (step 1) */
 	struct mutex lesen_lock;	/* ein Lesebefehl zur Zeit */
 	const struct sysmmu_reg *letztes;
 	u32 letzter_wert;
@@ -100,9 +100,9 @@ struct sysmmu_clientdata {
 	struct sysmmu_drvdata **sysmmus;
 	struct device_link **dev_link;
 	unsigned int sysmmu_count;
-	/* Im Port: angebundene Übersetzungsdomäne, NULL = Durchlass */
+	/* Port: attached translation domain, NULL = bypass */
 	struct iommu_domain *domain;
-	/* Im Port: Fehler-Handler des Kunden (Android: am Gerät im IOMMU-Kern) */
+	/* Port: client's fault handler (Android: on the device in the IOMMU core) */
 	samsung_iommu_fault_handler_t fault_handler;
 	void *fault_token;
 };
@@ -249,13 +249,13 @@ static inline sysmmu_pte_t *section_entry(sysmmu_pte_t *pgtable,
 #define CTRL_FAULT_STALL_MODE		BIT(3)
 
 /*
- * Im Port: MMU_CTRL nach Reset bzw. nach jedem Einschalten der
- * Energiedomäne, am Gerät gelesen (DPU0–2, Schritt 1). An-Bit 0 = Durchlass.
- * Im Zustand, den der Bootloader hinterlässt (Domäne noch nie von Linux
- * aus- und eingeschaltet), liest CTRL dagegen 0 (r292).
+ * Port: MMU_CTRL after reset or after every power-on of the power
+ * domain, read on the device (DPU0-2, step 1). Enable bit 0 = bypass.
+ * In the state left by the bootloader (domain never switched off and on
+ * by Linux), CTRL reads 0 instead (r292).
  */
 #define MMU_CTRL_RESET			0x24
-/* MMU_VERSION (roh) der DPU-SysMMUs, am Gerät gelesen: Block erreichbar */
+/* MMU_VERSION (raw) of the DPU SysMMUs, read on the device: block reachable */
 #define MMU_VERSION_DPU			0x80200001
 
 #define CFG_MASK_GLOBAL			0x00000F80 /* Bit 11, 10-7 */
@@ -266,7 +266,7 @@ static inline sysmmu_pte_t *section_entry(sysmmu_pte_t *pgtable,
 /* Schalter samsung_iommu.fehler_panik (samsung-iommu.c) */
 extern bool samsung_iommu_fehler_panik;
 
-/* Fehler an den Handler des Kunden melden; -ENOENT, wenn er keinen hat */
+/* Report a fault to the client's handler; -ENOENT if it has none */
 int samsung_sysmmu_melde_kunden(struct device *dev, unsigned long iova, int flags);
 
 irqreturn_t samsung_sysmmu_irq_thread(int irq, void *dev_id);

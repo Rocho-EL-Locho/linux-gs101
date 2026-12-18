@@ -2,47 +2,47 @@
 /*
  * Copyright (c) 2020 Samsung Electronics Co., Ltd.
  *
- * SysMMU v8 (Samsung/Google gs101), portiert aus Androids Treiber
- * samsung-iommu (Schritt 2 der Portierung, 5e.3).
+ * SysMMU v8 (Samsung/Google gs101), ported from Android's driver
+ * samsung-iommu (step 2 of the port, 5e.3).
  *
- * Hardware-Teil wie Android: Registersätze, An/Aus-Folgen (CTRL und CFG
- * werden nur bitweise geändert), TLB-Eigenschaften aus dem Gerätebaum,
- * Seitentabellenformat (65536 Einträge in Stufe 1, 1 M / 64 K / 4 K),
- * TLB-Pflege, Runtime-PM mit vollständigem Neuprogrammieren im Resume.
+ * Hardware part as on Android: register sets, on/off sequences (CTRL and CFG
+ * are only changed bitwise), TLB properties from the device tree,
+ * page table format (65536 entries in level 1, 1 M / 64 K / 4 K),
+ * TLB maintenance, runtime PM with full reprogramming in resume.
  *
- * Neu gegen den IOMMU-Kern dieses Baums (Vorlage exynos-iommu.c):
- * domain_alloc_paging, attach_dev mit Vorgänger, statische
- * Identitätsdomäne, map_pages, ein Gerät je Gruppe. Die Liste der SysMMUs
- * hängt an der Domäne (Android: an der Gruppe).
+ * New against the IOMMU core of this tree (template exynos-iommu.c):
+ * domain_alloc_paging, attach_dev with predecessor, static
+ * identity domain, map_pages, one device per group. The list of SysMMUs
+ * hangs off the domain (Android: off the group).
  *
- * Grundsatz des Ports: Die Identitätsdomäne fasst die Hardware nicht an.
- * Solange keine Übersetzungsdomäne angebunden ist (attached_count == 0),
- * schreibt der Treiber kein Register – weder im Probe noch im
- * Runtime-Resume/-Suspend noch im Interrupt. Die SysMMU bleibt dann im
- * Reset-Zustand (Durchlass), wie der Bootloader sie hinterlässt.
+ * Principle of the port: the identity domain does not touch the hardware.
+ * As long as no translation domain is attached (attached_count == 0),
+ * the driver writes no register - neither in probe nor in
+ * runtime resume/suspend nor in the interrupt. The SysMMU then stays in its
+ * reset state (bypass), as the bootloader leaves it.
  *
- * Schalter:
- *   samsung_iommu.durchlass=1    Kunden bekommen die Identitätsdomäne
- *                                (Vorgabe bis zum Abschluss von 5e.3)
- *   samsung_iommu.fehler_panik=1 Panik bei einem Seitenfehler wie Android
- *   samsung_iommu.lesen=0        debugfs „lesen“ und die CTRL-Diagnose im
- *                                Resume fassen die Hardware nicht an
+ * Switches:
+ *   samsung_iommu.durchlass=1    clients get the identity domain
+ *                                (default until 5e.3 is complete)
+ *   samsung_iommu.fehler_panik=1 panic on a page fault as on Android
+ *   samsung_iommu.lesen=0        debugfs "lesen" and the CTRL diagnostics in
+ *                                resume do not touch the hardware
  *
- * debugfs (root) samsung-iommu/<Gerät>/:
- *   status  Kennwerte, Zustand und Zähler, ohne Hardwarezugriff; darunter
- *           „CTRL nach Resume“: jedes Resume liest MMU_CTRL einmal und
- *           vergleicht mit dem Reset-Wert 0x24 (Diagnose ab Schritt 4, mit
- *           samsung_iommu.lesen=0 abgeschaltet)
- *   lesen   echo version|capa1|ctrl|cfg liest genau ein Register bei
- *           eingeschalteter Energiedomäne; die Zeile „lese …“ erscheint
- *           vor dem Zugriff im Kernel-Protokoll
+ * debugfs (root) samsung-iommu/<device>/:
+ *   status  parameters, state and counters, without hardware access; below
+ *           "CTRL nach Resume": every resume reads MMU_CTRL once and
+ *           compares it with the reset value 0x24 (diagnostics since step 4,
+ *           disabled with samsung_iommu.lesen=0)
+ *   lesen   echo version|capa1|ctrl|cfg reads exactly one register with the
+ *           power domain switched on; the line "lese ..." appears in the
+ *           kernel log before the access
  *
- * Nicht portiert: Secure-IRQ und secure_base, PASID/VID 1–7, dma-window,
- * Gruppenknoten, pKVM-S2MPU, panic-action.
+ * Not ported: secure IRQ and secure_base, PASID/VID 1-7, dma-window,
+ * group nodes, pKVM S2MPU, panic-action.
  *
- * Für Kunden (include/linux/samsung-iommu.h): Fehler-Handler je Gerät wie
- * Androids iommu_register_device_fault_handler() und die Abfrage
- * Durchlass/Übersetzung.
+ * For clients (include/linux/samsung-iommu.h): per-device fault handler like
+ * Android's iommu_register_device_fault_handler() and the query
+ * bypass/translation.
  */
 
 #define pr_fmt(fmt) "sysmmu: " fmt
@@ -67,9 +67,9 @@
 
 #if IS_ENABLED(CONFIG_SAMSUNG_IOMMU_KUNIT_TEST)
 /*
- * Im KUnit-Bau laufen die Registerzugriffe dieser Datei über ein Modell mit
- * Protokoll (samsung-iommu-test.c, am Ende eingebunden). Der Text der
- * Hardware-Funktionen bleibt dadurch derselbe wie bei Android.
+ * In the KUnit build the register accesses of this file go through a model
+ * with a log (samsung-iommu-test.c, included at the end). The text of the
+ * hardware functions thus stays the same as on Android.
  */
 static u32 sysmmu_test_readl(const void __iomem *addr);
 static void sysmmu_test_writel(u32 val, void __iomem *addr);
@@ -100,27 +100,27 @@ static void sysmmu_test_writel(u32 val, void __iomem *addr);
 #define REG_MMU_S2PF_ENABLE	0x7000
 #define MMU_S2PF_ENABLE		BIT(0)
 
-/* Notschalter: Kunden bekommen die Identitätsdomäne, Hardware unberührt */
+/* Kill switch: clients get the identity domain, hardware untouched */
 static bool durchlass = true;
 module_param(durchlass, bool, 0444);
 MODULE_PARM_DESC(durchlass,
 		 "Identitätsdomäne als Vorgabe, SysMMU wird nie beschrieben (Vorgabe 1)");
 
-/* Androids Verhalten bei einem Seitenfehler (panic-action) */
+/* Android's behaviour on a page fault (panic-action) */
 bool samsung_iommu_fehler_panik;
 module_param_named(fehler_panik, samsung_iommu_fehler_panik, bool, 0644);
 MODULE_PARM_DESC(fehler_panik,
 		 "Panik bei einem Seitenfehler wie Android (Vorgabe 0: löschen, zählen)");
 
-/* Notschalter: 0 = debugfs „lesen“ und CTRL-Diagnose fassen die Hardware nicht an */
+/* Kill switch: 0 = debugfs "lesen" and CTRL diagnostics do not touch the hardware */
 static bool lesen = true;
 module_param(lesen, bool, 0644);
 MODULE_PARM_DESC(lesen,
 		 "Registerlesen über debugfs und CTRL-Diagnose im Resume erlauben (Vorgabe 1)");
 
 /*
- * Nur im Port: Die Einschaltfolge ergänzt in MMU_CTRL die Bits des
- * Reset-Werts (0x24), wenn sie fehlen. 0 = wörtlich Android (CTRL | An).
+ * Port only: the power-on sequence adds the bits of the reset value (0x24)
+ * to MMU_CTRL if they are missing. 0 = literally Android (CTRL | enable).
  */
 static bool ctrl_reset = true;
 module_param(ctrl_reset, bool, 0444);
@@ -168,12 +168,12 @@ struct samsung_sysmmu_domain {
 	sysmmu_pte_t *page_table;
 	atomic_t *lv2entcnt;
 	spinlock_t pgtablelock; /* serialize races to page table updates */
-	/* Android: sysmmu_list[0] und sysmmu_list_lock[0] der Gruppe */
+	/* Android: sysmmu_list[0] and sysmmu_list_lock[0] of the group */
 	struct list_head sysmmu_list;
 	spinlock_t sysmmu_list_lock; /* Protects .sysmmu_list */
 };
 
-/* Android: Attrappen-Gerät sync_dev; hier wie exynos-iommu die erste SysMMU */
+/* Android: dummy device sync_dev; here, like exynos-iommu, the first SysMMU */
 static struct device *sysmmu_dma_dev;
 static struct kmem_cache *flpt_cache, *slpt_cache;
 static struct dentry *sysmmu_debugfs_root;
@@ -294,16 +294,17 @@ static inline void __sysmmu_enable(struct sysmmu_drvdata *data)
 	u32 ctrl_val = readl_relaxed(data->sfrbase + REG_MMU_CTRL);
 
 	/*
-	 * Nur im Port. Android schreibt am Ende „gelesener Wert | An“ und
-	 * verlässt sich darauf, dass CTRL auf dem Reset-Wert 0x24 steht (so
-	 * nach jedem Einschalten der Energiedomäne, am Gerät 311× gelesen).
-	 * Solange die Domäne noch im Zustand des Bootloaders ist – das erste
-	 * Resume beim Probe von gs101-drm, bei laufendem Bootbild –, liest
-	 * CTRL aber 0 (r292), und die wörtliche Folge schriebe 0x01 statt
-	 * 0x25: Übersetzung an ohne Bit 2 (CTRL_INT_ENABLE, der Seitenfehler
-	 * bliebe im Stall-Modus stumm) und ohne Bit 5. Deshalb die Bits des
-	 * Reset-Werts ergänzen; so steht CTRL in der ersten Sitzung wie in
-	 * jeder späteren. Schalter samsung_iommu.ctrl_reset=0 = wie Android.
+	 * Port only. Android finally writes "value read | enable" and
+	 * relies on CTRL holding the reset value 0x24 (as it does after
+	 * every power-on of the power domain, read 311× on the device).
+	 * While the domain is still in the bootloader's state - the first
+	 * resume at gs101-drm probe, with the boot image showing -, CTRL
+	 * reads 0 instead (r292), and the literal sequence would write 0x01
+	 * instead of 0x25: translation on without bit 2 (CTRL_INT_ENABLE, the
+	 * page fault would stay silent in stall mode) and without bit 5. Hence
+	 * add the bits of the reset value; this way CTRL in the first session
+	 * is the same as in every later one. Switch samsung_iommu.ctrl_reset=0 =
+	 * as on Android.
 	 */
 	if (ctrl_reset && (ctrl_val & MMU_CTRL_RESET) != MMU_CTRL_RESET) {
 		ctrl_val |= MMU_CTRL_RESET;
@@ -329,7 +330,7 @@ static struct samsung_sysmmu_domain *to_sysmmu_domain(struct iommu_domain *dom)
 
 static inline void pgtable_flush(void *vastart, void *vaend)
 {
-	/* Ohne gebundene SysMMU (KUnit) liest keine Hardware die Tabelle. */
+	/* Without a bound SysMMU (KUnit) no hardware reads the table. */
 	if (!sysmmu_dma_dev)
 		return;
 
@@ -367,7 +368,7 @@ static struct iommu_domain *samsung_sysmmu_domain_alloc_paging(struct device *de
 	spin_lock_init(&domain->sysmmu_list_lock);
 	INIT_LIST_HEAD(&domain->sysmmu_list);
 
-	/* Android: ops->pgsize_bitmap; die IOVA ist 32 Bit (sysmmu_iova_t) */
+	/* Android: ops->pgsize_bitmap; the IOVA is 32 bits (sysmmu_iova_t) */
 	domain->domain.pgsize_bitmap = SECT_SIZE | LPAGE_SIZE | SPAGE_SIZE;
 	domain->domain.geometry.aperture_start = 0;
 	domain->domain.geometry.aperture_end = DMA_BIT_MASK(32);
@@ -422,7 +423,7 @@ static inline void samsung_sysmmu_detach_drvdata(struct sysmmu_drvdata *data)
 	spin_unlock_irqrestore(&data->lock, flags);
 }
 
-/* Androids samsung_sysmmu_detach_dev(); der Kern dieses Baums ruft es nicht mehr */
+/* Android's samsung_sysmmu_detach_dev(); the core of this tree no longer calls it */
 static void samsung_sysmmu_detach_client(struct sysmmu_clientdata *client,
 					 struct device *dev)
 {
@@ -446,7 +447,7 @@ static void samsung_sysmmu_detach_client(struct sysmmu_clientdata *client,
 	dev_info(dev, "detached from pgtable %pap\n", &page_table);
 }
 
-/* Androids samsung_sysmmu_attach_dev() ohne dma-window und PASID */
+/* Android's samsung_sysmmu_attach_dev() without dma-window and PASID */
 static int samsung_sysmmu_attach_client(struct samsung_sysmmu_domain *domain,
 					struct sysmmu_clientdata *client,
 					struct device *dev)
@@ -456,7 +457,7 @@ static int samsung_sysmmu_attach_client(struct samsung_sysmmu_domain *domain,
 	phys_addr_t page_table;
 	int i;
 
-	/* Nach einem Interrupt ohne Kunden gesperrte Leitung wieder freigeben */
+	/* Unmask the line masked after an interrupt without client */
 	for (i = 0; i < (int)client->sysmmu_count; i++) {
 		drvdata = client->sysmmus[i];
 
@@ -486,7 +487,7 @@ static int samsung_sysmmu_attach_client(struct samsung_sysmmu_domain *domain,
 		} else if (drvdata->pgtable[0] != page_table) {
 			dev_err(dev, "%s is already attached to other domain\n",
 				dev_name(drvdata->dev));
-			/* Android lässt den Zähler hier erhöht stehen */
+			/* Android leaves the counter incremented here */
 			drvdata->attached_count[0]--;
 			spin_unlock(&drvdata->lock);
 			spin_unlock_irqrestore(&domain->sysmmu_list_lock, flags);
@@ -528,7 +529,7 @@ static int samsung_sysmmu_attach_dev(struct iommu_domain *dom,
 	if (client->domain == dom)
 		return 0;
 
-	/* Androids Kern ruft vor dem Anbinden detach_dev der alten Domäne */
+	/* Android's core calls detach_dev of the old domain before attaching */
 	if (client->domain)
 		samsung_sysmmu_detach_client(client, dev);
 
@@ -536,15 +537,15 @@ static int samsung_sysmmu_attach_dev(struct iommu_domain *dom,
 }
 
 /*
- * Identitätsdomäne: Die Hardware wird nicht angefasst. War nie eine
- * Übersetzungsdomäne angebunden, steht die SysMMU im Reset-Zustand
- * (Durchlass) und bleibt dort.
+ * Identity domain: the hardware is not touched. If a translation domain
+ * was never attached, the SysMMU is in its reset state (bypass) and
+ * stays there.
  *
- * Nach einer Übersetzungsdomäne läuft Androids Abschaltfolge. Sie stellt
- * keinen Durchlass her (mit Blockmodus steht der Verkehr, ohne Blockmodus
- * bleibt die Übersetzung mit geleertem TLB an); Durchlass gilt erst wieder
- * nach dem nächsten Aus/An der Energiedomäne. Android kennt diesen Übergang
- * nicht, der Kunde muss dabei ruhen.
+ * After a translation domain, Android's power-off sequence runs. It does
+ * not restore bypass (with block mode traffic stalls, without block mode
+ * translation stays on with a flushed TLB); bypass only applies again
+ * after the next off/on of the power domain. Android does not know this
+ * transition; the client must be idle during it.
  */
 static int samsung_sysmmu_identity_attach(struct iommu_domain *identity_domain,
 					  struct device *dev,
@@ -566,14 +567,14 @@ static int samsung_sysmmu_identity_attach(struct iommu_domain *identity_domain,
 }
 
 /*
- * Schnittstelle für Kunden (5e.3 Schritt 3). Android hängt den Handler über
- * iommu_register_device_fault_handler() an das Gerät und meldet mit
- * iommu_report_device_fault(); hier liegt er in den Kundendaten. Der Mutex
- * hält den Handler fest, solange der IRQ-Thread ihn ausführt.
+ * Interface for clients (5e.3 step 3). Android attaches the handler to the
+ * device via iommu_register_device_fault_handler() and reports with
+ * iommu_report_device_fault(); here it lives in the client data. The mutex
+ * pins the handler while the IRQ thread executes it.
  */
 static DEFINE_MUTEX(sysmmu_fault_lock);
 
-/* Kundendaten nur, wenn das Gerät an einer SysMMU dieses Treibers hängt */
+/* Client data only if the device hangs off a SysMMU of this driver */
 static struct sysmmu_clientdata *sysmmu_kundendaten(struct device *dev)
 {
 	if (!dev || !dev->iommu || !dev->iommu->iommu_dev ||
@@ -622,7 +623,7 @@ void samsung_iommu_unregister_fault_handler(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(samsung_iommu_unregister_fault_handler);
 
-/* -ENODEV: kein Kunde einer SysMMU; sonst SAMSUNG_IOMMU_DURCHLASS/_UEBERSETZUNG */
+/* -ENODEV: not a client of a SysMMU; else SAMSUNG_IOMMU_DURCHLASS/_UEBERSETZUNG */
 int samsung_iommu_client_mode(struct device *dev)
 {
 	struct sysmmu_clientdata *client = sysmmu_kundendaten(dev);
@@ -817,7 +818,7 @@ static int samsung_sysmmu_map(struct iommu_domain *dom, unsigned long l_iova,
 	return ret;
 }
 
-/* Der Kern dieses Baums kennt nur map_pages; Android: .map je Seite */
+/* The core of this tree only knows map_pages; Android: .map per page */
 static int samsung_sysmmu_map_pages(struct iommu_domain *dom, unsigned long iova,
 				    phys_addr_t paddr, size_t pgsize,
 				    size_t pgcount, int prot, gfp_t gfp,
@@ -1073,7 +1074,7 @@ static int samsung_sysmmu_of_xlate(struct device *dev,
 
 	client = dev_iommu_priv_get(dev);
 	if (client) {
-		/* Wiederholter Aufruf nach einem zurückgestellten Probe */
+		/* Repeated call after a deferred probe */
 		for (i = 0; i < client->sysmmu_count; i++)
 			if (client->sysmmus[i] == data)
 				return 0;
@@ -1152,7 +1153,7 @@ static int sysmmu_get_hw_info(struct sysmmu_drvdata *data)
 	return 0;
 }
 
-/* Aus Androids sysmmu_parse_tlb_property(): Einträge über der TLB-Anzahl verwerfen */
+/* From Android's sysmmu_parse_tlb_property(): drop entries beyond the TLB count */
 static void sysmmu_set_tlb_property(struct sysmmu_drvdata *drvdata,
 				    struct tlb_config *cfg, int cnt)
 {
@@ -1223,7 +1224,7 @@ static int sysmmu_parse_dt(struct device *sysmmu, struct sysmmu_drvdata *data)
 
 	data->no_s2pf = of_property_read_bool(sysmmu->of_node, "sysmmu,no-s2pf");
 
-	/* Kein Secure-IRQ, kein secure_base, keine panic-action (siehe Kopf) */
+	/* No secure IRQ, no secure_base, no panic-action (see header) */
 
 	data->hide_page_fault = of_property_read_bool(sysmmu->of_node,
 						      "sysmmu,hide-page-fault");
@@ -1238,7 +1239,7 @@ static int sysmmu_parse_dt(struct device *sysmmu, struct sysmmu_drvdata *data)
 	return ret;
 }
 
-/* debugfs „lesen“ (Schritt 1): genau ein Register je Befehl */
+/* debugfs "lesen" (step 1): exactly one register per command */
 
 struct sysmmu_reg {
 	const char *name;
@@ -1259,7 +1260,7 @@ static int sysmmu_lese_register(struct sysmmu_drvdata *data,
 	u32 val;
 	int ret;
 
-	/* Das Resume schaltet Domäne und Takt ein und schreibt ohne Kunden nichts */
+	/* The resume switches on domain and clock and writes nothing without clients */
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret) {
 		dev_err(dev, "Runtime-Resume gescheitert: %d\n", ret);
@@ -1313,7 +1314,7 @@ static ssize_t sysmmu_lesen_write(struct file *file, const char __user *ubuf,
 	return ret ? ret : len;
 }
 
-/* Zeigt nur gemerkte Werte, fasst die Hardware nicht an */
+/* Shows only remembered values, does not touch the hardware */
 static int sysmmu_lesen_show(struct seq_file *s, void *unused)
 {
 	struct sysmmu_drvdata *data = s->private;
@@ -1354,7 +1355,7 @@ static const struct file_operations sysmmu_lesen_fops = {
 	.release = single_release,
 };
 
-/* debugfs „status“: nur gemerkte Werte, kein Hardwarezugriff */
+/* debugfs "status": only remembered values, no hardware access */
 static int sysmmu_status_show(struct seq_file *s, void *unused)
 {
 	struct sysmmu_drvdata *data = s->private;
@@ -1456,8 +1457,8 @@ static int samsung_sysmmu_device_probe(struct platform_device *pdev)
 	data->irq = irq;
 
 	/*
-	 * Wie Android: Takt „gate“, darf fehlen. Android schaltet ihn nie; hier
-	 * hält er CMU_DPU wach, solange die SysMMU Runtime-aktiv ist (Schritt 1).
+	 * As on Android: clock "gate", may be missing. Android never switches it; here
+	 * it keeps CMU_DPU awake while the SysMMU is runtime-active (step 1).
 	 */
 	data->clk = devm_clk_get_optional(dev, "gate");
 	if (IS_ERR(data->clk))
@@ -1479,9 +1480,9 @@ static int samsung_sysmmu_device_probe(struct platform_device *pdev)
 		return ret;
 
 	/*
-	 * Android liest VERSION und CAPA1 ohne Runtime-PM-Referenz (die Domäne
-	 * ist dort beim Start an). Hier ausdrücklich mit Referenz; das Resume
-	 * schreibt nichts, weil keine Domäne angebunden ist.
+	 * Android reads VERSION and CAPA1 without a runtime PM reference (the domain
+	 * is on at boot there). Here explicitly with a reference; the resume
+	 * writes nothing because no domain is attached.
 	 */
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret)
@@ -1497,7 +1498,7 @@ static int samsung_sysmmu_device_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/* Android fordert den IRQ vor dem Lesen an; hier erst mit fertigen Daten */
+	/* Android requests the IRQ before reading; here only once the data is ready */
 	ret = devm_request_threaded_irq(dev, (unsigned int)irq, samsung_sysmmu_irq,
 					samsung_sysmmu_irq_thread,
 					IRQF_ONESHOT, dev_name(dev), data);
@@ -1559,28 +1560,29 @@ static int __maybe_unused samsung_sysmmu_runtime_suspend(struct device *sysmmu)
 	}
 	spin_unlock_irqrestore(&drvdata->lock, flags);
 
-	/* Nur im Port: Takt „gate“, siehe Probe */
+	/* Port only: clock "gate", see probe */
 	clk_disable_unprepare(drvdata->clk);
 
 	return 0;
 }
 
 /*
- * Diagnose (5e.3 Schritt 4), nur im Port: Im Resume – Energiedomäne und
- * Takt sind an – MMU_CTRL einmal lesen und mit dem Reset-Wert vergleichen.
- * Belegt ohne Schreibzugriff, dass die SysMMU nach jedem Einschalten der
- * Domäne im Durchlass steht, und dass die Kette Kunde → Gerätelink → Resume
- * läuft. Mit angebundener Übersetzungsdomäne ist „abweichend“ (0x25) nach
- * einem Suspend ohne Aus der Domäne der erwartete Wert, weil Androids
- * Abschaltfolge ohne Blockmodus das An-Bit stehen lässt. Gelesen wird vor
- * der Einschaltfolge; __sysmmu_enable() liest CTRL danach selbst.
+ * Diagnostics (5e.3 step 4), port only: in resume - power domain and
+ * clock are on - read MMU_CTRL once and compare it with the reset value.
+ * Shows without any write that the SysMMU is in bypass after every power-on
+ * of the domain, and that the chain client → device link → resume
+ * works. With a translation domain attached, "abweichend" (0x25) after
+ * a suspend without the domain going off is the expected value, because
+ * Android's power-off sequence without block mode leaves the enable bit set.
+ * The read happens before the power-on sequence; __sysmmu_enable() reads
+ * CTRL itself afterwards.
  *
- * Jeder andere Wert ist unerwartet (r292: 0 in den beiden Resumes beim
- * Start). Dann zusätzlich CTRL ein zweites Mal und MMU_VERSION lesen –
- * beides Register, die Android im selben Zustand auch liest: Liefert
- * VERSION 0x80200001, ist der Block erreichbar und getaktet, und der Wert
- * ist der Inhalt von CTRL; lesen alle drei 0, antwortet der Block nicht.
- * Rückgabe: true bei einem unerwarteten Wert.
+ * Any other value is unexpected (r292: 0 in the two resumes at
+ * boot). Then additionally read CTRL a second time and MMU_VERSION -
+ * both registers that Android also reads in the same state: if
+ * VERSION returns 0x80200001, the block is reachable and clocked, and the
+ * value is the content of CTRL; if all three read 0, the block does not answer.
+ * Returns true on an unexpected value.
  */
 static bool sysmmu_pruefe_ctrl(struct sysmmu_drvdata *drvdata)
 {
@@ -1618,7 +1620,7 @@ static int __maybe_unused samsung_sysmmu_runtime_resume(struct device *sysmmu)
 	bool abweichend, kunde;
 	int ret;
 
-	/* Nur im Port: Takt „gate“, siehe Probe */
+	/* Port only: clock "gate", see probe */
 	ret = clk_prepare_enable(drvdata->clk);
 	if (ret) {
 		dev_err(sysmmu, "Takt ließ sich nicht einschalten: %d\n", ret);
@@ -1689,7 +1691,7 @@ static struct platform_driver samsung_sysmmu_driver = {
 	.probe	= samsung_sysmmu_device_probe,
 };
 
-/* Androids samsung_sysmmu_init_global(), hier vor dem Anmelden des Treibers */
+/* Android's samsung_sysmmu_init_global(), here before registering the driver */
 static int __init samsung_sysmmu_init(void)
 {
 	int ret;

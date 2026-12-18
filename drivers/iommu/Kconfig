@@ -276,12 +276,12 @@ config SAMSUNG_IOMMU
 	depends on !CPU_BIG_ENDIAN
 	select IOMMU_API
 	help
-	  SysMMU v8 der Google-Tensor-SoCs (gs101), portiert aus Androids
-	  samsung-iommu: Hardware-Teil (An/Aus-Folgen, TLB-Eigenschaften,
-	  Seitentabellen, Fehler-Dump) wie Android, Anbindung an den
-	  IOMMU-Kern nach dem Muster von exynos-iommu. Solange kein Kunde
-	  eine Übersetzungsdomäne bekommt (Vorgabe samsung_iommu.durchlass=1),
-	  schreibt der Treiber kein Register.
+	  SysMMU v8 of the Google Tensor SoCs (gs101), ported from Android's
+	  samsung-iommu: hardware part (on/off sequences, TLB properties,
+	  page tables, fault dump) as on Android, integration with the
+	  IOMMU core following the pattern of exynos-iommu. As long as no
+	  client gets a translation domain (default samsung_iommu.durchlass=1),
+	  the driver writes no register.
 
 	  If unsure, say N here.
 
@@ -290,10 +290,10 @@ config SAMSUNG_IOMMU_KUNIT_TEST
 	depends on SAMSUNG_IOMMU=y && KUNIT=y
 	default KUNIT_ALL_TESTS
 	help
-	  Tests der Seitentabellen, der Schreibfolgen beim Ein- und
-	  Ausschalten und der TLB-Eigenschaften gegen ein Registermodell,
-	  ohne Hardware. Im Testbau laufen die Registerzugriffe des Treibers
-	  über das Modell.
+	  Tests of the page tables, the write sequences at power-on and
+	  power-off and the TLB properties against a register model,
+	  without hardware. In the test build the driver's register accesses
+	  go through the model.
 
 	  If unsure, say N here.
 

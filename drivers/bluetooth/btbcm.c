@@ -208,8 +208,8 @@ int btbcm_write_pcm_int_params(struct hci_dev *hdev,
 }
 EXPORT_SYMBOL_GPL(btbcm_write_pcm_int_params);
 
-/* BCM4389C1 (Pixel 6, lokal): ROM bestätigt Write/Launch RAM im Minidriver-
- * Modus nicht („Fast Download“) – siehe btbcm_patchram_mode().
+/* BCM4389C1 (Pixel 6, local): the ROM does not acknowledge Write/Launch RAM
+ * in minidriver mode ("fast download") - see btbcm_patchram_mode().
  */
 #define BCM4389C1_SUBVER	0x6209
 
@@ -257,8 +257,8 @@ static int btbcm_patchram_mode(struct hci_dev *hdev, const struct firmware *fw,
 
 		opcode = le16_to_cpu(cmd->opcode);
 
-		/* Fast Download: ohne Command Complete senden; der Aufrufer
-		 * wartet, bis alles hinaus ist (hci_bcm: bcm_wait_patch_sent).
+		/* Fast download: send without Command Complete; the caller
+		 * waits until everything is out (hci_bcm: bcm_wait_patch_sent).
 		 */
 		if (fast && (opcode == 0xfc4c || opcode == 0xfc4e)) {
 			err = __hci_cmd_send(hdev, opcode, cmd->plen, cmd_param);
@@ -711,8 +711,8 @@ int btbcm_initialize(struct hci_dev *hdev, bool *fw_load_done, bool use_autobaud
 
 		release_firmware(fw);
 
-		/* Abgebrochener Fast Download lässt den Chip im Minidriver
-		 * zurück – anders als beim normalen Patch kein Weiter mit ROM.
+		/* An aborted fast download leaves the chip in the minidriver -
+		 * unlike the normal patch, there is no continuing with ROM.
 		 */
 		if (err && fast) {
 			kfree(fw_name);

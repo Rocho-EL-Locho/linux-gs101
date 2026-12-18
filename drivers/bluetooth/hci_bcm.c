@@ -47,8 +47,8 @@
 
 #define BCM_AUTOSUSPEND_DELAY	5000 /* default autosleep delay */
 /*
- * Android hat zwei Stufen: der HAL gibt 0,8 bis 1,6 s nach dem letzten Senden
- * frei, nitrous wartet weitere 100 ms. Hier gibt es nur eine.
+ * Android has two stages: the HAL releases 0.8 to 1.6 s after the last
+ * transmission, nitrous waits another 100 ms. Here there is only one.
  */
 #define BCM4389_AUTOSUSPEND_DELAY	1000
 
@@ -62,8 +62,8 @@
  * @max_autobaud_speed: max baudrate supported by device in autobaud mode
  * @max_speed: max baudrate supported
  * @bdaddr_from_chosen: BD_ADDR from /chosen/config/bt_addr (Pixel bootloader)
- * @wie_android: "Bluetooth aus" schaltet den Chip ab, Schlafparameter und
- *	Zeitgrenze wie Androids nitrous und Bluetooth-HAL (lokal)
+ * @wie_android: "Bluetooth off" powers the chip down, sleep parameters and
+ *	timeout as in Android's nitrous and Bluetooth HAL (local)
  */
 struct bcm_device_data {
 	bool	no_early_set_baudrate;
@@ -119,8 +119,8 @@ struct bcm_device_data {
  * @use_autobaud_mode: start Bluetooth device in autobaud mode
  * @max_autobaud_speed: max baudrate supported by device in autobaud mode
  * @bdaddr_from_chosen: BD_ADDR from /chosen/config/bt_addr (Pixel bootloader)
- * @wie_android: siehe struct bcm_device_data
- * @eingeschaltet: Chip läuft seit bcm_open(), der erste Setup steht noch aus
+ * @wie_android: see struct bcm_device_data
+ * @eingeschaltet: chip running since bcm_open(), the first setup is still pending
  */
 struct bcm_device {
 	/* Must be the first member, hci_serdev.c expects this. */
@@ -162,7 +162,7 @@ struct bcm_device {
 	bool			use_autobaud_mode;
 	bool			bdaddr_from_chosen;
 	bool			wie_android;
-	bool			eingeschaltet;	/* von bcm_open, erster Setup steht aus */
+	bool			eingeschaltet;	/* from bcm_open, first setup pending */
 	u8			pcm_int_params[5];
 	u32			max_autobaud_speed;
 };
@@ -413,7 +413,7 @@ static int bcm_setup_sleep(struct hci_uart *hu)
 
 	sleep_params.host_wake_active = !bcm->dev->irq_active_low;
 	if (bcm->dev->wie_android) {
-		/* Satz des Bluetooth-HAL für die UART am AP (lpm_setup) */
+		/* Bluetooth HAL settings for the UART on the AP (lpm_setup) */
 		sleep_params.idle_host = 0x18;
 		sleep_params.idle_dev = 0x18;
 		sleep_params.pulsed_host_wake = 0;
@@ -560,9 +560,9 @@ static void bcm_irq_freigeben(struct bcm_device *bdev)
 }
 
 /*
- * "Bluetooth aus" wie nitrous_rfkill_set_power(): Weckleitung und Laufzeit-PM
- * abgeben, Dev-Wake und danach BT_REG_ON wegnehmen. Die Schnittstelle schließt
- * hci_uart_close() (HCI_QUIRK_NON_PERSISTENT_SETUP), damit ruhen auch ihre Takte.
+ * "Bluetooth off" like nitrous_rfkill_set_power(): release the wake line and
+ * runtime PM, deassert dev-wake and then BT_REG_ON. hci_uart_close() closes
+ * the port (HCI_QUIRK_NON_PERSISTENT_SETUP), so its clocks rest as well.
  */
 static int bcm_aus(struct hci_dev *hdev)
 {
@@ -601,7 +601,7 @@ static int bcm_ein(struct hci_uart *hu)
 		bcm->rx_skb = NULL;
 
 		hci_uart_set_flow_control(hu, true);
-		/* noch an, wenn der Kern das Ausschalten ausgelassen hat */
+		/* still on if the core skipped the power-off */
 		if (bdev->res_enabled)
 			err = bcm_gpio_set_power(bdev, false);
 		if (!err)
@@ -664,10 +664,10 @@ static int bcm_flush(struct hci_uart *hu)
 	return 0;
 }
 
-/* Pixel-Bootloader: /chosen/config/bt_addr = "00:11:22:33:44:55" (lokal).
- * Die Adresse setzt der Kern nach dem Setup (HCI_QUIRK_USE_BDADDR_PROPERTY);
- * ohne gültige Adresse bleibt der Controller unkonfiguriert statt mit der
- * Platzhalteradresse des Chips zu laufen.
+/* Pixel bootloader: /chosen/config/bt_addr = "00:11:22:33:44:55" (local).
+ * The core sets the address after setup (HCI_QUIRK_USE_BDADDR_PROPERTY);
+ * without a valid address the controller stays unconfigured instead of
+ * running with the chip's placeholder address.
  */
 static void bcm_get_chosen_bdaddr(struct hci_dev *hdev)
 {
@@ -698,10 +698,10 @@ static void bcm_get_chosen_bdaddr(struct hci_dev *hdev)
 	hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
 }
 
-/* Fast Download (btbcm, BCM4389C1): Write/Launch RAM liegen evtl. noch in der
- * Sendewarteschlange. Warten, solange es vorangeht, dann die Startzeit des
- * Patches (Android wartet ebenso); erst danach die Baudrate zurücksetzen.
- * Ohne ausstehende Daten (normaler Patch) sofort zurück.
+/* Fast download (btbcm, BCM4389C1): Write/Launch RAM may still be in the
+ * transmit queue. Wait as long as it makes progress, then the patch's start
+ * time (Android waits as well); only then reset the baud rate.
+ * Without pending data (normal patch) return immediately.
  */
 static int bcm_wait_patch_sent(struct hci_uart *hu)
 {
@@ -766,8 +766,8 @@ static int bcm_setup(struct hci_uart *hu)
 			return err;
 
 		/*
-		 * Die Umschaltung vor dem Firmware-Download macht sonst
-		 * hci_uart_setup(), dort ist der Chip aber noch aus.
+		 * Otherwise hci_uart_setup() does the switch before the
+		 * firmware download, but the chip is still off there.
 		 */
 		if (bcm->dev->oper_speed) {
 			err = bcm_set_baudrate(hu, bcm->dev->oper_speed);
@@ -1705,11 +1705,11 @@ static struct platform_driver bcm_driver = {
 };
 
 /*
- * Sprache (SCO) beim BCM4389 nicht über HCI, sondern über die PCM-Leitungen zum
- * Audio-DSP (AoC), wie Androids ESCO_DATA_PATH_PCM in esco_parameters.cc. Die
- * Firmware ist darauf eingestellt, HCI_Configure_Data_Path schickt Android nicht
- * (get_codec_config_data bleibt leer, wie bei hci_qca). Gewählt wird der Weg je
- * Verbindung mit der Socketoption BT_CODEC.
+ * On the BCM4389, voice (SCO) does not go over HCI but over the PCM lines to the
+ * audio DSP (AoC), like Android's ESCO_DATA_PATH_PCM in esco_parameters.cc. The
+ * firmware is set up for this, Android does not send HCI_Configure_Data_Path
+ * (get_codec_config_data stays empty, as in hci_qca). The path is selected per
+ * connection with the socket option BT_CODEC.
  */
 static int bcm_get_data_path_id(struct hci_dev *hdev, __u8 *data_path_id)
 {
@@ -1771,9 +1771,9 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
 	}
 
 	/*
-	 * BlueZ trennt beim Systemschlaf sonst alle Verbindungen. Unter Android
-	 * bleiben sie: Der Chip hält sie allein, HOST_WAKE weckt bei Daten, und
-	 * RTS hält sie im Schlaf zurück (samsung_tty).
+	 * Otherwise BlueZ drops all connections on system sleep. On Android they
+	 * stay: the chip holds them on its own, HOST_WAKE wakes on data, and RTS
+	 * holds them back during sleep (samsung_tty).
 	 */
 	if (bcmdev->wie_android)
 		set_bit(HCI_UART_NO_SUSPEND_NOTIFIER, &bcmdev->serdev_hu.flags);
@@ -1813,8 +1813,8 @@ static struct bcm_device_data cyw4373a0_device_data = {
 	.no_uart_clock_set = true,
 };
 
-/* Pixel 6 (lokal): Normalmodus beim Einschalten, Adresse vom Bootloader
- * (Fast Download entscheidet btbcm nach der Subversion, gewartet wird immer)
+/* Pixel 6 (local): normal mode at power-on, address from the bootloader
+ * (btbcm decides fast download by subversion, it always waits)
  */
 static struct bcm_device_data bcm4389_device_data = {
 	.drive_rts_on_open = true,

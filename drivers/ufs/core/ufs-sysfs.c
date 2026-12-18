@@ -1774,7 +1774,7 @@ static ssize_t wb_resize_status_show(struct device *dev,
 
 static DEVICE_ATTR_RO(wb_resize_status);
 
-#define UFS_ATTRIBUTE(_name, _uname)					\
+#define UFS_ATTRIBUTE_SHOW(_name, _uname)				\
 static ssize_t _name##_show(struct device *dev,				\
 	struct device_attribute *attr, char *buf)			\
 {									\
@@ -1815,10 +1815,48 @@ static ssize_t _name##_show(struct device *dev,				\
 out:									\
 	up(&hba->host_sem);						\
 	return ret;							\
-}									\
+}
+
+#define UFS_ATTRIBUTE(_name, _uname)					\
+UFS_ATTRIBUTE_SHOW(_name, _uname)					\
 static DEVICE_ATTR_RO(_name)
 
-UFS_ATTRIBUTE(boot_lun_enabled, _BOOT_LU_EN);
+/*
+ * bBootLunEn is writable on the Pixel 6 (gs101), like boot_lun_enabled of Google's ufs-pixel driver: Android's
+ * bootctrl (setActiveBootSlot) switches the boot LU together with the A/B slot in devinfo, otherwise the bootloader
+ * of the old boot LU keeps starting the old slot. 1 = boot LU A, 2 = boot LU B.
+ */
+UFS_ATTRIBUTE_SHOW(boot_lun_enabled, _BOOT_LU_EN)
+static ssize_t boot_lun_enabled_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	u32 value;
+	int ret;
+
+	if (kstrtou32(buf, 0, &value))
+		return -EINVAL;
+	if (value != 1 && value != 2)
+		return -EINVAL;
+
+	down(&hba->host_sem);
+	if (!ufshcd_is_user_access_allowed(hba)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = ufshcd_rpm_resume_and_get(hba);
+	if (ret)
+		goto out;
+	ret = ufshcd_query_attr_retry(hba, UPIU_QUERY_OPCODE_WRITE_ATTR,
+				      QUERY_ATTR_IDN_BOOT_LU_EN, 0, 0, &value);
+	ufshcd_rpm_put_sync(hba);
+out:
+	up(&hba->host_sem);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(boot_lun_enabled);
+
 UFS_ATTRIBUTE(current_power_mode, _POWER_MODE);
 UFS_ATTRIBUTE(active_icc_level, _ACTIVE_ICC_LVL);
 UFS_ATTRIBUTE(ooo_data_enabled, _OOO_DATA_EN);

@@ -1,26 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * KUnit für max77759_fg_model.c (wird dort eingebunden): CRC8,
- * GMSR-Dekodierung und -Prüfung, Zellwahl, Umrechnungen; Ladeweg und
- * Chip-Reset gegen eine Register-Attrappe (Bytefolge am Bus, Reihenfolge,
- * Abbruch bei falschem Zurücklesen); der selbsttätige Ablauf (Start,
- * Versionslogik, dSOCi, FilterCfg) und das Sichern von GMSR und CNHS gegen
- * ein EEPROM-Abbild.
+ * KUnit for max77759_fg_model.c (included there): CRC8, GMSR decoding
+ * and checking, cell selection, conversions; load path and chip reset
+ * against a register mock (byte sequence on the bus, order, abort on
+ * wrong read-back); the automatic flow (start, version logic, dSOCi,
+ * FilterCfg) and saving GMSR and CNHS against an EEPROM image.
  */
 
 #include <kunit/device.h>
 #include <kunit/test.h>
 
 /*
- * GMSR des Handys (Pack-EEPROM 0x42, Lishen, 2026-12-14): Felder aus dem
- * Abzug von fg-lesen.py --eeprom, CRC 0xCA wie dort gelesen.
+ * The phone's GMSR (pack EEPROM 0x42, Lishen, 2026-12-14): fields from the
+ * dump of fg-lesen.py --eeprom, CRC 0xCA as read there.
  */
 static const u8 m5_test_gmsr[M5_GMSR_LAENGE] = {
 	0x57, 0x07, 0x02, 0x10, 0x41, 0x08, 0xe2, 0xba, 0x26, 0x08, 0x00, 0x2d,
 	0x00, 0x14, 0x80, 0x07, 0x80, 0x06, 0x1c, 0x06, 0x00, 0x06, 0xca,
 };
 
-/* maxim,fg-params von maxim,lsn-a1-3k in der Reihenfolge des Gerätebaums */
+/* maxim,fg-params of maxim,lsn-a1-3k in device tree order */
 static const u16 m5_test_lsn[] = {
 	0xf060, 0x0839, 0x260E, 0x4217, 0x0090, 0x5f00, 0x0921, 0x08D6, 0x0C80,
 	0x0092, 0x0921, 0xA561, 0x2d00, 0x1400, 0x0780, 0x0680, 0x0760, 0x0c02,
@@ -40,7 +39,7 @@ static void m5_test_crc8(struct kunit *test)
 	static const u8 pruefwort[] = "123456789";
 	static const u8 null[4];
 
-	/* Polynom 0x07, Startwert 0xFF, MSB zuerst, kein Schluss-XOR */
+	/* Polynomial 0x07, initial value 0xFF, MSB first, no final XOR */
 	KUNIT_EXPECT_EQ(test, m5_crc8(pruefwort, 9), 0xfb);
 	KUNIT_EXPECT_EQ(test, m5_crc8(null, 0), 0xff);
 	KUNIT_EXPECT_EQ(test, m5_crc8(m5_test_gmsr, M5_GMSR_LAENGE - 1), 0xca);
@@ -144,7 +143,7 @@ static void m5_test_gmsr_einsetzen(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wert, 0x0826);
 	KUNIT_EXPECT_TRUE(test, m5_gmsr_param(&g, z, M5_P_QRTABLE30, &wert));
 	KUNIT_EXPECT_EQ(test, wert, 0x0680);
-	/* dQacc = FullCapNom >> 4 bei TaskPeriod 0x2D00 und dPacc 0x0C80 */
+	/* dQacc = FullCapNom >> 4 at TaskPeriod 0x2D00 and dPacc 0x0C80 */
 	KUNIT_EXPECT_TRUE(test, m5_gmsr_param(&g, z, M5_P_DQACC, &wert));
 	KUNIT_EXPECT_EQ(test, wert, 0x0082);
 
@@ -174,7 +173,7 @@ static void m5_test_zellwahl(struct kunit *test)
 		{ .batt_id = 10 }, { .batt_id = 100 },
 	};
 
-	/* maxim,batt-id-range-pct = <0>: genaue Übereinstimmung */
+	/* maxim,batt-id-range-pct = <0>: exact match */
 	KUNIT_EXPECT_EQ(test, m5_zelle_waehlen(oriole, 3, 0, 0), 0);
 	KUNIT_EXPECT_EQ(test, m5_zelle_waehlen(oriole, 3, 2, 0), 1);
 	KUNIT_EXPECT_EQ(test, m5_zelle_waehlen(oriole, 3, 3, 0), 2);
@@ -190,7 +189,7 @@ static void m5_test_zellwahl(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, m5_zelle_waehlen(kohm, 2, 12, 20), -ENOENT);
 	KUNIT_EXPECT_EQ(test, m5_zelle_waehlen(kohm, 2, 119, 20), 1);
 	KUNIT_EXPECT_EQ(test, m5_zelle_waehlen(kohm, 2, 120, 20), -ENOENT);
-	/* mit Bereich passt die ID 0 nie (0 < 0) */
+	/* with a range, ID 0 never matches (0 < 0) */
 	KUNIT_EXPECT_EQ(test, m5_zelle_waehlen(oriole, 3, 0, 20), -ENOENT);
 }
 
@@ -241,13 +240,13 @@ static void m5_test_umrechnung(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, m5_cap_lsb(0x2d00), 1);
 	KUNIT_EXPECT_EQ(test, m5_cap_lsb(0x1681), -EINVAL);
 
-	/* 5 mOhm: 1 mAh je Schritt bei 175 ms, 2 mAh bei 351 ms */
+	/* 5 mOhm: 1 mAh per step at 175 ms, 2 mAh at 351 ms */
 	KUNIT_EXPECT_EQ(test, m5_cap_uah(3000, 0x1680, 5000), 3000000);
 	KUNIT_EXPECT_EQ(test, m5_cap_uah(4524, 0x1680, 5000), 4524000);
 	KUNIT_EXPECT_EQ(test, m5_cap_uah(0x08d6, 0x2d00, 5000), 4524000);
 	KUNIT_EXPECT_EQ(test, m5_cap_uah(0x0921, 0x2d00, 5000), 4674000);
 	KUNIT_EXPECT_EQ(test, m5_cap_uah(0x0940, 0x2d00, 5000), 4736000);
-	/* GMSR des Handys */
+	/* the phone's GMSR */
 	KUNIT_EXPECT_EQ(test, m5_cap_uah(0x0841, 0x2d00, 5000), 4226000);
 	KUNIT_EXPECT_EQ(test, m5_cap_uah(0x0826, 0x2d00, 5000), 4172000);
 	KUNIT_EXPECT_EQ(test, m5_cap_uah(0x061c, 0x2d00, 5000), 3128000);
@@ -279,7 +278,7 @@ static void m5_test_urteil(struct kunit *test)
 			M5_URTEIL_LADEN_VERSION);
 	KUNIT_EXPECT_EQ(test, m5_urteil(true, 0x0080, 0x0780, 7),
 			M5_URTEIL_IN_ORDNUNG);
-	/* ohne Versionsangabe lädt Android immer */
+	/* without a version, Android always loads */
 	KUNIT_EXPECT_EQ(test, m5_urteil(true, 0x0080, 0x0780,
 					M5_VERSION_UNGUELTIG),
 			M5_URTEIL_LADEN_VERSION);
@@ -289,7 +288,7 @@ static void m5_test_urteil(struct kunit *test)
 
 /* ---- Register-Attrappe -------------------------------------------------- */
 
-/* maxim,fg-model von maxim,lsn-a1-3k (gleich der Stock-dtbo, Plan Schritt 0) */
+/* maxim,fg-model of maxim,lsn-a1-3k (same as the stock dtbo, plan step 0) */
 static const u16 m5_test_lsn_modell[M5_MODELL_WOERTER] = {
 	0xa500, 0xb750, 0xb840, 0xb9a0, 0xbbe0, 0xbcb0, 0xbe30, 0xbfb0,
 	0xc0e0, 0xc3f0, 0xc760, 0xca40, 0xcd20, 0xd160, 0xd500, 0xdc40,
@@ -305,7 +304,7 @@ static const u16 m5_test_lsn_modell[M5_MODELL_WOERTER] = {
 
 struct m5_test_eintrag {
 	u8 reg;
-	u8 bytes;	/* Nutzbytes der Übertragung */
+	u8 bytes;	/* payload bytes of the transfer */
 	u8 roh[4];	/* die ersten vier */
 };
 
@@ -314,12 +313,12 @@ struct m5_attrappe {
 	/* Verhalten */
 	int dnr_lesungen;		/* so oft meldet FStat noch DNR */
 	bool ldmdl_haengt;
-	int nom_verfaelschen;		/* so oft FullCapNom nach LdMdl verfälschen */
-	int kennlinie_verfaelschen;	/* so viele Blöcke falsch ablegen */
+	int nom_verfaelschen;		/* corrupt FullCapNom this often after LdMdl */
+	int kennlinie_verfaelschen;	/* store this many blocks wrongly */
 	/* Zustand */
 	int ldmdl_lesungen;
 	int resets;
-	int verboten;			/* Schreiben auf nicht erlaubte Register */
+	int verboten;			/* writes to disallowed registers */
 	int bloecke;
 	u8 block[1 + 2 * M5_MODELL_WOERTER];
 	int n;
@@ -349,7 +348,7 @@ static void m5_att_einschalten(struct m5_attrappe *a)
 	a->reg[M5_VFSOC] = M5_TEST_VFSOC;
 }
 
-/* Stand des Handys vor dem Laden (Plan, Nachtrag Schritt 1) */
+/* Phone state before loading (plan, addendum step 1) */
 static void m5_att_handy(struct m5_attrappe *a)
 {
 	m5_att_einschalten(a);
@@ -489,7 +488,7 @@ static const struct regmap_bus m5_att_bus = {
 	.val_format_endian_default = REGMAP_ENDIAN_NATIVE,
 };
 
-/* wie max77759_fg_regmap_cfg, ohne die Zugriffstabellen (siehe m5_att_schreibbar) */
+/* like max77759_fg_regmap_cfg, without the access tables (see m5_att_schreibbar) */
 static const struct regmap_config m5_att_cfg = {
 	.reg_bits = 8,
 	.val_bits = 16,
@@ -533,7 +532,7 @@ static void m5_test_arbeit_weg(void *data)
 	cancel_work_sync(&m->status_work);
 }
 
-/* name: je Aufbau in einem Test ein eigener Gerätename */
+/* name: a separate device name per setup within a test */
 static void m5_test_aufbauen_name(struct kunit *test, struct m5_test_aufbau *t,
 				  const char *name)
 {
@@ -599,7 +598,7 @@ struct m5_test_schreib {
 	u16 wert;
 };
 
-/* Einzelübertragung: Register, dann das Wort mit dem niederen Byte zuerst */
+/* Single transfer: register, then the word with the low byte first */
 static void m5_test_einzeln(struct kunit *test, const struct m5_attrappe *a,
 			    int i, u8 reg, u16 wert)
 {
@@ -612,7 +611,7 @@ static void m5_test_einzeln(struct kunit *test, const struct m5_attrappe *a,
 			    "Übertragung %d, Register 0x%02x", i, reg);
 }
 
-/* 0x62 und 0x63 in einer Übertragung */
+/* 0x62 and 0x63 in one transfer */
 static void m5_test_mlock(struct kunit *test, const struct m5_attrappe *a,
 			  int i, bool frei)
 {
@@ -644,7 +643,7 @@ static void m5_test_block(struct kunit *test, const struct m5_attrappe *a,
 	}
 }
 
-/* Folge nach Kennlinie und Sperren, mit den Lernwerten des Handys */
+/* Sequence after curve and locking, with the phone's learned values */
 static const struct m5_test_schreib m5_test_folge_gmsr[] = {
 	{ 0x05, 0x0000 },		/* RepCap = 0 */
 	{ 0x2a, 0x0839 },		/* RelaxCfg */
@@ -678,7 +677,7 @@ static const struct m5_test_schreib m5_test_folge_gmsr[] = {
 	{ 0x2e, 0x0400 },		/* CGain */
 	{ 0x02, 0x0780 },		/* Version 7 ins obere Byte von TAlrtTh */
 	{ 0xbb, 0x00b0 },		/* Config2 | LdMdl */
-	{ 0x00, 0x0080 },		/* POR löschen */
+	{ 0x00, 0x0080 },		/* clear POR */
 	{ 0x17, 0xbafe },		/* Cycles = CNHS * 2 */
 };
 
@@ -719,7 +718,7 @@ static void m5_test_laden_folge(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, m5_att_frei(a));
 	KUNIT_EXPECT_MEMEQ(test, &a->reg[M5_MODELL_START], m5_test_lsn_modell,
 			   sizeof(m5_test_lsn_modell));
-	/* IAvgEmpty steht im Gerätebaum, wird aber nicht geschrieben */
+	/* IAvgEmpty is in the device tree but is not written */
 	KUNIT_EXPECT_EQ(test, a->reg[0x36], 0);
 	KUNIT_EXPECT_TRUE(test, t.m->zustand_gueltig);
 	KUNIT_EXPECT_TRUE(test, t.m->gmsr_eingesetzt);
@@ -727,7 +726,7 @@ static void m5_test_laden_folge(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, max77759_fg_model_im_chip(t.m->map));
 }
 
-/* GMSR verworfen und CNHS leer: Startwerte des Gerätebaums, Cycles bleibt */
+/* GMSR discarded and CNHS empty: device tree start values, Cycles stays */
 static void m5_test_laden_ohne_gmsr(struct kunit *test)
 {
 	struct m5_test_aufbau t;
@@ -771,7 +770,7 @@ static void m5_test_laden_ohne_gmsr(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, a->verboten, 0);
 }
 
-/* Zurücklesen der Kennlinie falsch: drei Versuche, dann Abbruch */
+/* Curve read-back wrong: three attempts, then abort */
 static void m5_test_laden_ruecklesen(struct kunit *test)
 {
 	struct m5_test_aufbau t;
@@ -783,7 +782,7 @@ static void m5_test_laden_ruecklesen(struct kunit *test)
 	a->kennlinie_verfaelschen = 100;
 
 	KUNIT_EXPECT_EQ(test, m5_laden_kern(t.m, t.z, &t.e), -EIO);
-	/* dreimal entsperren + Block, dann sperren; kein Parameter */
+	/* unlock + block three times, then lock; no parameter */
 	KUNIT_ASSERT_EQ(test, a->n, 7);
 	for (i = 0; i < 3; i++) {
 		m5_test_mlock(test, a, 2 * i, true);
@@ -793,7 +792,7 @@ static void m5_test_laden_ruecklesen(struct kunit *test)
 	m5_test_mlock(test, a, 6, false);
 	KUNIT_EXPECT_EQ(test, a->bloecke, 3);
 	KUNIT_EXPECT_FALSE(test, m5_att_frei(a));
-	/* POR und alles andere unberührt */
+	/* POR and everything else untouched */
 	KUNIT_EXPECT_EQ(test, a->reg[M5_STATUS], 0x0082);
 	KUNIT_EXPECT_EQ(test, a->reg[M5_TALRTTH], 0x7f80);
 	KUNIT_EXPECT_EQ(test, a->reg[M5_REPCAP], 0x0700);
@@ -821,14 +820,14 @@ static void m5_test_laden_ldmdl(struct kunit *test)
 	struct m5_test_aufbau t;
 	struct m5_attrappe *a;
 
-	/* Übernahme läuft schon: Abbruch ohne einen Schreibzugriff */
+	/* Takeover already running: abort without a single write */
 	m5_test_aufbauen(test, &t);
 	a = t.a;
 	a->reg[M5_CONFIG2] |= M5_CONFIG2_LDMDL;
 	KUNIT_EXPECT_EQ(test, m5_laden_kern(t.m, t.z, &t.e), -EINVAL);
 	KUNIT_EXPECT_EQ(test, a->n, 0);
 
-	/* LdMdl bleibt stehen: Zeitüberschreitung, POR bleibt */
+	/* LdMdl stays set: timeout, POR stays */
 	m5_test_aufbauen_name(test, &t, "m5-attrappe-2");
 	a = t.a;
 	a->ldmdl_haengt = true;
@@ -857,7 +856,7 @@ static void m5_test_laden_plausibel(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t.m->load_retry, 0);
 	KUNIT_EXPECT_EQ(test, a->reg[M5_STATUS], 0x0080);
 
-	/* immer unplausibel: nach drei Durchläufen -ERANGE, POR bleibt */
+	/* always implausible: -ERANGE after three passes, POR stays */
 	m5_test_aufbauen_name(test, &t, "m5-attrappe-2");
 	a = t.a;
 	a->nom_verfaelschen = 100;
@@ -924,11 +923,11 @@ static void m5_test_sperre(struct kunit *test)
 			M5_SPERRE_GELADEN);
 	KUNIT_EXPECT_EQ(test, m5_laden_sperre(M5_URTEIL_LADEN_VERSION, 0x3c00,
 					      0x3c00, 0, false), M5_FREI);
-	/* laden_erzwingen übergeht alle Bedingungen */
+	/* laden_erzwingen skips all conditions */
 	KUNIT_EXPECT_EQ(test, m5_laden_sperre(M5_URTEIL_IN_ORDNUNG, 0x63fb,
 					      0x0100, 2000000, true), M5_FREI);
 
-	/* 5 mOhm: 312,5 µA je Schritt, Vorzeichen: positiv lädt */
+	/* 5 mOhm: 312.5 µA per step, sign: positive is charging */
 	KUNIT_EXPECT_EQ(test, m5_strom_ua(0x0100, 5000), 80000);
 	KUNIT_EXPECT_EQ(test, m5_strom_ua(0xff00, 5000), -80000);
 	KUNIT_EXPECT_EQ(test, m5_strom_ua(0x0100, 0), 0);
@@ -938,15 +937,15 @@ static void m5_test_sperre(struct kunit *test)
 
 static void m5_test_status_clr(struct kunit *test)
 {
-	/* Config des Modells 0x4217: nur SS bleibt stehen */
+	/* Config of model 0x4217: only SS stays latched */
 	KUNIT_EXPECT_EQ(test, max77759_fg_model_status_clr(0x2080, 0x4217),
 			0x2000);
 	KUNIT_EXPECT_EQ(test, max77759_fg_model_status_clr(0x4482, 0x4217),
 			0x0002);
-	/* POR, BST, BI, BR und die Stromalarme werden nie gelöscht */
+	/* POR, BST, BI, BR and the current alerts are never cleared */
 	KUNIT_EXPECT_EQ(test, max77759_fg_model_status_clr(0x884e, 0x4217),
 			0x884e);
-	/* VMN/VMX und TMN/TMX nur, wenn sie laut Config stehen bleiben */
+	/* VMN/VMX and TMN/TMX only if they stay latched according to Config */
 	KUNIT_EXPECT_EQ(test, max77759_fg_model_status_clr(0x3300, 0x4217),
 			0x3300);
 	KUNIT_EXPECT_EQ(test, max77759_fg_model_status_clr(0x3300, 0x1000),
@@ -964,7 +963,7 @@ static void m5_test_filtercfg(struct kunit *test)
 	const u16 norm = 0xc623, kalt = 0xc615;
 	u16 neu = 0;
 
-	/* noch nie geschrieben: immer, auch im Hysteresefenster */
+	/* never written: always, even inside the hysteresis window */
 	KUNIT_EXPECT_TRUE(test, m5_filtercfg_wahl(250, t, h, norm, kalt, 0, &neu));
 	KUNIT_EXPECT_EQ(test, neu, norm);
 	KUNIT_EXPECT_TRUE(test, m5_filtercfg_wahl(110, t, h, norm, kalt, 0, &neu));
@@ -973,8 +972,8 @@ static void m5_test_filtercfg(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, neu, kalt);
 
 	/*
-	 * warm -> kalt: Android wählt bis einschließlich 10,0 °C den
-	 * angepassten Wert, schreibt ihn aber erst unter 10,0 °C.
+	 * warm -> cold: Android selects the adjusted value up to and including
+	 * 10.0 °C, but only writes it below 10.0 °C.
 	 */
 	KUNIT_EXPECT_FALSE(test, m5_filtercfg_wahl(101, t, h, norm, kalt, norm,
 						   &neu));
@@ -987,7 +986,7 @@ static void m5_test_filtercfg(struct kunit *test)
 						  &neu));
 	KUNIT_EXPECT_EQ(test, neu, kalt);
 
-	/* kalt -> warm: zurück erst ab 13,0 °C */
+	/* cold -> warm: back only from 13.0 °C */
 	KUNIT_EXPECT_FALSE(test, m5_filtercfg_wahl(100, t, h, norm, kalt, kalt,
 						   &neu));
 	KUNIT_EXPECT_FALSE(test, m5_filtercfg_wahl(101, t, h, norm, kalt, kalt,
@@ -1006,7 +1005,7 @@ static void m5_test_gmsr_kodieren(struct kunit *test)
 	u8 roh[M5_GMSR_LAENGE];
 	struct m5_gmsr g;
 
-	/* der Abzug des Handys kommt Byte für Byte wieder heraus */
+	/* the phone's dump comes out again byte for byte */
 	m5_gmsr_dekodieren(m5_test_gmsr, &g);
 	g.crc = 0;
 	memset(roh, 0, sizeof(roh));
@@ -1014,7 +1013,7 @@ static void m5_test_gmsr_kodieren(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, roh, m5_test_gmsr, sizeof(roh));
 	KUNIT_EXPECT_EQ(test, g.crc, 0xca);
 
-	/* ein Feld anders: andere CRC, Androids Prüfung nimmt es an */
+	/* one field different: different CRC, Android's check accepts it */
 	g.cycles = 0xbb00;
 	m5_gmsr_kodieren(&g, roh);
 	KUNIT_EXPECT_EQ(test, roh[6], 0x00);
@@ -1041,7 +1040,7 @@ static void m5_test_cnhs(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, neu, 4);
 	KUNIT_EXPECT_FALSE(test, m5_cnhs_neu(1, 0, &neu));
 
-	/* Überlauf des Registers bei 655,35 Zyklen: Bit 15 */
+	/* Register overflow at 655.35 cycles: bit 15 */
 	KUNIT_EXPECT_TRUE(test, m5_cnhs_neu(0xffff, 0x7ffe, &neu));
 	KUNIT_EXPECT_EQ(test, neu, 0x7fff);
 	KUNIT_EXPECT_TRUE(test, m5_cnhs_neu(10, 0x7fff, &neu));
@@ -1053,7 +1052,7 @@ static void m5_test_cnhs(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, m5_cnhs_hundertstel(0x8006, &hundertstel));
 	KUNIT_EXPECT_EQ(test, hundertstel, 65512);
 
-	/* ganze Zyklen und die Grenze der GMSR-Sicherung */
+	/* whole cycles and the boundary of the GMSR save */
 	KUNIT_EXPECT_EQ(test, m5_zyklen_ganz(0xbb00, 0), 479);
 	KUNIT_EXPECT_EQ(test, m5_zyklen_ganz(49, 0), 0);
 	KUNIT_EXPECT_EQ(test, m5_zyklen_ganz(50, 0), 1);
@@ -1076,7 +1075,7 @@ static void m5_test_ee_fuellen(struct m5_test_aufbau *t)
 	t->m->eeprom = t->e;
 }
 
-/* Bytes des Abbilds außerhalb von GMSR und CNHS unverändert? */
+/* Image bytes outside GMSR and CNHS unchanged? */
 static void m5_test_ee_rest(struct kunit *test, const struct m5_attrappe *a)
 {
 	int i, fremd = 0;
@@ -1124,7 +1123,7 @@ static void m5_test_eeprom_grenzen(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t.m->ee_test_n, 0);
 	KUNIT_EXPECT_MEMEQ(test, t.a->ee, vorher, sizeof(vorher));
 
-	/* Seriennummer davor, das Byte zwischen GMSR und CNHS, History danach */
+	/* serial number before, the byte between GMSR and CNHS, history after */
 	KUNIT_EXPECT_FALSE(test, m5_eeprom_schreibbar(0x41, 24));
 	KUNIT_EXPECT_FALSE(test, m5_eeprom_schreibbar(0x42, 24));
 	KUNIT_EXPECT_FALSE(test, m5_eeprom_schreibbar(0x59, 2));
@@ -1132,7 +1131,7 @@ static void m5_test_eeprom_grenzen(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, m5_eeprom_schreibbar(0x5c, 2));
 }
 
-/* Modell in den Chip der Attrappe laden und den Lauf danach neu beginnen */
+/* Load the model into the mock's chip and restart the run afterwards */
 static void m5_test_modell_im_chip(struct kunit *test, struct m5_test_aufbau *t)
 {
 	KUNIT_ASSERT_EQ(test, m5_laden_kern(t->m, t->z, &t->e), 0);
@@ -1156,7 +1155,7 @@ static int m5_test_start(struct m5_test_aufbau *t)
 	return ret;
 }
 
-/* Start mit Modell im Chip: nichts laden, nur SALRT zurück auf "aus" */
+/* Start with model in the chip: load nothing, only SALRT back to "off" */
 static void m5_test_start_im_chip(struct kunit *test)
 {
 	struct m5_test_aufbau t;
@@ -1166,7 +1165,7 @@ static void m5_test_start_im_chip(struct kunit *test)
 	m5_test_aufbauen(test, &t);
 	a = t.a;
 	m5_test_modell_im_chip(test, &t);
-	a->reg[M5_SALRTTH] = 0x4543;	/* von Mainline bis r298: +-1 % */
+	a->reg[M5_SALRTTH] = 0x4543;	/* from mainline up to r298: +-1 % */
 	n = a->n;
 
 	KUNIT_ASSERT_EQ(test, m5_test_start(&t), 0);
@@ -1198,7 +1197,7 @@ static void m5_test_start_im_chip(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, a->reg[M5_CONFIG2] & M5_CONFIG2_DSOCEN,
 			M5_CONFIG2_DSOCEN);
 	KUNIT_EXPECT_EQ(test, a->reg[M5_CONFIG] & M5_CONFIG_AEN, M5_CONFIG_AEN);
-	/* ohne DSOCEN bzw. AEN gäbe es keine 1-%-Meldung: melden, nicht schreiben */
+	/* without DSOCEN or AEN there would be no 1 % report: report, do not write */
 	a->reg[M5_CONFIG2] = 0x0010;
 	KUNIT_EXPECT_EQ(test, m5_dsoci_einrichten(t.m), -ENXIO);
 	a->reg[M5_CONFIG2] = 0x0090;
@@ -1208,7 +1207,7 @@ static void m5_test_start_im_chip(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, a->verboten, 0);
 }
 
-/* falsche Version ohne POR: Chip-Reset 0x60 = 0x000F, dann laden */
+/* wrong version without POR: chip reset 0x60 = 0x000F, then load */
 static void m5_test_start_version(struct kunit *test)
 {
 	struct m5_test_aufbau t;
@@ -1218,11 +1217,11 @@ static void m5_test_start_version(struct kunit *test)
 	m5_test_aufbauen(test, &t);
 	a = t.a;
 	m5_test_modell_im_chip(test, &t);
-	a->reg[M5_TALRTTH] = 0x0680;	/* Version 6 statt 7 */
+	a->reg[M5_TALRTTH] = 0x0680;	/* version 6 instead of 7 */
 	n = a->n;
 
 	KUNIT_ASSERT_EQ(test, m5_test_start(&t), 0);
-	/* Zyklen stehen schon, also genau ein Schreibzugriff: der Reset */
+	/* cycles are already set, so exactly one write: the reset */
 	m5_test_einzeln(test, a, n, 0x60, 0x000f);
 	KUNIT_EXPECT_EQ(test, a->resets, 1);
 	KUNIT_EXPECT_GE(test, t.m->model_reload, M5_RELOAD_ANFRAGE);
@@ -1242,7 +1241,7 @@ static void m5_test_start_version(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t.m->por);
 	KUNIT_EXPECT_TRUE(test, t.m->gmsr_eingesetzt);
 	KUNIT_EXPECT_EQ(test, t.m->model_reload, M5_RELOAD_RUHE);
-	/* nach dem Laden wird beim nächsten dSOCi gesichert */
+	/* after loading, the next dSOCi saves */
 	KUNIT_EXPECT_EQ(test, t.m->model_next_update, 0xbafd);
 	KUNIT_EXPECT_EQ(test, a->chip_neu_modell, 1);
 	KUNIT_EXPECT_EQ(test, a->geaendert, 1);
@@ -1250,7 +1249,7 @@ static void m5_test_start_version(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, a->verboten, 0);
 }
 
-/* POR beim Start: laden ohne Reset; POR bei passender Version: Android lädt nicht */
+/* POR at start: load without reset; POR with matching version: Android does not load */
 static void m5_test_start_por(struct kunit *test)
 {
 	struct m5_test_aufbau t, u;
@@ -1265,7 +1264,7 @@ static void m5_test_start_por(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t.m->por);
 	KUNIT_EXPECT_EQ(test, t.m->model_reload, M5_RELOAD_ANFRAGE);
 	KUNIT_EXPECT_EQ(test, a->chip_neu_wartet, 1);
-	/* Android stellt die Zyklen schon vor dem Laden wieder her */
+	/* Android restores the cycles even before loading */
 	KUNIT_EXPECT_EQ(test, a->reg[M5_CYCLES], 0xbafe);
 
 	flush_delayed_work(&t.m->model_work);
@@ -1273,11 +1272,11 @@ static void m5_test_start_por(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, a->bloecke, 1);
 	KUNIT_EXPECT_TRUE(test, max77759_fg_model_im_chip(t.m->map));
 	KUNIT_EXPECT_TRUE(test, t.m->model_ok);
-	KUNIT_EXPECT_EQ(test, a->reg[0x38], 0x0757);	/* RCOMP0 aus der GMSR */
+	KUNIT_EXPECT_EQ(test, a->reg[0x38], 0x0757);	/* RCOMP0 from the GMSR */
 	KUNIT_EXPECT_EQ(test, t.m->cycle_count, 479);
 	KUNIT_EXPECT_EQ(test, a->chip_neu_modell, 1);
 
-	/* der Haken aus PRESENT bzw. dem IRQ setzt bei POR das Neuladen an */
+	/* the hook from PRESENT or the IRQ schedules the reload on POR */
 	a->reg[M5_STATUS] |= M5_STATUS_POR;
 	a->reg[M5_TALRTTH] = 0x7f80;
 	max77759_fg_model_status(t.m, a->reg[M5_STATUS], false);
@@ -1286,7 +1285,7 @@ static void m5_test_start_por(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, a->bloecke, 2);
 	KUNIT_EXPECT_EQ(test, a->reg[M5_STATUS] & M5_STATUS_POR, 0);
 	KUNIT_EXPECT_TRUE(test, t.m->model_ok);
-	/* zweites Laden: der zuletzt gelesene Zustand, nicht wieder die GMSR */
+	/* second load: the state last read, not the GMSR again */
 	KUNIT_EXPECT_FALSE(test, t.m->gmsr_eingesetzt);
 	KUNIT_EXPECT_EQ(test, a->reg[0x38], 0x0757);
 
@@ -1300,7 +1299,7 @@ static void m5_test_start_por(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, u.a->resets, 0);
 	KUNIT_EXPECT_EQ(test, u.a->chip_neu_wartet, 1);
 
-	/* Stufe 1 und Akku-ID 0 laden nie selbst */
+	/* level 1 and battery ID 0 never load by themselves */
 	m5_test_aufbauen_name(test, &u, "m5-attrappe-3");
 	m5_test_ee_fuellen(&u);
 	KUNIT_ASSERT_EQ(test, m5_test_start(&u), 0);
@@ -1336,7 +1335,7 @@ static void m5_test_sichern(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, t.m->model_next_update, 0xbb00);
 	n = a->n;
 
-	/* Schalter 1 (nur von Hand): dSOCi schreibt nichts, zählt aber */
+	/* switch 1 (manual only): dSOCi writes nothing, but counts */
 	a->speichern = MAX77759_FG_SPEICHERN_HAND;
 	a->reg[M5_CYCLES] = 0xbb00;
 	a->reg[0x38] = 0x0755;		/* RCOMP0 weitergelernt */
@@ -1346,7 +1345,7 @@ static void m5_test_sichern(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t.m->model_next_update, 0xbb00);
 	KUNIT_EXPECT_EQ(test, t.m->eeprom_cycle, M5_TEST_CNHS);
 
-	/* Schalter 2: beim nächsten dSOCi nachgeholt, beide Zellen */
+	/* switch 2: done on the next dSOCi, both cells */
 	a->speichern = MAX77759_FG_SPEICHERN_SELBST;
 	m5_test_dsoci(&t);
 	KUNIT_EXPECT_EQ(test, t.m->ee_test_n, 2);
@@ -1371,7 +1370,7 @@ static void m5_test_sichern(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t.m->sicher.cnhs_alt, M5_TEST_CNHS);
 	m5_test_ee_rest(test, a);
 
-	/* unter der Grenze: CNHS nur alle zwei Registerschritte, GMSR nicht */
+	/* below the boundary: CNHS only every two register steps, GMSR not */
 	a->reg[M5_CYCLES] = 0xbb01;
 	m5_test_dsoci(&t);
 	KUNIT_EXPECT_EQ(test, t.m->ee_test_n, 2);
@@ -1381,11 +1380,11 @@ static void m5_test_sichern(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_unaligned_le16(a->ee + M5_EE_CNHS_ADR), 0x5d81);
 	KUNIT_EXPECT_EQ(test, t.m->sicher.gmsr_n, 1);
 
-	/* solange POR steht, wird nichts gesichert (Register zurückgesetzt) */
+	/* while POR is set, nothing is saved (register reset) */
 	a->reg[M5_STATUS] |= M5_STATUS_POR;
 	a->reg[M5_CYCLES] = 0xbb80;
 	mutex_lock(&t.m->lock);
-	t.m->model_reload = M5_RELOAD_AUS;	/* hier nicht neu laden */
+	t.m->model_reload = M5_RELOAD_AUS;	/* do not reload here */
 	mutex_unlock(&t.m->lock);
 	m5_test_dsoci(&t);
 	KUNIT_EXPECT_TRUE(test, t.m->por);
@@ -1402,7 +1401,7 @@ static void m5_test_sichern(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t.m->model_next_update, 0xbb40);
 	a->reg[0x39] = 0x1002;
 
-	/* von Hand: Schalter 0 sperrt, ab 1 sofort und ohne Grenze */
+	/* manually: switch 0 blocks, from 1 immediately and without boundary */
 	a->speichern = MAX77759_FG_SPEICHERN_NIE;
 	KUNIT_EXPECT_EQ(test, m5_speichern_hand(t.m), -EPERM);
 	a->speichern = MAX77759_FG_SPEICHERN_HAND;
@@ -1415,17 +1414,17 @@ static void m5_test_sichern(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t.m->model_next_update, 0xbbc0);
 	m5_test_ee_rest(test, a);
 
-	/* kein Schreibzugriff auf den Messchip beim Sichern */
+	/* no write to the gauge while saving */
 	KUNIT_EXPECT_EQ(test, a->n, n);
 	KUNIT_EXPECT_EQ(test, a->verboten, 0);
 
-	/* ohne Modell im Chip sichert auch die Hand nicht */
+	/* without a model in the chip, manual saving does not save either */
 	a->reg[M5_STATUS] |= M5_STATUS_POR;
 	KUNIT_EXPECT_EQ(test, m5_speichern_hand(t.m), -EBUSY);
 	KUNIT_EXPECT_EQ(test, t.m->sicher.gmsr_n, 2);
 }
 
-/* FilterCfg über den Haken: nur im selbsttätigen Betrieb und ohne POR */
+/* FilterCfg via the hook: only in automatic mode and without POR */
 static void m5_test_temp(struct kunit *test)
 {
 	struct m5_test_aufbau t;
@@ -1442,7 +1441,7 @@ static void m5_test_temp(struct kunit *test)
 	t.m->filtercfg_angepasst = 0xc615;
 
 	n = a->n;
-	max77759_fg_model_temp(t.m, 50);	/* vor dem Start: nichts */
+	max77759_fg_model_temp(t.m, 50);	/* before the start: nothing */
 	KUNIT_EXPECT_EQ(test, a->n, n);
 
 	KUNIT_ASSERT_EQ(test, m5_test_start(&t), 0);

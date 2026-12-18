@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Mehrstufiges Laden wie Android (Pixel 6, lokal).
+ * Multi-step charging as on Android (Pixel 6, local).
  *
- * Nachbau von Googles msc_logic()/msc_logic_irdrop() (google_battery.c) und der
- * Tabellenfunktionen aus google_bms.c, kernel/google-modules/bms, Zweig
+ * Reimplementation of Google's msc_logic()/msc_logic_irdrop() (google_battery.c)
+ * and the table functions from google_bms.c, kernel/google-modules/bms, branch
  * android-gs-raviole-6.1-android16, GPL-2.0, Copyright 2018-2022 Google LLC.
  *
- * Der Akku wird in Spannungsstufen geladen (Pixel 6: 4,20/4,30/4,45 V). Je Stufe
- * und Akkutemperatur gilt ein Höchststrom. Sinkt der Strom am Ende einer Stufe
- * unter den der nächsten, geht es dort weiter. Damit der Akku trotz Spannungs-
- * abfall bis zur Stufenspannung voll Strom bekommt, hebt der Regler die
- * Chipspannung in 10-mV-Schritten bis 2,5 % darüber an, nie in der letzten Stufe.
+ * The battery is charged in voltage steps (Pixel 6: 4.20/4.30/4.45 V). Per step
+ * and battery temperature a maximum current applies. If the current at the end
+ * of a step drops below that of the next step, charging continues there. So
+ * that the battery gets full current up to the step voltage despite the voltage
+ * drop, the regulator raises the chip voltage in 10 mV steps up to 2.5 % above
+ * it, never in the last step.
  *
- * Weggelassen: Direktladen (PPS, pca9468), adaptives Laden über Nacht, Statistik.
+ * Omitted: direct charging (PPS, pca9468), adaptive overnight charging, statistics.
  */
 
 #include <linux/kernel.h>
@@ -88,7 +89,7 @@ int max77759_msc_profil_lesen(struct device *dev, struct max77759_msc_profil *p)
 	if (p->fv_schritt <= 0)
 		return -EINVAL;
 
-	/* Prozent der Nennkapazität -> µA, gerundet wie gbms_init_chg_table() */
+	/* Percent of nominal capacity -> µA, rounded like gbms_init_chg_table() */
 	for (i = 0; i < p->temp_n - 1; i++)
 		for (j = 0; j < p->volt_n; j++)
 			p->cc[i][j] = DIV_ROUND_CLOSEST(cc[i * p->volt_n + j] * kapazitaet * 10,
@@ -96,7 +97,7 @@ int max77759_msc_profil_lesen(struct device *dev, struct max77759_msc_profil *p)
 	for (j = 0; j < p->volt_n; j++)
 		p->volt[j] = p->volt[j] / p->fv_schritt * p->fv_schritt;
 
-	/* Alterung: Abzug von der Endspannung je nach Ladezyklen */
+	/* Aging: deduction from the float voltage depending on charge cycles */
 	n = msc_liste(dev, "google,aafv-ref-cycles", p->aafv_zyklen, MSC_AAFV_MAX);
 	if (n > 0 && msc_liste(dev, "google,aafv-ref-offset", p->aafv_mv, MSC_AAFV_MAX) == n)
 		p->aafv_n = n;
@@ -158,7 +159,7 @@ static int msc_volt_idx(const struct max77759_msc_profil *p, int vbatt, int ti)
 	return vi;
 }
 
-/* letzte Stufe, in der bei dieser Temperatur noch Strom fließt */
+/* last step in which current still flows at this temperature */
 static int msc_letzte_idx(const struct max77759_msc_profil *p, int ti)
 {
 	int vi = p->volt_n - 1;
@@ -176,9 +177,9 @@ static int msc_fv_runden(const struct max77759_msc_profil *p, int vstufe, int fv
 }
 
 /*
- * msc_logic_irdrop(). Androids vchrg ist beim MAX77759 die Akkuspannung aus dem
- * Messchip, in mV abgeschnitten: nie größer als vbatt, also gleicht „FAST“ nichts
- * aus; angehoben wird nur im Auslauf (RAISE).
+ * msc_logic_irdrop(). On the MAX77759 Android's vchrg is the battery voltage
+ * from the gauge, truncated to mV: never larger than vbatt, so "FAST"
+ * compensates nothing; it is only raised in the taper phase (RAISE).
  */
 static enum max77759_msc_zustand msc_irdrop(struct max77759_msc *m, int vbatt, int ibatt,
 					    int ti, enum max77759_msc_art art,
@@ -256,7 +257,7 @@ void max77759_msc_schritt(struct max77759_msc *m, int temp, int vbatt_uv,
 	int vi = m->vbatt_idx, fv = m->fv_uv, ti;
 	enum max77759_msc_zustand z;
 
-	/* msc_logic_soft_jeita(): außerhalb der Tabelle nicht laden */
+	/* msc_logic_soft_jeita(): do not charge outside the table */
 	if (temp < (int)p->temp[0] || temp >= (int)p->temp[p->temp_n - 1]) {
 		max77759_msc_neu(m, m->aafv_uv);
 		m->zustand = MSC_JEITA;
@@ -302,13 +303,13 @@ void max77759_msc_schritt(struct max77759_msc *m, int temp, int vbatt_uv,
 		}
 	}
 
-	/* neue Spannung nur bei neuer Stufe oder Temperatur */
+	/* new voltage only on a new step or temperature */
 	if (vi != m->vbatt_idx || ti != m->temp_idx) {
 		vi = msc_volt_idx(p, vbatt_uv, ti);
 		fv = p->volt[vi];
 		m->wechsel_zahl = 0;
 		m->ov_zahl = 0;
-		/* aafv_update_float_voltage(): nur die letzte Stufe, nie unter die vorletzte */
+		/* aafv_update_float_voltage(): last step only, never below the one before */
 		if (vi == p->volt_n - 1 && p->cc[ti][vi] && m->aafv_uv > 0) {
 			const int alt = fv - m->aafv_uv;
 

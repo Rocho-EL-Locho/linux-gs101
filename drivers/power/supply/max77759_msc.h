@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Mehrstufiges Laden wie Android (Pixel 6, lokal): Googles google_battery.c
- * (msc_logic, msc_logic_irdrop) und google_bms.c aus kernel/google-modules/bms,
- * Zweig android-gs-raviole-6.1-android16. Reine Rechenlogik ohne Hardware.
+ * Multi-step charging as on Android (Pixel 6, local): Google's google_battery.c
+ * (msc_logic, msc_logic_irdrop) and google_bms.c from kernel/google-modules/bms,
+ * branch android-gs-raviole-6.1-android16. Pure calculation without hardware.
  */
 #ifndef MAX77759_MSC_H
 #define MAX77759_MSC_H
@@ -15,7 +15,7 @@
 
 struct device;
 
-/* Ladetabelle aus dem Gerätebaum (Namen und Werte wie Androids google,battery) */
+/* Charge table from the device tree (names and values as in Android's google,battery) */
 struct max77759_msc_profil {
 	int temp_n, volt_n, aafv_n;
 	u32 temp[MSC_TEMP_MAX];				/* Zehntelgrad */
@@ -54,7 +54,7 @@ enum max77759_msc_zustand {
 	MSC_JEITA,
 };
 
-/* Ladeart des Chips, gruppiert wie Androids max77759_get_charge_type() */
+/* Charge type of the chip, grouped like Android's max77759_get_charge_type() */
 enum max77759_msc_art {
 	MSC_ART_KEINE,			/* aus, fertig, Fehler */
 	MSC_ART_VORLADEN,
@@ -67,12 +67,12 @@ struct max77759_msc {
 	/* Zustand eines Ladevorgangs; -1 = noch keiner */
 	int temp_idx, vbatt_idx, fv_uv;
 	int cv_zahl, ov_zahl, wechsel_zahl;
-	int aafv_uv;			/* Abzug von der letzten Stufe */
+	int aafv_uv;			/* deduction from the last step */
 	enum max77759_msc_zustand zustand;
 	/* Ergebnis */
-	int cc_ua;			/* 0 = nicht laden */
-	int warte_ms;			/* nächster Schritt */
-	bool letzte;			/* letzte Stufe: hier ist „voll“ möglich */
+	int cc_ua;			/* 0 = do not charge */
+	int warte_ms;			/* next step */
+	bool letzte;			/* last step: "full" is possible here */
 };
 
 int max77759_msc_profil_lesen(struct device *dev, struct max77759_msc_profil *p);

@@ -464,25 +464,25 @@ config BATTERY_MAX77759_FG_MODEL
 	depends on BATTERY_MAX17042 && OF && NVMEM
 	select CRC8
 	help
-	  Akkumodell des MAX77759-Messchips (Maxim "M5") nach Googles
-	  max_m5.c: Modelldaten je Zelle aus dem Gerätebaum
-	  (maxim,fg-data), Zellerkennung und gesicherte Lernwerte aus dem
-	  Pack-EEPROM, Vergleich mit dem Chip in debugfs (max77759-fg).
-	  Stand Schritt 3: Laden des Modells und Chip-Reset nur von Hand
-	  über debugfs (laden, zuruecksetzen); das EEPROM wird nicht
-	  beschrieben.
+	  Battery model of the MAX77759 gauge (Maxim "M5") following Google's
+	  max_m5.c: model data per cell from the device tree
+	  (maxim,fg-data), cell detection and saved learned values from the
+	  pack EEPROM, comparison with the chip in debugfs (max77759-fg).
+	  State of step 3: loading the model and chip reset only manually
+	  via debugfs (laden, zuruecksetzen); the EEPROM is not
+	  written.
 
 config BATTERY_MAX77759_FG_MODEL_KUNIT_TEST
 	bool "KUnit für das MAX77759-Akkumodell" if !KUNIT_ALL_TESTS
 	depends on BATTERY_MAX77759_FG_MODEL && KUNIT=y
 	default KUNIT_ALL_TESTS
 	help
-	  KUnit-Tests für das MAX77759-Akkumodell: CRC8 gegen die GMSR des
-	  Handys, GMSR-Dekodierung und Androids Plausibilitätsprüfung,
-	  Zellwahl nach Akku-ID, Zuordnung der Parameter zu den Registern
-	  und die Umrechnungen (Kapazität, Zyklen, Modellversion); Ladeweg
-	  und Chip-Reset gegen eine Register-Attrappe.
-	  Nur für Entwicklerbauten.
+	  KUnit tests for the MAX77759 battery model: CRC8 against the
+	  phone's GMSR, GMSR decoding and Android's plausibility check,
+	  cell selection by battery ID, mapping of the parameters to the
+	  registers and the conversions (capacity, cycles, model version);
+	  load path and chip reset against a register mock.
+	  Only for developer builds.
 
 config BATTERY_MAX1720X
 	tristate "Maxim MAX17201/MAX17205 Fuel Gauge"

@@ -37,9 +37,10 @@
 #define PSY_WORK_RETRY_DELAY_MS			10
 
 /*
- * Laden wie Android (Pixel 6, lokal): mehrstufig nach der Tabelle des Stock-
- * Gerätebaums, Höchststrom nach Akkutemperatur, Endspannung nach Alter. Nur mit
- * "google,chg-temp-limits" im Gerätebaum; sonst wie upstream fest 4,30 V/2,27 A.
+ * Charging as on Android (Pixel 6, local): multi-step per the table of the
+ * stock device tree, maximum current by battery temperature, float voltage by
+ * age. Only with "google,chg-temp-limits" in the device tree; otherwise fixed
+ * 4.30 V/2.27 A as upstream.
  */
 static bool msc = true;
 module_param(msc, bool, 0444);
@@ -111,16 +112,16 @@ struct max77759_charger {
 	struct mutex lock; /* protects the state below */
 	enum max77759_chgr_mode mode;
 
-	/* Laden wie Android; alles unter msc_lock */
+	/* Charging as on Android; everything under msc_lock */
 	bool msc_an;
 	struct mutex msc_lock;
 	struct max77759_msc msc;
 	struct delayed_work msc_work;
 	struct alarm msc_alarm;
 	struct power_supply *fg;	/* Messchip: Temperatur, Spannung, Strom */
-	struct power_supply *usb_psy;	/* BC1.2-Netzteil „usb“ (maxim_bc12.c) */
-	int eingang_ua;			/* Eingangsgrenze, 0 = kein Netzteil */
-	bool neu;			/* erster Schritt nach dem Anstecken */
+	struct power_supply *usb_psy;	/* BC1.2 supply "usb" (maxim_bc12.c) */
+	int eingang_ua;			/* input limit, 0 = no supply */
+	bool neu;			/* first step after plugging in */
 	bool voll;			/* fertig geladen, Akku ruht */
 	int voll_soc;
 	int fehler;
@@ -145,7 +146,7 @@ static int charger_input_valid(struct max77759_charger *chg)
 	if (ret)
 		return ret;
 
-	/* CHG_OK fehlt auch, wenn der Akku nur ruht (voll, zu warm) */
+	/* CHG_OK is also missing when the battery only rests (full, too warm) */
 	if (chg->msc_an)
 		return !!(val & MAX77759_CHGR_REG_CHG_INT_CHGIN);
 
@@ -178,7 +179,7 @@ static int get_status(struct max77759_charger *chg)
 	u32 val;
 	int ret;
 
-	/* Netzteil versorgt das Gerät, der Akku ruht: voll oder Temperatur */
+	/* The supply powers the device, the battery rests: full or temperature */
 	if (READ_ONCE(chg->mode) == MAX77759_CHGR_MODE_BUCK_ON)
 		return READ_ONCE(chg->voll) ? POWER_SUPPLY_STATUS_FULL :
 					      POWER_SUPPLY_STATUS_NOT_CHARGING;
@@ -501,9 +502,9 @@ static int __charger_set_mode(struct max77759_charger *chg,
 }
 
 /*
- * Betriebsart fürs Laden. Solange der Chip 5 V nach außen gibt, hat der Regler
- * "chgin-otg" das Sagen: Das Ende des Ladens (Rollentausch) kommt als eigene
- * Arbeit hinterher und darf die 5 V nicht wieder abschalten.
+ * Operating mode for charging. As long as the chip outputs 5 V, the regulator
+ * "chgin-otg" is in charge: the end of charging (role swap) comes afterwards
+ * as separate work and must not switch the 5 V off again.
  */
 static int charger_set_mode(struct max77759_charger *chg,
 			    enum max77759_chgr_mode mode)
@@ -531,7 +532,7 @@ static int enable_chgin_otg(struct regulator_dev *rdev)
 	if (ret)
 		return ret;
 
-	/* aus dem Laden heraus geht es nur über Modus 0 (gs101_to_standby()) */
+	/* leaving charging is only possible via mode 0 (gs101_to_standby()) */
 	if (chg->mode != MAX77759_CHGR_MODE_OTG_BOOST_ON) {
 		ret = __charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
 		if (ret)
@@ -583,7 +584,7 @@ static irqreturn_t irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-/* „fertig“ gleich auswerten, alles andere sieht der nächste Schritt */
+/* evaluate "done" right away, the next step sees everything else */
 static irqreturn_t done_irq_handler(int irq, void *data)
 {
 	struct max77759_charger *chg = data;
@@ -667,7 +668,7 @@ static int max77759_charger_init(struct max77759_charger *chg)
 		fast_chg_curr = info->constant_charge_current_max_ua;
 	}
 
-	/* vorsichtig anfangen, bis der erste Schritt die Tabelle angewendet hat */
+	/* start cautiously until the first step has applied the table */
 	if (chg->msc_an) {
 		fv = chg->msc.p.volt[0] / 1000;
 		fast_chg_curr = 500000;
@@ -687,9 +688,9 @@ static int max77759_charger_init(struct max77759_charger *chg)
 
 	if (chg->msc_an) {
 		/*
-		 * Wie Android: kein Sicherheits-Zeitgeber (an schwachen Netzteilen
-		 * bricht er das Laden nach Stunden ab) und keine THM2-Überwachung
-		 * (b/193355117, der Anschluss ist beim Pixel 6 nicht belegt).
+		 * As on Android: no safety timer (on weak supplies it aborts
+		 * charging after hours) and no THM2 monitoring (b/193355117,
+		 * the pin is not connected on the Pixel 6).
 		 */
 		ret = regmap_update_bits(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_01,
 					 MAX77759_CHGR_REG_CHG_CNFG_01_FCHGTIME, 0);
@@ -729,7 +730,7 @@ static int msc_fg(struct max77759_charger *chg, enum power_supply_property p, in
 	return ret;
 }
 
-/* alle Messwerte eines Schritts; ohne sie wird nicht geladen */
+/* all measurements of a step; without them there is no charging */
 static int msc_messen(struct max77759_charger *chg)
 {
 	int ret;
@@ -773,7 +774,7 @@ static enum max77759_msc_art msc_art(u32 dtls)
 	}
 }
 
-/* cc_ua = 0: Akku ruht, das Netzteil versorgt weiter das Gerät (Modus 4) */
+/* cc_ua = 0: battery rests, the supply keeps powering the device (mode 4) */
 static int msc_setzen(struct max77759_charger *chg, int fv_uv, int cc_ua)
 {
 	const int fv_mv = min(fv_uv, (int)chg->msc.p.volt[chg->msc.p.volt_n - 1]) / 1000;
@@ -797,7 +798,7 @@ static int msc_setzen(struct max77759_charger *chg, int fv_uv, int cc_ua)
 		chg->cc_ua = cc_ua;
 		geaendert = true;
 	}
-	/* max77759_enable_sw_recharge(): aus „fertig“ führt nur Modus 0 heraus */
+	/* max77759_enable_sw_recharge(): only mode 0 leads out of "done" */
 	if (geaendert && chg->dtls == MAX77759_CHGR_CHG_DTLS_DONE &&
 	    chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON) {
 		ret = charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
@@ -839,8 +840,8 @@ static void msc_work_item(struct work_struct *work)
 		int abzug = 0;
 
 		/*
-		 * Zyklen liefert das Akkumodell erst nach seinem Start (Messchip
-		 * als Modul, ~15 s). Bis dahin gilt der größte Alterungsabzug.
+		 * The battery model only provides cycles after it has started (gauge
+		 * as a module, ~15 s). Until then the largest aging deduction applies.
 		 */
 		ret = msc_fg(chg, POWER_SUPPLY_PROP_CYCLE_COUNT, &chg->zyklen);
 		if (aafv)
@@ -856,7 +857,7 @@ static void msc_work_item(struct work_struct *work)
 	max77759_msc_schritt(m, chg->temp, chg->vbatt, -chg->ibatt, msc_art(chg->dtls));
 	warte = m->warte_ms;
 
-	/* fertig: Akku ruhen lassen, bis er wieder merklich leerer ist */
+	/* done: let the battery rest until it is noticeably emptier again */
 	if (!chg->voll && m->letzte && chg->dtls == MAX77759_CHGR_CHG_DTLS_DONE &&
 	    chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON &&
 	    chg->vbatt >= m->fv_uv - MSC_VOLL_ABSTAND_UV) {
@@ -888,7 +889,7 @@ static void msc_work_item(struct work_struct *work)
 	mod_delayed_work(system_freezable_wq, &chg->msc_work, msecs_to_jiffies(warte));
 }
 
-/* Eingang geändert: Grenze in µA, 0 = Netzteil weg */
+/* Input changed: limit in µA, 0 = supply gone */
 static void msc_eingang(struct max77759_charger *chg, int grenze_ua)
 {
 	guard(mutex)(&chg->msc_lock);
@@ -907,8 +908,8 @@ static void msc_eingang(struct max77759_charger *chg, int grenze_ua)
 }
 
 /*
- * Im Systemschlaf prüft niemand die Akkutemperatur. Solange der Chip lädt, deshalb
- * wie Android regelmäßig aufwachen (chg_wakeup_alarm in google_charger.c).
+ * Nobody checks the battery temperature during system sleep. So while the chip
+ * charges, wake up regularly as on Android (chg_wakeup_alarm in google_charger.c).
  */
 static void msc_alarm_fn(struct alarm *alarm, ktime_t jetzt)
 {
@@ -1017,8 +1018,9 @@ static int msc_probe(struct max77759_charger *chg)
 }
 
 /*
- * Netzteile ohne Typ-C-Stromangabe (jedes Kabel mit USB-A-Stecker) meldet tcpm mit
- * 0 mA. Dann gilt wie bei Android die BC1.2-Erkennung (T/tcpci_max77759.c, „Rp-Default“).
+ * tcpm reports supplies without a Type-C current advertisement (every cable with a
+ * USB-A plug) with 0 mA. Then, as on Android, BC1.2 detection applies
+ * (T/tcpci_max77759.c, "Rp-Default").
  */
 static void bc12_grenze(struct max77759_charger *chg, union power_supply_propval *grenze)
 {
@@ -1171,7 +1173,7 @@ static int max77759_charger_probe(struct platform_device *pdev)
 
 	psy_cfg.fwnode = dev_fwnode(dev);
 	psy_cfg.drv_data = chg;
-	/* damit der Akku seinen Ladezustand kennt (Anzeige in der Oberfläche) */
+	/* so that the battery knows its charging state (shown in the UI) */
 	psy_cfg.supplied_to = max77759_charger_supplied_to;
 	psy_cfg.num_supplicants = ARRAY_SIZE(max77759_charger_supplied_to);
 	chg->psy = devm_power_supply_register(dev, &max77759_charger_desc,

@@ -15,25 +15,25 @@ struct regmap;
 
 struct max77759_fg_model;
 
-/* Stand des Chips, den das Modell dem Treiber über chip_neu meldet */
+/* Chip state that the model reports to the driver via chip_neu */
 #define MAX77759_FG_CHIP_MODELL	0	/* Modell steht im Chip (geladen oder vorgefunden) */
-#define MAX77759_FG_CHIP_RESET	1	/* kein Modell: Kapazität, Alarme wie Mainline */
-#define MAX77759_FG_CHIP_WARTET	2	/* Einschaltwerte, das Modell wird gleich geladen */
+#define MAX77759_FG_CHIP_RESET	1	/* no model: capacity, alerts as in mainline */
+#define MAX77759_FG_CHIP_WARTET	2	/* power-on values, model is loaded next */
 
 /**
- * struct max77759_fg_model_wirt - Anbindung an den Treiber des Messchips
- * @sperre: Sperre, die der Treiber in get_property/set_property und im
- *	IRQ-Handler nimmt (Androids model_lock). Das Modell hält sie, solange
- *	es lädt oder den Chip zurücksetzt, damit kein Zwischenwert
- *	(RepCap = 0) nach außen kommt.
- * @chip_neu: unter @sperre, sobald sich der Stand des Chips geändert hat
- *	(MAX77759_FG_CHIP_*): TaskPeriod neu lesen; bei _RESET Kapazität und
- *	Alarme wie Mainline einrichten (auch als Rückfall, wenn es kein
- *	Modell gibt).
- * @geaendert: ohne Sperre danach (power_supply_changed).
- * @ctx: Zeiger für beide Rückrufe.
- * @speichern: Schalter gs101_speichern (MAX77759_FG_SPEICHERN_*), zur
- *	Laufzeit änderbar; NULL = nie schreiben.
+ * struct max77759_fg_model_wirt - binding to the gauge driver
+ * @sperre: lock that the driver takes in get_property/set_property and in
+ *	the IRQ handler (Android's model_lock). The model holds it while
+ *	loading or resetting the chip, so that no intermediate value
+ *	(RepCap = 0) leaks out.
+ * @chip_neu: under @sperre, as soon as the chip state has changed
+ *	(MAX77759_FG_CHIP_*): re-read TaskPeriod; on _RESET set up capacity
+ *	and alerts as in mainline (also as fallback if there is no
+ *	model).
+ * @geaendert: afterwards without the lock (power_supply_changed).
+ * @ctx: pointer for both callbacks.
+ * @speichern: switch gs101_speichern (MAX77759_FG_SPEICHERN_*), changeable
+ *	at runtime; NULL = never write.
  */
 struct max77759_fg_model_wirt {
 	struct mutex *sperre;
@@ -44,9 +44,9 @@ struct max77759_fg_model_wirt {
 };
 
 /* Stufen des Schalters max17042_battery.gs101_modell */
-#define MAX77759_FG_MODELL_AUS		0	/* wie r296: nichts lesen, kein debugfs */
-#define MAX77759_FG_MODELL_LESEN	1	/* Erkennung, debugfs, Laden nur von Hand */
-#define MAX77759_FG_MODELL_LADEN	2	/* selbsttätig wie Android */
+#define MAX77759_FG_MODELL_AUS		0	/* as r296: read nothing, no debugfs */
+#define MAX77759_FG_MODELL_LESEN	1	/* detection, debugfs, loading only manually */
+#define MAX77759_FG_MODELL_LADEN	2	/* automatic as on Android */
 
 /* Stufen des Schalters max17042_battery.gs101_speichern (Pack-EEPROM) */
 #define MAX77759_FG_SPEICHERN_NIE	0

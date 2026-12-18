@@ -31,10 +31,10 @@ static void panfrost_devfreq_update_utilization(struct panfrost_devfreq *pfdevfr
 }
 
 /*
- * Lokal (Pixel 6): Auf gs101 regelt die ACPM-Firmware die Spannungen; der
- * G3D-Takt (Shader-Kerne) kommt aus der OPP-Tabelle. L2 (G3DL2) folgt
- * Androids gpu_dvfs_table_v2, der Speichertakt (MIF) einer eigenen
- * Zuordnung, weil unter Linux sonst niemand MIF anhebt.
+ * Local (Pixel 6): on gs101 the ACPM firmware controls the voltages; the
+ * G3D clock (shader cores) comes from the OPP table. L2 (G3DL2) follows
+ * Android's gpu_dvfs_table_v2, the memory clock (MIF) a mapping of its own,
+ * because under Linux nobody else raises MIF.
  */
 static const struct {
 	unsigned long g3d, l2, mif;
@@ -69,8 +69,8 @@ static void panfrost_devfreq_gs101_follow(struct panfrost_devfreq *pfdevfreq,
 	    clk_set_rate(pfdevfreq->gs101_l2_clk, gs101_dvfs[i].l2))
 		dev_warn_once(dev, "gs101: L2-Takt nicht gesetzt\n");
 	/*
-	 * Den Speichertakt setzt gs101-mif (größte Anforderung von GPU und
-	 * CPU-Last gewinnt); hier nur den Bedarf der GPU-Stufe melden.
+	 * The memory clock is set by gs101-mif (the largest request from GPU and
+	 * CPU load wins); here only report the demand of the GPU level.
 	 */
 	if (pfdevfreq->gs101_mif_clk)
 		gs101_mif_anfordern(GS101_MIF_GPU, gs101_dvfs[i].mif / 1000);
@@ -105,11 +105,11 @@ static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 	dev_pm_opp_put(opp);
 
 	/*
-	 * Lokal (Pixel 6): Ruht die GPU, ist die Domäne G3D samt CMU_G3D aus.
-	 * Ein Stufenwechsel der Firmware fasst dann die PLL einer stromlosen
-	 * CMU an (Reset). Wie Android die Stufe nur bei eingeschalteter GPU
-	 * setzen und sonst beim nächsten Einschalten nachholen. gs101_an
-	 * wechselt unter devfreq->lock, unter dem auch target läuft.
+	 * Local (Pixel 6): while the GPU is idle, the G3D domain including CMU_G3D
+	 * is off. A level change by the firmware would then touch the PLL of an
+	 * unpowered CMU (reset). As on Android, set the level only while the GPU
+	 * is on and otherwise catch up at the next power-on. gs101_an changes
+	 * under devfreq->lock, under which target also runs.
 	 */
 	if (pfdev->pfdevfreq.gs101_l2_clk && !pfdev->pfdevfreq.gs101_an) {
 		pfdev->pfdevfreq.gs101_offen = *freq;
@@ -214,7 +214,7 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 		return ret;
 
 	if (gs101) {
-		/* Spannungen regelt die ACPM-Firmware, keine OPP-Regler. */
+		/* Voltages are controlled by the ACPM firmware, no OPP regulators. */
 		pfdevfreq->gs101_l2_clk = devm_clk_get_optional(dev, "l2");
 		if (IS_ERR(pfdevfreq->gs101_l2_clk))
 			return PTR_ERR(pfdevfreq->gs101_l2_clk);
@@ -320,15 +320,15 @@ void panfrost_devfreq_fini(struct panfrost_device *pfdev)
 }
 
 /*
- * Lokal (Pixel 6): Nach SYS_SLEEP („deep“) stehen die G3D-Glieder der Firmware
- * in CMU_TOP (CLKCMU_G3D_BUSD Mux/Teiler) auf 0/0 = ~1066 MHz statt auf dem
- * Tabellenwert der Stufe (151 MHz: 5/4 = ~124 MHz), die Firmware führt aber
- * die alte Stufe. Gleiche Stufe erneut anfordern wirkt nicht (Firmware und
- * Takt-Kern überspringen sie); erst ein Stufenwechsel schreibt die Glieder.
- * Darum nach einem Systemschlaf beim ersten Einschalten einmal über die
- * Nachbarstufe 202 MHz auf 151 MHz und dann auf die eigentliche Stufe
- * (gemessen 2026-11-25: BUSD blieb sonst bei gleichbleibender Stufe 0/0).
- * Nur bei eingeschalteter G3D-Domäne (sonst Reset, siehe gs101_an).
+ * Local (Pixel 6): after SYS_SLEEP ("deep") the firmware's G3D elements in
+ * CMU_TOP (CLKCMU_G3D_BUSD mux/divider) are at 0/0 = ~1066 MHz instead of
+ * the table value of the level (151 MHz: 5/4 = ~124 MHz), but the firmware
+ * still keeps the old level. Requesting the same level again has no effect
+ * (firmware and clock core skip it); only a level change writes the elements.
+ * Hence after a system sleep, on the first power-on, go once via the
+ * neighbouring level 202 MHz to 151 MHz and then to the actual level
+ * (measured 2026-11-25: otherwise BUSD stayed at 0/0 with an unchanged level).
+ * Only while the G3D domain is on (otherwise reset, see gs101_an).
  */
 #define GS101_G3D_TIEF_HZ	151000000
 #define GS101_G3D_NACHBAR_HZ	202000000
@@ -383,7 +383,7 @@ void panfrost_devfreq_suspend(struct panfrost_device *pfdev)
 
 	devfreq_suspend_device(pfdevfreq->devfreq);
 
-	/* Lokal (Pixel 6): ab hier keine Stufenwechsel mehr, G3D geht aus */
+	/* Local (Pixel 6): no more level changes from here on, G3D goes off */
 	mutex_lock(&pfdevfreq->devfreq->lock);
 	pfdevfreq->gs101_an = false;
 	mutex_unlock(&pfdevfreq->devfreq->lock);

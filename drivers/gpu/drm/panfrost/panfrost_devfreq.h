@@ -25,9 +25,9 @@ struct panfrost_devfreq {
 	/* Lokal (Pixel 6, gs101): mitgezogene Takte, sonst NULL */
 	struct clk *gs101_l2_clk;
 	struct clk *gs101_mif_clk;
-	/* im Ruhezustand der GPU aufgeschobene Stufe (Hz), 0 = keine */
+	/* level deferred while the GPU is idle (Hz), 0 = none */
 	unsigned long gs101_offen;
-	/* GPU (und damit CMU_G3D) eingeschaltet; unter devfreq->lock */
+	/* GPU (and thus CMU_G3D) powered on; under devfreq->lock */
 	bool gs101_an;
 	/* Systemschlaf seit dem letzten Einschalten: Stufe neu anwenden lassen */
 	bool gs101_nach_schlaf;

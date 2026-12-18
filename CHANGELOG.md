@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 7.3.9-r324 (2026-12-18)
 
+- The kernel package of the main project is now built straight from this tag (together with the tags of
+  bcmdhd-gs101 and cpif-gs101) instead of a stack of patch files.
 - Comments in our drivers translated to English (143 files). Code is unchanged: checked file by file with the
   comments removed. Kernel messages and parameter names are still German; they are used by scripts and will be
   renamed together with them.

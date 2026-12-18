@@ -790,9 +790,9 @@ int fts_disableInterrupt(void)
 	}
 
 	/*
-	 * Lokal: Zähler wie bei Android (irq_enabled) immer unter fts_int –
-	 * Schlaf-/Aufwach-Arbeit, IRQ-Thread und PM-Rückrufe schalten den IRQ
-	 * jetzt aus verschiedenen Kontexten. Gewartet wird außerhalb der Sperre.
+	 * Local: counter as on Android (irq_enabled), always under fts_int -
+	 * sleep/wake work, IRQ thread and PM callbacks now switch the IRQ
+	 * from different contexts. Waiting happens outside the lock.
 	 */
 	spin_lock_irqsave(&fts_int, flags);
 	if (disable_irq_count == 0) {

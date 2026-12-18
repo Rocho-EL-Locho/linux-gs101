@@ -1526,7 +1526,7 @@ struct cs40l2x_private {
 	int vibe_timeout;
 #else
 	struct led_classdev led_dev;
-	/* Force-Feedback für feedbackd (lokal, E.1) */
+	/* Force feedback for feedbackd (local, E.1) */
 	struct input_dev *ff_input;
 	struct work_struct ff_work;
 	u16 ff_staerke;

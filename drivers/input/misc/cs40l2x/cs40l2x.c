@@ -7946,7 +7946,7 @@ static void cs40l2x_vibe_stop_worker(struct work_struct *work)
 
 	if (!cs40l2x->virtual_stored) {
 		dev_warn(dev, "Unsafe condition encountered.\n");
-		/* lokal: nicht mit gehaltenem Mutex/PM-Referenz zurückkehren */
+		/* local: do not return with the mutex/PM reference held */
 		mutex_unlock(&cs40l2x->lock);
 		pm_runtime_mark_last_busy(cs40l2x->dev);
 		pm_runtime_put_autosuspend(cs40l2x->dev);
@@ -8283,10 +8283,10 @@ static int cs40l2x_create_led(struct cs40l2x_private *cs40l2x)
 }
 
 /*
- * Stärke wie Androids Vibrations-HAL (setEffectAmplitude): Dämpfung je
- * Wiedergabe in 0,125-dB-Schritten, (int)(-20 * log10(Amplitude) * 8). Volle
- * FF-Stärke entspricht "v_long" aus der Werkskalibrierung (ff_staerke_max in
- * Prozent, Androids Vorgabe ohne Kalibrierung 70).
+ * Strength as in Android's vibrator HAL (setEffectAmplitude): attenuation per
+ * playback in 0.125 dB steps, (int)(-20 * log10(amplitude) * 8). Full FF
+ * strength corresponds to "v_long" from the factory calibration
+ * (ff_staerke_max in percent, Android's default without calibration 70).
  */
 static unsigned int ff_staerke_max = 70;
 module_param(ff_staerke_max, uint, 0644);
@@ -8308,14 +8308,14 @@ static unsigned int cs40l2x_ff_skala(u16 staerke)
 }
 
 /*
- * Force-Feedback für feedbackd (lokal, E.1): ff-memless meldet FF_RUMBLE und
- * bildet daraus FF_PERIODIC nach. Jede Wirkung ist hier „Dauerbrummen an/aus“
- * über Index 0 (wie LED mit cp_trigger_index 0), die Dauer misst ff-memless.
- * Läuft auf der geordneten vibe_workqueue, also nacheinander mit den LED-
- * Aufträgen: cp_trailer_index wechselt dort nur in den Start-/Stopp-Workern
- * (oder auf IDLE durch das Ende-Ereignis).
- * Messungen und Wiedergabelisten (sysfs, root) stört FF nicht: gestartet wird
- * nur aus IDLE/VIBE, gestoppt nur VIBE.
+ * Force feedback for feedbackd (local, E.1): ff-memless reports FF_RUMBLE and
+ * emulates FF_PERIODIC from it. Every effect here is "continuous buzz on/off"
+ * via index 0 (like LED with cp_trigger_index 0), ff-memless measures the
+ * duration. Runs on the ordered vibe_workqueue, so serialised with the LED
+ * jobs: cp_trailer_index only changes there in the start/stop workers
+ * (or to IDLE via the end event).
+ * FF does not disturb measurements and playlists (sysfs, root): it only
+ * starts from IDLE/VIBE and only stops VIBE.
  */
 static void cs40l2x_ff_worker(struct work_struct *work)
 {
@@ -8336,7 +8336,7 @@ static void cs40l2x_ff_worker(struct work_struct *work)
 		   trailer == CS40L2X_INDEX_VIBE)) {
 		ret = cs40l2x_cp_dig_scale_set(cs40l2x,
 					       cs40l2x_ff_skala(staerke));
-		/* läuft schon: nur die Stärke ändert sich */
+		/* already running: only the strength changes */
 		if (!ret && !cs40l2x->ff_laeuft)
 			ret = cs40l2x_cp_trigger_index_impl(cs40l2x,
 							    CS40L2X_INDEX_VIBE);
@@ -8357,14 +8357,14 @@ static void cs40l2x_ff_worker(struct work_struct *work)
 	else if (!an && trailer == CS40L2X_INDEX_VIBE)
 		cs40l2x_vibe_stop_worker(&cs40l2x->vibe_stop_work);
 
-	/* läuft nur, wenn der Start-Worker wirklich auf VIBE gestellt hat */
+	/* only running if the start worker really set VIBE */
 	mutex_lock(&cs40l2x->lock);
 	cs40l2x->ff_laeuft = an &&
 			     cs40l2x->cp_trailer_index == CS40L2X_INDEX_VIBE;
 	mutex_unlock(&cs40l2x->lock);
 }
 
-/* Atomarer Kontext (ff-memless-Timer bzw. event_lock): nur merken und einreihen */
+/* Atomic context (ff-memless timer or event_lock): only record and queue */
 static int cs40l2x_ff_play(struct input_dev *input, void *data,
 			   struct ff_effect *effect)
 {
@@ -8418,8 +8418,8 @@ static void cs40l2x_remove_ff(struct cs40l2x_private *cs40l2x)
 		return;
 
 	/*
-	 * evdev_cleanup löscht beim Abmelden alle Wirkungen (Flush ohne Datei),
-	 * danach ruft ff-memless play nicht mehr auf; laufende Wirkung stoppen
+	 * evdev_cleanup erases all effects on unregister (flush without a file),
+	 * after that ff-memless no longer calls play; stop the running effect
 	 */
 	input_unregister_device(cs40l2x->ff_input);
 	cs40l2x->ff_input = NULL;

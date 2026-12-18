@@ -167,9 +167,9 @@ struct fts_config_info {
 };
 
 /*
- * Bus-Referenzen wie Android (ftm5_legacy/fts.h): Solange eine gesetzt ist,
- * gehört der Bus dem Treiber und der Chip misst; ohne Referenz schläft der
- * Touch (Sense off, IRQ gesperrt, Pins im Schlafzustand).
+ * Bus references as on Android (ftm5_legacy/fts.h): while one is set, the
+ * bus belongs to the driver and the chip measures; without a reference the
+ * touch sleeps (sense off, IRQ disabled, pins in the sleep state).
  */
 enum {
 	FTS_BUS_REF_SCREEN_ON = 0x01,
@@ -348,19 +348,19 @@ struct fts_ts_info {
 	short strength_buf[PAGE_SIZE];
 	/* Systemschlaf: Buszugriffe gesperrt (ftsIO.c), bis .complete lief */
 	bool tp_pm_suspend;
-	/* Systemschlaf (.prepare bis .complete): keine Schlaf-/Aufwach-Arbeit einreihen */
+	/* System sleep (.prepare to .complete): do not queue sleep/wake work */
 	bool pm_schlaf;
-	/* IRQ wegen des Systemschlafs bei wachem Chip gesperrt; .complete gibt frei */
+	/* IRQ disabled for system sleep with the chip awake; .complete re-enables */
 	bool pm_irq_aus;
 	/* IRQ angefordert (Probe-Fehlerpfade) */
 	bool irq_installiert;
-	/* Touch folgt dem Display nicht (Parameter immer_an oder kein Panel im DT) */
+	/* Touch does not follow the display (parameter immer_an or no panel in DT) */
 	bool immer_an;
-	/* Panel beim Probe noch nicht da: Folger nachträglich anmelden */
+	/* Panel not there at probe: register the follower later */
 	struct delayed_work folger_work;
 	unsigned int folger_versuche;
 	struct completion bus_resumed; /* resume_work fertig */
-	struct mutex bus_mutex; /* schützt bus_refmask und das Einreihen */
+	struct mutex bus_mutex; /* protects bus_refmask and queueing */
 	unsigned int bus_refmask; /* Bus-Referenzen, FTS_BUS_REF_* */
 	struct drm_panel_follower panel_follower;
 	int width_major;

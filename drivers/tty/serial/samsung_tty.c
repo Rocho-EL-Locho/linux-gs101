@@ -157,11 +157,11 @@ struct s3c24xx_uart_port {
 	struct s3c24xx_uart_dma		*dma;
 
 	/* lokal (gs101, SICD): RTS-Steuerung wie Androids samsung,rts-gpio-control */
-	void __iomem			*rts_bank;	/* Pin-Bank von TX/RTS, sonst NULL */
+	void __iomem			*rts_bank;	/* pin bank of TX/RTS, else NULL */
 	unsigned int			rts_tx_pin, rts_rts_pin;
-	u32				rts_con;	/* CON vor dem Umschalten */
+	u32				rts_con;	/* CON before switching */
 	bool				rts_aktiv;	/* Pins gerade als Ausgang (SICD/Schlaf) */
-	bool				rts_schlaf;	/* Systemschlaf hält die Pins, SICD lässt sie */
+	bool				rts_schlaf;	/* system sleep holds pins, SICD not */
 };
 
 static void s3c24xx_serial_tx_chars(struct s3c24xx_uart_port *ourport);
@@ -2065,15 +2065,15 @@ static int s3c24xx_serial_probe(struct platform_device *pdev)
 }
 
 /*
- * Lokal (Pixel 6, SICD Schritt 7): wie Androids exynos_serial_sicd_notifier
- * (exynos_tty.c) für UARTs mit samsung,rts-gpio-control (BT-UART serial_16):
- * vor dem SICD-Eintritt TX auf 1, dann TX und RTS als Ausgang auf 1 (der
- * Bluetooth-Chip hält seine Daten zurück) und warten, bis die TX-FIFO leer
- * ist; nach dem Austritt beide Pins zurück auf die UART-Funktion. Android
- * schaltet dafür die Pinctrl-Zustände „tx_dat“, „rts“ und „default“;
- * pinctrl_select_state() kann im Port schlafen (mux_lock), hier läuft alles
- * mit IRQs aus im Leerlaufpfad – deshalb direkt auf CON/DAT der Pin-Bank
- * (google,rts-bank). Die Bank gehört allein diesem UART.
+ * Local (Pixel 6, SICD step 7): like Android's exynos_serial_sicd_notifier
+ * (exynos_tty.c) for UARTs with samsung,rts-gpio-control (BT UART serial_16):
+ * before SICD entry set TX to 1, then TX and RTS as outputs at 1 (the
+ * Bluetooth chip holds back its data) and wait until the TX FIFO is empty;
+ * after exit both pins back to the UART function. Android switches the
+ * pinctrl states "tx_dat", "rts" and "default" for this;
+ * pinctrl_select_state() may sleep in the port (mux_lock), here everything
+ * runs with IRQs off in the idle path - hence directly on CON/DAT of the pin
+ * bank (google,rts-bank). The bank belongs to this UART alone.
  */
 #define GS101_RTS_CON		0x0
 #define GS101_RTS_DAT		0x4
@@ -2087,11 +2087,11 @@ static void gs101_rts_sicd_ein(struct s3c24xx_uart_port *ourport)
 	unsigned int i;
 	u32 con, dat;
 
-	/* „tx_dat“: TX-Ausgangswert 1 */
+	/* "tx_dat": TX output value 1 */
 	dat = readl_relaxed(bank + GS101_RTS_DAT) | BIT(tx);
 	writel_relaxed(dat, bank + GS101_RTS_DAT);
 	udelay(10);
-	/* „rts“: RTS Ausgang 1, TX Ausgang (mit dem Wert 1 von oben) */
+	/* "rts": RTS output 1, TX output (with the value 1 from above) */
 	writel_relaxed(dat | BIT(rts), bank + GS101_RTS_DAT);
 	con = readl_relaxed(bank + GS101_RTS_CON);
 	ourport->rts_con = con;
@@ -2101,8 +2101,8 @@ static void gs101_rts_sicd_ein(struct s3c24xx_uart_port *ourport)
 	ourport->rts_aktiv = true;
 
 	/*
-	 * exynos_serial_fifo_wait(): Android wartet bis HZ/4 auf jiffies; mit
-	 * IRQs aus auf allen Kernen steht jiffies – höchstens 25 ms zählen.
+	 * exynos_serial_fifo_wait(): Android waits up to HZ/4 on jiffies; with
+	 * IRQs off on all cores jiffies stands still - count at most 25 ms.
 	 */
 	for (i = 0; i < 2500; i++) {
 		if (!(rd_regl(&ourport->port, S3C2410_UFSTAT) & ourport->info->tx_fifomask))
@@ -2118,7 +2118,7 @@ static void gs101_rts_sicd_aus(struct s3c24xx_uart_port *ourport)
 		    GS101_RTS_CON_MASKE(ourport->rts_rts_pin);
 	u32 con;
 
-	/* „default“: TX und RTS zurück auf die UART-Funktion */
+	/* "default": TX and RTS back to the UART function */
 	con = readl_relaxed(bank + GS101_RTS_CON) & ~maske;
 	writel(con | (ourport->rts_con & maske), bank + GS101_RTS_CON);
 	ourport->rts_aktiv = false;
@@ -2137,7 +2137,7 @@ static int gs101_rts_sicd_notifier(struct notifier_block *nb, unsigned long erei
 			continue;
 		/* Android: geschlossene Schnittstelle (pm_state OFF) nicht anfassen */
 		if (ereignis == EXYNOS_SICD_ENTER) {
-			/* Android RTS_CTRL_CHK_EN: schon umgeschaltet – rts_con nicht überschreiben */
+			/* Android RTS_CTRL_CHK_EN: already switched - do not overwrite rts_con */
 			if (ourport->rts_aktiv)
 				continue;
 			if (!port->state || port->state->pm_state == UART_PM_STATE_OFF)
@@ -2177,7 +2177,7 @@ static void gs101_rts_init(struct s3c24xx_uart_port *ourport, struct platform_de
 	}
 	of_node_put(bank.np);
 
-	/* die Bank liegt im Bereich des Pinctrl-Treibers: nicht anfordern, nur abbilden */
+	/* the bank is in the pinctrl driver's range: do not request, only map */
 	ourport->rts_bank = devm_ioremap(&pdev->dev, res.start + bank.args[0], 0x20);
 	if (!ourport->rts_bank)
 		return;
@@ -2195,8 +2195,8 @@ static void s3c24xx_serial_remove(struct platform_device *dev)
 	struct s3c24xx_uart_port *ourport = port ? to_ourport(port) : NULL;
 
 	/*
-	 * Lokal (SICD): erst den Notifier abmelden (wartet auf laufende
-	 * Leerlaufpfade), dann gibt devm die Pin-Bank frei.
+	 * Local (SICD): unregister the notifier first (waits for running
+	 * idle paths), then devm releases the pin bank.
 	 */
 	if (ourport && ourport->rts_bank) {
 		if (gs101_rts_angemeldet) {
@@ -2215,13 +2215,13 @@ static void s3c24xx_serial_remove(struct platform_device *dev)
 /* UART power management code */
 #ifdef CONFIG_PM_SLEEP
 /*
- * Lokal (Pixel 6, C.3): RTS im Systemschlaf wie Androids
- * exynos_serial_suspend()/_resume(): TX und RTS vor dem Anhalten des Ports auf
- * 1 halten, 200 µs warten und die RX-FIFO leerlaufen lassen; erst nach dem
- * Wiederanlauf zurück. Sonst treibt der stehende UART-Block die Leitungen und
- * der Bluetooth-Chip kann in den Schlaf hinein senden. Geschlossene
- * Schnittstelle (Bluetooth aus) nicht anfassen. Die s2idle-Schleife kann
- * danach in SICD gehen, deren Notifier lässt die Pins mit rts_schlaf in Ruhe.
+ * Local (Pixel 6, C.3): RTS during system sleep like Android's
+ * exynos_serial_suspend()/_resume(): hold TX and RTS at 1 before stopping the
+ * port, wait 200 µs and let the RX FIFO drain; only switch back after the
+ * restart. Otherwise the stopped UART block drives the lines and the
+ * Bluetooth chip may transmit into the sleep. Do not touch a closed port
+ * (Bluetooth off). The s2idle loop may then enter SICD, whose notifier
+ * leaves the pins alone with rts_schlaf.
  */
 static void gs101_rts_schlaf_ein(struct s3c24xx_uart_port *ourport)
 {

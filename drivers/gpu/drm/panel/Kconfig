@@ -1017,8 +1017,8 @@ config DRM_PANEL_SAMSUNG_S6E3FC3
 	depends on DRM_MIPI_DSI
 	depends on BACKLIGHT_CLASS_DEVICE
 	help
-	  AMOLED-Panel des Google Pixel 6 (oriole), DSI Command-Mode mit DSC.
-	  Lokal für das Pixel 6, nicht für upstream.
+	  AMOLED panel of the Google Pixel 6 (oriole), DSI command mode with DSC.
+	  Local for the Pixel 6, not for upstream.
 
 config DRM_PANEL_SAMSUNG_S6E3HA2
 	tristate "Samsung S6E3HA2 DSI video mode panel"

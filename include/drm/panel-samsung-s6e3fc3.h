@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Samsung S6E3FC3 (Pixel 6): Bildrate des Panels für den Anzeigetreiber
- * gs101-drm. Die Panel-Bridge des DRM-Kerns reicht kein mode_set weiter;
- * darum ruft gs101-drm den Panel-Treiber direkt (Plan 5e.1, Abschnitt 4.2,
- * Weg B).
+ * Samsung S6E3FC3 (Pixel 6): panel refresh rate for the display driver
+ * gs101-drm. The DRM core's panel bridge does not pass mode_set on;
+ * therefore gs101-drm calls the panel driver directly (Plan 5e.1, section 4.2,
+ * way B).
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #ifndef __PANEL_SAMSUNG_S6E3FC3_H__
 #define __PANEL_SAMSUNG_S6E3FC3_H__
@@ -17,16 +17,16 @@
 struct drm_panel;
 
 /*
- * Leerlauf-Absenkung (Plan 5e.1, 1.7 und 4.5): Android sperrt das Umschalten
- * der Bildrate in der unteren Helligkeitszone
- * (config_brightnessThresholdsOfPeakRefreshRate 7 bzw. 11 von 255, der
- * zweite Wert bei höchstens 30 lx). Der Kernel kennt kein Umgebungslicht,
- * darum der größere Wert: 11/255 ≈ 37 nit ≈ DBV 146. Bis einschließlich
- * dieser Helligkeit bleibt das Panel bei 90 Hz.
+ * Idle drop (Plan 5e.1, 1.7 and 4.5): Android blocks switching the
+ * refresh rate in the lower brightness zone
+ * (config_brightnessThresholdsOfPeakRefreshRate 7 or 11 of 255, the
+ * second value at no more than 30 lx). The kernel knows no ambient light,
+ * hence the larger value: 11/255 ≈ 37 nit ≈ DBV 146. Up to and including
+ * this brightness the panel stays at 90 Hz.
  */
 #define S6E3FC3_IDLE_MIN_DBV	146
 
-/* @dbv: zuletzt gesendete Helligkeit, < 0 = unbekannt (dann nicht umschalten) */
+/* @dbv: last sent brightness, < 0 = unknown (then do not switch) */
 static inline bool s6e3fc3_idle_dbv_ok(int dbv, int min_dbv)
 {
 	return dbv >= 0 && dbv > min_dbv;

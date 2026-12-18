@@ -327,8 +327,8 @@ static const struct snd_kcontrol_new dsp_rx2_mux =
 	SOC_DAPM_ENUM("DSPRX2 SRC", cs35l41_dsprx2_enum);
 
 /*
- * Lokal: wie Googles Treiber. Androids mixer_paths.xml begrenzt den
- * Spulenstrom des Boost-Wandlers je Verstärker und Pfad.
+ * Local: as in Google's driver. Android's mixer_paths.xml limits the
+ * boost converter's coil current per amplifier and path.
  */
 static const char * const cs35l41_boost_current_limit_text[] = {
 	"0.80A", "0.85A", "0.90A", "0.95A", "1.00A", "1.05A", "1.10A", "1.15A",
@@ -348,8 +348,8 @@ static SOC_ENUM_SINGLE_DECL(cs35l41_boost_current_limit, CS35L41_BSTCVRT_PEAK_CU
 			    cs35l41_boost_current_limit_text);
 
 /*
- * Nach jedem Runtime-Resume stellt cs35l41_init_boost() den Wert aus hw_cfg
- * wieder her: dort mitführen. Weniger als 1,6 A lehnt es ab.
+ * After every runtime resume cs35l41_init_boost() restores the value from
+ * hw_cfg: keep it there too. It rejects less than 1.6 A.
  */
 static int cs35l41_boost_current_limit_put(struct snd_kcontrol *kcontrol,
 					   struct snd_ctl_elem_value *ucontrol)
@@ -818,7 +818,7 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 		return -EINVAL;
 	}
 
-	/* Lokal: wie Googles Treiber – Platzbreite physisch, höchstens 24 Bit Daten */
+	/* Local: as in Google's driver - physical slot width, at most 24 bits of data */
 	asp_width = params_physical_width(params);
 	asp_wl = min(params_width(params), 24);
 

@@ -15,5 +15,5 @@ config GS101_ACPM_TMU
 	tristate "Google gs101: SoC-Temperaturen über ACPM (lokal, Pixel 6)"
 	depends on THERMAL_OF && EXYNOS_ACPM_PROTOCOL
 	help
-	  Thermal-Zonen des Tensor gs101 (BIG, MID, LITTLE, G3D, ISP, TPU),
-	  gelesen über den TMU-Kanal der ACPM-Firmware.
+	  Thermal zones of the Tensor gs101 (BIG, MID, LITTLE, G3D, ISP, TPU),
+	  read via the TMU channel of the ACPM firmware.

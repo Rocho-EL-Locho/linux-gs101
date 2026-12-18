@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Google Tensor gs101: SoC-Temperaturen über die ACPM-Firmware (TMU-Kanal).
- * Lokal für das Pixel 6. Die Firmware misst von sich aus. Wie Androids
- * gs_tmu bekommt sie je Zone die Schwellen (= Trips der Zone) und meldet
- * deren Überschreiten über den TMU-Interrupt (TMU_TOP: BIG/MID/LITTLE,
- * TMU_SUB: G3D/ISP/TPU); Linux wertet die Zone dann sofort aus, statt auf
- * die nächste Abfrage zu warten. Zonen wie bei Android: 0 BIG, 1 MID,
+ * Google Tensor gs101: SoC temperatures via the ACPM firmware (TMU channel).
+ * Local for the Pixel 6. The firmware measures on its own. Like Android's
+ * gs_tmu it gets the thresholds per zone (= trips of the zone) and reports
+ * when they are exceeded via the TMU interrupt (TMU_TOP: BIG/MID/LITTLE,
+ * TMU_SUB: G3D/ISP/TPU); Linux then evaluates the zone immediately instead of
+ * waiting for the next poll. Zones as on Android: 0 BIG, 1 MID,
  * 2 LITTLE, 3 G3D, 4 ISP, 5 TPU.
  */
 #include <linux/firmware/samsung/exynos-acpm-protocol.h>
@@ -74,16 +74,16 @@ static int gs101_tmu_trip(struct thermal_trip *trip, void *arg)
 }
 
 /*
- * Schwellen, Hysterese und Interrupt-Freigabe der Zone an die Firmware, dann
- * die Zone einschalten. Reihenfolge wie Androids gs_tmu (initialize vor
- * control): Die Firmware merkt sich die Werte nur und schreibt sie erst beim
- * Einschalten der Zone in die TMU-Register (ACPM-Firmware FUN_00015e88).
+ * Thresholds, hysteresis and interrupt enable of the zone to the firmware, then
+ * switch the zone on. Order as in Android's gs_tmu (initialize before
+ * control): the firmware only remembers the values and writes them into the
+ * TMU registers when the zone is switched on (ACPM firmware FUN_00015e88).
  */
 static void gs101_tmu_ein(struct gs101_tmu *tmu, struct gs101_tmu_sensor *s)
 {
 	const struct acpm_tmu_ops *ops = &tmu->handle->ops->tmu;
 
-	/* nur vollständige Tabellen: der Platz hat in der Firmware Bedeutung */
+	/* complete tables only: the position has a meaning in the firmware */
 	if (!tmu->irq || !s->tz || s->n != GS101_TMU_SCHWELLEN) {
 		ops->tz_control(tmu->handle, GS101_TMU_KANAL, s->id, true);
 		return;
@@ -98,10 +98,10 @@ static void gs101_tmu_ein(struct gs101_tmu *tmu, struct gs101_tmu_sensor *s)
 }
 
 /*
- * Androids PI-Regler (gs_tmu, use-pi-thermal) entspricht dem Regler
- * power_allocator. Zonen mit google,k-po ≠ 0 bekommen ihn samt Androids
- * Beiwerten; Regelziel ist die letzte „passive“-Schwelle, ab der ersten wird
- * geregelt. Androids i_max hat kein Gegenstück.
+ * Android's PI controller (gs_tmu, use-pi-thermal) corresponds to the governor
+ * power_allocator. Zones with google,k-po != 0 get it together with Android's
+ * coefficients; the control target is the last "passive" threshold, control
+ * starts at the first one. Android's i_max has no counterpart.
  */
 static void gs101_tmu_regler(struct device *dev, struct thermal_zone_device *tz,
 			     unsigned int i)
@@ -124,9 +124,9 @@ static void gs101_tmu_regler(struct device *dev, struct thermal_zone_device *tz,
 		return;
 	}
 	/*
-	 * Erst nach dem Reglerwechsel: beim Anbinden schätzt power_allocator
-	 * die Beiwerte selbst und überschreibt sie. Android rechnet in mW/°C
-	 * und °C, power_allocator in Festkomma (×1024) je m°C und in m°C.
+	 * Only after the governor change: when binding, power_allocator estimates
+	 * the coefficients itself and overwrites them. Android computes in mW/°C
+	 * and °C, power_allocator in fixed point (x1024) per m°C and in m°C.
 	 */
 	tz->tzp->k_po = k_po * 1024 / 1000;
 	tz->tzp->k_pu = k_pu * 1024 / 1000;
@@ -172,9 +172,9 @@ static int gs101_tmu_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, tmu);
 
 	/*
-	 * Wie Androids gs_tmu vor allem anderen: TMU_IPC_INIT. Die Antwort
-	 * trägt die Fähigkeiten der Firmware (Bit 0 Interrupt über ACPM,
-	 * Bit 1 Teiler), kein Fehlercode – daher nur ausgeben.
+	 * Like Android's gs_tmu before everything else: TMU_IPC_INIT. The reply
+	 * carries the capabilities of the firmware (bit 0 interrupt via ACPM,
+	 * bit 1 divider), not an error code - hence only print it.
 	 */
 	dev_info(dev, "ACPM_TMU_INIT: %d\n",
 		 handle->ops->tmu.init(handle, GS101_TMU_KANAL));
@@ -184,13 +184,13 @@ static int gs101_tmu_probe(struct platform_device *pdev)
 
 		sensoren[i].handle = handle;
 		sensoren[i].id = i;
-		/* wie Android beim Start: Messung der Zone einschalten */
+		/* as on Android at start: switch on the measurement of the zone */
 		handle->ops->tmu.tz_control(handle, GS101_TMU_KANAL, i, true);
 		tz = devm_thermal_of_zone_register(dev, i, &sensoren[i],
 						   &gs101_tmu_ops);
 		if (IS_ERR(tz)) {
 			if (PTR_ERR(tz) == -ENODEV)
-				continue;	/* Zone nicht im Gerätebaum */
+				continue;	/* zone not in the device tree */
 			return dev_err_probe(dev, PTR_ERR(tz),
 					     "Zone %u nicht angemeldet\n", i);
 		}
@@ -200,7 +200,7 @@ static int gs101_tmu_probe(struct platform_device *pdev)
 		n++;
 	}
 
-	/* ohne Interrupts im Gerätebaum bleibt es beim reinen Abfragen */
+	/* without interrupts in the device tree it stays with plain polling */
 	for (i = 0; i < GS101_TMU_ZONEN / GS101_TMU_JE_IRQ; i++) {
 		struct gs101_tmu_irq *ti;
 		int irq = platform_get_irq_optional(pdev, i);
@@ -233,10 +233,10 @@ static int gs101_tmu_probe(struct platform_device *pdev)
 }
 
 /*
- * Wie Androids gs_tmu: vor dem Schlaf die Zonen aus und die Firmware in den
- * Schlafzustand, danach zurück. Nach SYS_SLEEP liefert die Firmware sonst
- * für alle Zonen 10 °C, bis tz_control die Messung wieder einschaltet
- * (gemessen, r201).
+ * Like Android's gs_tmu: before sleep switch the zones off and put the firmware
+ * into its sleep state, afterwards back. Otherwise after SYS_SLEEP the firmware
+ * reports 10 °C for all zones until tz_control switches the measurement on again
+ * (measured, r201).
  */
 static int gs101_tmu_suspend(struct device *dev)
 {

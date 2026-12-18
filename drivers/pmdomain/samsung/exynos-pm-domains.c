@@ -36,20 +36,20 @@
 #define to_exynos_pd(gpd) container_of_const(gpd, struct exynos_pm_domain, pd)
 
 /*
- * gs101: Android (cal-if pmucal_local.c) sichert vor jedem Aus einer Domäne
- * eine Registerliste (CMU, SYSREG) und schreibt sie nach jedem An zurück.
- * Ohne das steht die CMU nach dem An auf Reset-Werten, und das nächste Aus
- * bleibt im PMU hängen (STATUS bleibt 1) – so nach jedem System-Suspend, wenn
- * genpd die Domänen in der noirq-Phase ein- und danach wieder ausschaltet.
+ * gs101: Android (cal-if pmucal_local.c) saves a register list (CMU, SYSREG)
+ * before every power-off of a domain and writes it back after every power-on.
+ * Without this the CMU is at reset values after power-on, and the next power-off
+ * gets stuck in the PMU (STATUS stays 1) - e.g. after every system suspend, when
+ * genpd switches the domains on in the noirq phase and then off again.
  */
 enum gs101_pd_cal_type {
-	GS101_CAL_SAVE_RESTORE,	/* vor dem Aus lesen, nach dem An schreiben */
-	GS101_CAL_CHECK_SKIP,	/* beim Zurückschreiben: stimmt der Wert, nächsten Schritt auslassen */
-	GS101_CAL_WAIT,		/* beim Zurückschreiben: auf den Wert warten */
-	GS101_CAL_COND_WRITE,	/* vor dem Aus: schreiben, wenn die Bedingung gilt */
-	GS101_CAL_WRITE,	/* vor dem An/nach dem Aus: maskiert schreiben */
-	GS101_CAL_PMU_SET_BIT,	/* vor dem An: PMU-Bit Nr. value setzen (pa = PMU-Offset) */
-	GS101_CAL_DELAY,	/* vor dem An: value µs warten */
+	GS101_CAL_SAVE_RESTORE,	/* read before power-off, write after power-on */
+	GS101_CAL_CHECK_SKIP,	/* on restore: if the value matches, skip the next step */
+	GS101_CAL_WAIT,		/* on restore: wait for the value */
+	GS101_CAL_COND_WRITE,	/* before power-off: write if the condition holds */
+	GS101_CAL_WRITE,	/* before power-on/after power-off: masked write */
+	GS101_CAL_PMU_SET_BIT,	/* before power-on: set PMU bit no. value (pa = PMU offset) */
+	GS101_CAL_DELAY,	/* before power-on: wait value µs */
 };
 
 struct gs101_pd_cal_op {
@@ -105,7 +105,7 @@ struct exynos_pm_domain {
 	u32 configuration_reg;
 	u32 status_reg;
 	phys_addr_t ac_pa;
-	/* Sichern/Zurückschreiben wie Android (nur gs101) */
+	/* save/restore as on Android (gs101 only) */
 	const struct gs101_pd_cal *cal;
 	struct exynos_pd_cal_page *cal_pages;
 	unsigned int num_cal_pages;
@@ -114,32 +114,32 @@ struct exynos_pm_domain {
 	unsigned int cal_restores;
 	/* gs101 HSI0: USB-Schienen wie Androids exynos-pd_hsi0 */
 	struct regulator *hsi0_reg[4];
-	bool hsi0;		/* dies ist die Domäne HSI0 */
-	bool hsi0_reg_da;	/* Schienen geholt (erst nach dem PMIC möglich) */
+	bool hsi0;		/* this is the HSI0 domain */
+	bool hsi0_reg_da;	/* rails acquired (only possible after the PMIC) */
 	/*
-	 * Aus im Systemschlaf übersprungen (Android: power_down_ok /
-	 * power_down_skipped): genpd schaltet in der noirq-Phase auch
-	 * Domänen mit aktiven Verbrauchern ab – HSI0 mit gestecktem Kabel
-	 * bleibt wie bei Android über den Schlaf an.
+	 * Power-off skipped during system sleep (Android: power_down_ok /
+	 * power_down_skipped): genpd also switches off domains with active
+	 * consumers in the noirq phase - HSI0 with a cable plugged in
+	 * stays on across sleep as on Android.
 	 */
 	bool hsi0_aus_uebersprungen;
 	unsigned int hsi0_uebersprungen;
 	/*
-	 * idle-ip wie Androids exynos-pd.c: beschäftigt vor dem Einschalten,
-	 * ruhend nach dem Ausschalten; Domänen mit skip-idle-ip melden nichts.
+	 * idle-ip like Android's exynos-pd.c: busy before power-on,
+	 * idle after power-off; domains with skip-idle-ip report nothing.
 	 */
 	int idle_ip;
 };
 
-/* Einschaltreihenfolge; aus: erst [1..3], dann [0] (Android exynos-pd.c) */
+/* power-on order; off: first [1..3], then [0] (Android exynos-pd.c) */
 static const char * const gs101_hsi0_supplies[] = {
 	"vdd-hsi", "vdd085", "vdd18", "vdd30",
 };
 
 /*
- * gs101: HSI0 (USB) nie abschalten – Verhalten vor der HSI0-Portierung.
- * Vorgabe ab Schritt 6 aus: die Domäne geht aus, wenn dwc3-Kern, Glue, PHY
- * und CMU_HSI0 ruhen (Kabel ab). Notschalter: exynos_pm_domains.hsi0_immer_an=1
+ * gs101: never switch off HSI0 (USB) - behaviour before the HSI0 port.
+ * Default off from step 6: the domain goes off when the dwc3 core, glue, PHY
+ * and CMU_HSI0 are idle (cable unplugged). Emergency switch: exynos_pm_domains.hsi0_immer_an=1
  */
 static bool hsi0_immer_an;
 module_param(hsi0_immer_an, bool, 0444);
@@ -178,7 +178,7 @@ static int exynos_pd_cal_map(struct exynos_pm_domain *pd, u32 pa)
 		return 0;
 	page = &pd->cal_pages[pd->num_cal_pages];
 	page->pa = pa & PAGE_MASK;
-	/* kein request_region: die CMU-/SYSREG-Treiber bilden dieselben Seiten ab */
+	/* no request_region: the CMU/SYSREG drivers map the same pages */
 	page->va = devm_ioremap(pd->dev, page->pa, PAGE_SIZE);
 	if (!page->va)
 		return -ENOMEM;
@@ -186,7 +186,7 @@ static int exynos_pd_cal_map(struct exynos_pm_domain *pd, u32 pa)
 	return 0;
 }
 
-/* debugfs exynos-pd/<Domäne>: zuletzt gesicherte Werte, ohne Hardwarezugriff */
+/* debugfs exynos-pd/<domain>: last saved values, without hardware access */
 static int exynos_pd_cal_show(struct seq_file *s, void *unused)
 {
 	struct exynos_pm_domain *pd = s->private;
@@ -199,9 +199,9 @@ static int exynos_pd_cal_show(struct seq_file *s, void *unused)
 	seq_printf(s, "# %s: %u× zurückgeschrieben\n", pd->pd.name,
 		   pd->cal_restores);
 	/*
-	 * Nur HSI0: ist die Domäne an, zusätzlich den aktuellen Registerwert
-	 * lesen (Fehlersuche PLL_USB nach dem Wiedereinschalten). Bei den
-	 * übrigen Domänen bleibt es ohne Hardwarezugriff.
+	 * HSI0 only: if the domain is on, additionally read the current register
+	 * value (debugging PLL_USB after re-enabling). For the
+	 * other domains there is no hardware access.
 	 */
 	if (pd->hsi0) {
 		regmap_read(pd->regmap, pd->status_reg, &status);
@@ -284,7 +284,7 @@ static int exynos_pd_cal_init(struct exynos_pm_domain *pd)
 	return 0;
 }
 
-/* Vor dem Aus (Domäne an): wie pmucal_rae_save_seq() */
+/* Before power-off (domain on): like pmucal_rae_save_seq() */
 static void exynos_pd_cal_save(struct exynos_pm_domain *pd)
 {
 	const struct gs101_pd_cal *cal = pd->cal;
@@ -302,7 +302,7 @@ static void exynos_pd_cal_save(struct exynos_pm_domain *pd)
 	}
 }
 
-/* Vor dem Aus: bedingte Schreibzugriffe der Aus-Folge (tnr_off) */
+/* Before power-off: conditional writes of the power-off sequence (tnr_off) */
 static void exynos_pd_cal_pre_off(struct exynos_pm_domain *pd)
 {
 	const struct gs101_pd_cal *cal = pd->cal;
@@ -326,8 +326,8 @@ static void exynos_pd_cal_pre_off(struct exynos_pm_domain *pd)
 }
 
 /*
- * Schritte der An-Folge vor CONFIGURATION = 1 bzw. der Aus-Folge nach
- * STATUS = 0 (embedded_g3d: PLL-Mux, EMBEDDED_G3D_OUT, Pause), wie
+ * Steps of the power-on sequence before CONFIGURATION = 1 or of the power-off
+ * sequence after STATUS = 0 (embedded_g3d: PLL mux, EMBEDDED_G3D_OUT, pause), like
  * pmucal_rae_handle_seq()
  */
 static void exynos_pd_cal_seq(struct exynos_pm_domain *pd,
@@ -360,7 +360,7 @@ static void exynos_pd_cal_seq(struct exynos_pm_domain *pd,
 	}
 }
 
-/* Nach dem An und dem TZPC-SMC: wie pmucal_rae_restore_seq() */
+/* After power-on and the TZPC SMC: like pmucal_rae_restore_seq() */
 static int exynos_pd_cal_restore(struct exynos_pm_domain *pd)
 {
 	const struct gs101_pd_cal *cal = pd->cal;
@@ -385,15 +385,15 @@ static int exynos_pd_cal_restore(struct exynos_pm_domain *pd)
 				break;
 			pd->cal_need_restore[i] = false;
 			/*
-			 * HSI0: PLL_USB immer eingeschaltet zurückschreiben.
-			 * Androids Liste setzt das voraus (dort ist die PLL
-			 * beim Sichern an): PLL_CON3 schreiben, auf den Lock
-			 * warten, erst dann den Mux (PLL_CON0) auf die PLL.
-			 * Bei uns schaltet der Taktrahmen die unbenutzte PLL
-			 * vor dem Aus der Domäne ab; so zurückgeschrieben
-			 * (Mux auf die stehende PLL, Einschalten erst später
-			 * durch clk_enable) verriegelte sie nach dem
-			 * Wiedereinschalten nie (r241/r242: PLL_CON3
+			 * HSI0: always restore PLL_USB as enabled.
+			 * Android's list assumes this (there the PLL is on
+			 * when saving): write PLL_CON3, wait for lock,
+			 * only then switch the mux (PLL_CON0) to the PLL.
+			 * Here the clock framework switches off the unused PLL
+			 * before the domain goes off; restored that way
+			 * (mux to the stopped PLL, enabling only later
+			 * via clk_enable) it never locked after
+			 * re-enabling (r241/r242: PLL_CON3
 			 * 0x80640206, "Could not lock PLL fout_usb_pll").
 			 */
 			if (pd->hsi0 && op->pa == GS101_HSI0_PLL_CON3_PLL_USB)
@@ -497,14 +497,14 @@ static int exynos_pd_regulator_disable(struct regulator *supply)
 }
 
 /*
- * gs101 HSI0: Die vier USB-Schienen (L7M vdd_hsi, L8M 0,85 V, L9M 1,8 V,
- * L10M 3,0 V) hängen wie bei Android nicht an der Domäne selbst, sondern an
- * einem eigenen Gerät (Android: "exynos-pd-hsi0", hier
- * "google,gs101-pd-hsi0-supplies"). Als *-supply an pd_hsi0 ließe fw_devlink
- * die Domäne auf den PMIC warten (r227/r228: kein USB). Das Gerät meldet die
- * Regler hier an; ist die Domäne dann an, gibt es die Stimmen ab wie Androids
+ * gs101 HSI0: the four USB rails (L7M vdd_hsi, L8M 0.85 V, L9M 1.8 V,
+ * L10M 3.0 V) are, as on Android, not attached to the domain itself but to
+ * a separate device (Android: "exynos-pd-hsi0", here
+ * "google,gs101-pd-hsi0-supplies"). As *-supply on pd_hsi0, fw_devlink would make
+ * the domain wait for the PMIC (r227/r228: no USB). The device registers the
+ * regulators here; if the domain is on at that point, it casts the votes like Android's
  * exynos_pd_hsi0_probe ("vote on due to the regulators already turned on").
- * gs101_hsi0_lock schützt Anmeldung gegen An/Aus der Domäne.
+ * gs101_hsi0_lock protects registration against power-on/off of the domain.
  */
 static struct exynos_pm_domain *gs101_hsi0_pd;
 static DEFINE_MUTEX(gs101_hsi0_lock);
@@ -556,7 +556,7 @@ static int exynos_pd_power_on(struct generic_pm_domain *domain)
 	if (ret)
 		goto aus;
 
-	/* Android exynos_pd_power_on_pre: erst vdd_hsi, dann 0,85/1,8/3,0 V */
+	/* Android exynos_pd_power_on_pre: first vdd_hsi, then 0.85/1.8/3.0 V */
 	ret = exynos_pd_hsi0_regulators(pd, true);
 	if (ret) {
 		exynos_pd_regulator_disable(pd->supply);
@@ -582,10 +582,10 @@ static int exynos_pd_power_off(struct generic_pm_domain *domain)
 	int ret;
 
 	/*
-	 * Zur Laufzeit ruft genpd dies nur, wenn alle Verbraucher ruhen
-	 * (Kabel ab). Im Systemschlaf kommt der Aufruf auch mit gestecktem
-	 * Kabel: dann melden wir "aus", lassen die Domäne aber an – ohne
-	 * Sichern, SMC und Regler (Android exynos-pd.c, power_down_skipped).
+	 * At runtime genpd only calls this when all consumers are idle
+	 * (cable unplugged). During system sleep the call also comes with the cable
+	 * plugged in: then we report "off" but leave the domain on - without
+	 * saving, SMC and regulators (Android exynos-pd.c, power_down_skipped).
 	 */
 	if (pd->hsi0)
 		mutex_lock(&gs101_hsi0_lock);
@@ -615,7 +615,7 @@ aus:
 	return ret;
 }
 
-/* Das Gerät mit den USB-Schienen (Gegenstück zu Androids exynos-pd_hsi0.c) */
+/* The device with the USB rails (counterpart of Android's exynos-pd_hsi0.c) */
 static int gs101_pd_hsi0_schienen_probe(struct platform_device *pdev)
 {
 	struct exynos_pm_domain *pd = gs101_hsi0_pd;
@@ -637,13 +637,13 @@ static int gs101_pd_hsi0_schienen_probe(struct platform_device *pdev)
 	regmap_read(pd->regmap, pd->status_reg, &status);
 	an = (status & pd->cfg->local_pwr_cfg) == pd->cfg->local_pwr_cfg;
 	for (i = 0; i < ARRAY_SIZE(r); i++) {
-		/* Domäne an (oder Notschalter): Stimme abgeben */
+		/* domain on (or emergency switch): cast the vote */
 		if ((an || !hsi0_schienen) && regulator_enable(r[i]))
 			dev_warn(&pdev->dev, "%s nicht einschaltbar\n",
 				 gs101_hsi0_supplies[i]);
 		pd->hsi0_reg[i] = r[i];
 	}
-	/* mit Notschalter bleiben die Stimmen für immer stehen */
+	/* with the emergency switch the votes stay forever */
 	pd->hsi0_reg_da = hsi0_schienen;
 	mutex_unlock(&gs101_hsi0_lock);
 
@@ -855,9 +855,9 @@ static int exynos_pd_probe(struct platform_device *pdev)
 	on = val & pd->cfg->local_pwr_cfg;
 
 	/*
-	 * idle-ip wie Androids exynos_pd_probe (nur gs101). Android meldet erst
-	 * beim ersten Aus „ruhend“; bei uns ist eine schon ausgeschaltete
-	 * Domäne von Anfang an ruhend (Android startet mit allen Domänen an).
+	 * idle-ip like Android's exynos_pd_probe (gs101 only). Android reports
+	 * "idle" only at the first power-off; here a domain that is already off
+	 * is idle from the start (Android starts with all domains on).
 	 */
 	if (of_device_is_compatible(np, "google,gs101-pd") &&
 	    !of_property_read_bool(np, "skip-idle-ip")) {
@@ -872,8 +872,8 @@ static int exynos_pd_probe(struct platform_device *pdev)
 		gs101_hsi0_pd = pd;
 
 	/*
-	 * Lokal (Pixel 6, S.2.3): HSI0 (USB) vorerst nie abschalten, bis PHY,
-	 * dwc3 und CMU_HSI0 als Verbraucher mit Runtime-PM angehängt sind.
+	 * Local (Pixel 6, S.2.3): never switch off HSI0 (USB) for now, until PHY,
+	 * dwc3 and CMU_HSI0 are attached as consumers with runtime PM.
 	 */
 	if (hsi0_immer_an && on && !strcmp(pd->pd.name, "hsi0"))
 		pd->pd.flags |= GENPD_FLAG_ALWAYS_ON;

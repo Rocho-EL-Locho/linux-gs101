@@ -1568,12 +1568,12 @@ static int genpd_finish_suspend(struct device *dev,
 
 	genpd_lock(genpd);
 	/*
-	 * Lokal (Pixel 6, S.3): War die Domäne schon vor dem Systemschlaf aus
-	 * (alle Geräte laufzeit-suspendiert), bleibt sie beim Aufwachen aus;
-	 * wer sie braucht, schaltet sie über Runtime-PM ein. Sonst schaltet
-	 * genpd nach jedem Aufwachen alle Domänen ein und gleich wieder aus –
-	 * auf gs101 endet diese Folge nach echtem s2idle im Busfehler bzw.
-	 * Stillstand (DPU/DISP/CSIS/PDP/ITP).
+	 * Local (Pixel 6, S.3): if the domain was already off before system sleep
+	 * (all devices runtime-suspended), it stays off on wakeup;
+	 * whoever needs it switches it on via runtime PM. Otherwise
+	 * genpd switches all domains on after every wakeup and right off again -
+	 * on gs101 this sequence ends in a bus error or a
+	 * stall after real s2idle (DPU/DISP/CSIS/PDP/ITP).
 	 */
 	if (!genpd->suspended_count)
 		genpd->stay_off = !genpd_status_on(genpd);

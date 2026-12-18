@@ -409,11 +409,11 @@ config PCIE_GS101
 	depends on PCI_MSI
 	select PCIE_DW_HOST
 	help
-	  PCIe-Kanal 1 (HSI2) des Google Tensor gs101 zum WLAN-Chip BCM4389
-	  im Pixel 6. Baut den Link beim Probe auf (x1 Gen2, INTx, ohne ASPM).
-	  Stellt außerdem die exynos_pcie_*-Funktionen für Googles bcmdhd
-	  bereit (Phase C.2). Dazu Kanal 0 (HSI1) zum Modem für Googles cpif.
-	  Lokal für das Pixel 6, nicht für upstream.
+	  PCIe channel 1 (HSI2) of the Google Tensor gs101 to the BCM4389 WLAN
+	  chip in the Pixel 6. Brings up the link at probe (x1 Gen2, INTx,
+	  without ASPM). Also provides the exynos_pcie_* functions for Google's
+	  bcmdhd (phase C.2). Plus channel 0 (HSI1) to the modem for Google's cpif.
+	  Local for the Pixel 6, not for upstream.
 
 config PCIE_GS101_KUNIT_TEST
 	bool "KUnit-Tests des gs101-PCIe-Treibers" if !KUNIT_ALL_TESTS

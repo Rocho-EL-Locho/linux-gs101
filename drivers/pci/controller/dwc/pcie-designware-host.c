@@ -85,7 +85,7 @@ void dw_handle_msi_irq(struct dw_pcie_rp *pp)
 			generic_handle_demux_domain_irq(pp->irq_domain, irq_off + pos);
 	}
 }
-/* Lokal (Pixel 6, Modem): pcie-gs101 verteilt die MSI aus dem eigenen Handler */
+/* Local (Pixel 6, modem): pcie-gs101 dispatches the MSI from its own handler */
 EXPORT_SYMBOL_GPL(dw_handle_msi_irq);
 
 /* Chained MSI interrupt service routine */

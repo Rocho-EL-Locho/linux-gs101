@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * gs101-PCIe (Modem und WLAN): Ausführer für die Registerabläufe aus
- * pcie-gs101-cal.c sowie LTSSM-Namen und Wiederholungsentscheidung. Rein
- * genug für KUnit (pcie-gs101-seq-test.c), dort mit Speicher statt MMIO.
+ * gs101 PCIe (modem and WLAN): executor for the register sequences from
+ * pcie-gs101-cal.c plus LTSSM names and the retry decision. Pure
+ * enough for KUnit (pcie-gs101-seq-test.c), there with memory instead of MMIO.
  * Phase C.1.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <linux/delay.h>
 #include <linux/errno.h>
@@ -40,7 +40,7 @@ int gs101_pcie_seq_run(void __iomem *const base[GS101_PCIE_RG_COUNT],
 }
 
 static const struct gs101_pcie_op gs101_pcie_core_pre_ops[] = {
-	GS101_PCIE_W(GS101_PCIE_RG_ELBI, 0x054, 0),	/* APP_LTSSM_ENABLE: kein Training vor PERST# */
+	GS101_PCIE_W(GS101_PCIE_RG_ELBI, 0x054, 0),	/* APP_LTSSM_ENABLE: no training before PERST# */
 	GS101_PCIE_W(GS101_PCIE_RG_ELBI, 0x010, 0),	/* IRQ0_EN */
 	GS101_PCIE_W(GS101_PCIE_RG_ELBI, 0x014, 0),	/* IRQ1_EN */
 	GS101_PCIE_W(GS101_PCIE_RG_ELBI, 0x018, 0),	/* IRQ2_EN */
@@ -118,9 +118,9 @@ unsigned int gs101_pcie_suspend_action(bool an, bool ep_da, bool ep_treiber)
 }
 
 /*
- * Für bcmdhds späte PM-Rückrufe: BAR-Zugriffe bei Link aus frieren auf
- * gs101 den Bus ein (Suspend-Spike 2026-10-16). -ENODEV = fremder Kanal
- * oder kein Treiber, 0 = aus, 1 = an.
+ * For bcmdhd's late PM callbacks: BAR accesses with the link down freeze
+ * the bus on gs101 (suspend spike 2026-10-16). -ENODEV = other channel
+ * or no driver, 0 = down, 1 = up.
  */
 int gs101_pcie_link_zustand(int ch_ret, bool inst, bool an)
 {
@@ -185,7 +185,7 @@ enum gs101_pcie_l1ss_tun gs101_pcie_l1ss_step(u32 *maske, bool enable, u32 id, b
 #define L1_SUB_VAL		0xea		/* PCIE_L1_SUB_VAL */
 #define LTR_EN			0x400		/* PCI_EXP_DEVCTL2_LTR_EN */
 #define L12_LTR_THRESHOLD	(0x40a0U << 16)	/* PORT_LINK_L12_LTR_THRESHOLD: 160 × 1024 ns */
-#define RC_TCOMMON		(0x20 << 8)	/* PORT_LINK_TCOMMON_32US (ODER auf die Vorgabe) */
+#define RC_TCOMMON		(0x20 << 8)	/* PORT_LINK_TCOMMON_32US (OR-ed into the default) */
 #define EP_TCOMMON		(0xa << 8)	/* WIFI_COMMON_RESTORE_TIME */
 #define L1SS_ALLE		0xf		/* PORT_LINK_L1SS_ENABLE / WIFI_ALL_PM_ENABEL */
 #define LTR_3MS_3MS		0x10031003	/* MAX_(NO_)SNOOP_LAT_SCALE_MS | …_VALUE_3 */
@@ -228,9 +228,9 @@ const struct gs101_pcie_cfg_seq gs101_pcie_l1ss_aus = {
 };
 
 /*
- * Modem (EP_SAMSUNG_MODEM), Android exynos_pcie_rc_set_l1ss: andere
- * Reihenfolge und Werte als beim WLAN. DEVCTL2 und das Port-Logic-Register
- * 0x70C des Endgeräts spricht auch Android an festen Adressen an.
+ * Modem (EP_SAMSUNG_MODEM), Android exynos_pcie_rc_set_l1ss: different
+ * order and values than for WLAN. Android also accesses DEVCTL2 and the
+ * endpoint's port logic register 0x70C at fixed addresses.
  */
 #define TPOWERON_200US		0xa1		/* PORT_LINK_TPOWERON_200US */
 #define EP_ACK_F_ASPM		0x70c		/* PCIE_ACK_F_ASPM_CONTROL */

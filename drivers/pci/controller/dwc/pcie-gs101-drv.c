@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * PCIe-Controller des Google gs101 (Pixel 6), Kanal 1 (HSI2, „GEN4_1“,
- * Instanz 003) zum WLAN-Chip BCM4389: DesignWare-Glue. Baut beim Probe den
- * Link auf (x1 Gen2, INTx; ASPM L1/L1-Substates nur mit pcie_gs101.l1ss=1,
- * dann schaltet sie bcmdhd über pcie-gs101-exynos.c) und beim
- * Remove/Shutdown wieder ab.
- * Dazu Kanal 0 (HSI1, „GEN4_0“) zum Modem Exynos 5123 (Telefonie M.1): x2,
- * MSI, beim Probe nur der Root-Port; den Link schaltet Googles cpif über
- * exynos_pcie_poweron/poweroff. Unterschiede: struct gs101_pcie_kanal.
- * Reihenfolgen und Werte nach Googles pcie-exynos-rc.c (establish_link,
- * poweron, poweroff, setup_rc) und pcie-exynos-gs101-rc-cal.c; die PHY-
- * Abläufe stehen als Daten in pcie-gs101-cal.c. Phase C.1, Spec
+ * PCIe controller of the Google gs101 (Pixel 6), channel 1 (HSI2, "GEN4_1",
+ * instance 003) to the BCM4389 WLAN chip: DesignWare glue. Brings up the
+ * link at probe (x1 Gen2, INTx; ASPM L1/L1 substates only with pcie_gs101.l1ss=1,
+ * then bcmdhd switches them via pcie-gs101-exynos.c) and takes it down at
+ * remove/shutdown.
+ * Plus channel 0 (HSI1, "GEN4_0") to the Exynos 5123 modem (telephony M.1): x2,
+ * MSI, at probe only the root port; the link is switched by Google's cpif via
+ * exynos_pcie_poweron/poweroff. Differences: struct gs101_pcie_kanal.
+ * Order and values follow Google's pcie-exynos-rc.c (establish_link,
+ * poweron, poweroff, setup_rc) and pcie-exynos-gs101-rc-cal.c; the PHY
+ * sequences are kept as data in pcie-gs101-cal.c. Phase C.1, spec
  * docs/superpowers/specs/2026-10-14-pixel6-c1-pcie-link-design.md.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <linux/bitfield.h>
 #include <linux/bits.h>
@@ -89,14 +89,14 @@
 #define  L1_SUB_VAL			0xea
 #define DBI_COHERENCY_CONTROL_3		0x8e8
 #define  AXCACHE_KOHAERENT		0x10101010	/* Android set_iocc: AxCACHE[1] = 1 */
-#define DBI2_BAR0_MASKE			0x100010	/* Android: „Disable BAR and Expansion ROM BAR“ */
+#define DBI2_BAR0_MASKE			0x100010	/* Android: "Disable BAR and Expansion ROM BAR" */
 #define DBI2_ROM_MASKE			0x100030
 #define GS101_PCIE_DEVICE_ID		0xecec	/* Android: PCI_DEVICE_ID_EXYNOS, + Kanal */
 
 /* SYSREG_HSI1 0x704 (DT: samsung,sysreg), Android PCIE_SYSREG_HSIX_SHARABLE_* */
 #define SYSREG_SHARABLE			GENMASK(1, 0)
 
-/* CMU_HSI2 CONTROLLER_OPTION (Bereich „cmu“ = 0x14400800) */
+/* CMU_HSI2 CONTROLLER_OPTION (region "cmu" = 0x14400800) */
 #define CMU_OSCCLK_AUTO_GATING		BIT(28)
 
 /* PMU PCIE_PHY_CONTROL (DT: samsung,pmu-syscon, Offset 0x3ec4) */
@@ -112,8 +112,8 @@ static const char * const gs101_pcie_state_name[] = {
 };
 
 /*
- * Notschalter: ohne ihn fasst der Treiber Kanal 0 nicht an. Zur Laufzeit
- * wirksam mit „echo 11920000.pcie > /sys/bus/platform/drivers/gs101-pcie/bind“.
+ * Kill switch: without it the driver does not touch channel 0. Takes effect
+ * at runtime with "echo 11920000.pcie > /sys/bus/platform/drivers/gs101-pcie/bind".
  */
 static bool gs101_pcie_mit_modem = true;
 module_param_named(modem, gs101_pcie_mit_modem, bool, 0644);
@@ -166,13 +166,13 @@ static void gs101_pcie_set_state(struct gs101_pcie *p, enum gs101_pcie_state s)
 	unsigned long flags;
 
 	guard(mutex)(&p->lock);
-	/* kein Root-Port-Konfigzugriff überlappt den Wechsel (Wächter, pcie-gs101-exynos.c) */
+	/* no root port config access overlaps the transition (watchdog, pcie-gs101-exynos.c) */
 	raw_spin_lock_irqsave(&p->cfg_lock, flags);
 	WRITE_ONCE(p->state, s);
 	raw_spin_unlock_irqrestore(&p->cfg_lock, flags);
 }
 
-/* OSCCLK-Auto-Gating in CMU_HSI2 (Android: aus während des Link-Aufbaus) */
+/* OSCCLK auto-gating in CMU_HSI2 (Android: off during link bring-up) */
 static void gs101_pcie_osc_gating(struct gs101_pcie *p, bool on)
 {
 	u32 v;
@@ -184,9 +184,9 @@ static void gs101_pcie_osc_gating(struct gs101_pcie *p, bool on)
 }
 
 /*
- * WL_REG_ON (Regler vpcie) getrennt vom Link (C.2): bcmdhd lässt die Firmware
- * bei „wlan0 down“ weiterlaufen („WiFi-Accel“) und schaltet nur den Link –
- * wie Samsungs exynos_pcie_pm_suspend, das WL_REG_ON nicht anfasst.
+ * WL_REG_ON (regulator vpcie) separate from the link (C.2): bcmdhd keeps the
+ * firmware running on "wlan0 down" ("WiFi-Accel") and only switches the link -
+ * like Samsung's exynos_pcie_pm_suspend, which does not touch WL_REG_ON.
  */
 int gs101_pcie_chip_power(struct gs101_pcie *p, bool on)
 {
@@ -201,13 +201,13 @@ int gs101_pcie_chip_power(struct gs101_pcie *p, bool on)
 }
 
 /*
- * Wird dieser Link für L1ss aufgebaut? Fest für die Dauer des Links, weil
- * I/A-Sequenzer, LNKCAP und die L1SS-Fähigkeit des RC nur beim Aufbau gesetzt
- * werden. Voraussetzung ist die Kernel-Zeile „pcie_aspm=off“: sonst schaltet
- * der ASPM-Kern von 7.3 bei der Aufzählung L0s/L1 selbst ein (vor dem
- * Firmware-Download, Plan 3.3). Von hier aus lässt sich das nicht vorab
- * prüfen (pcie_aspm_support_enabled() ist für Module nicht exportiert); der
- * Wächter in pcie-gs101-exynos.c meldet es nach der Aufzählung.
+ * Is this link brought up for L1ss? Fixed for the lifetime of the link, since
+ * the I/A sequencer, LNKCAP and the RC's L1SS capability are only set at
+ * bring-up. Requires the kernel command line "pcie_aspm=off": otherwise the
+ * 7.3 ASPM core enables L0s/L1 itself during enumeration (before the
+ * firmware download, plan 3.3). This cannot be checked in advance from here
+ * (pcie_aspm_support_enabled() is not exported to modules); the
+ * watchdog in pcie-gs101-exynos.c reports it after enumeration.
  */
 static bool gs101_pcie_l1ss_wahl(struct gs101_pcie *p)
 {
@@ -226,10 +226,10 @@ static int gs101_pcie_power_on(struct gs101_pcie *p)
 	bool chip_was_on = p->chip_on;
 	int ret;
 
-	/* Android exynos_pcie_rc_poweron (use-sicd): beschäftigt */
+	/* Android exynos_pcie_rc_poweron (use-sicd): busy */
 	exynos_update_ip_idle_status(p->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 	p->l1ss_link = gs101_pcie_l1ss_wahl(p);
-	p->pci.l1ss_support = p->l1ss_link;	/* sonst löscht dw_pcie_setup_rc() die L1SS-Fähigkeit */
+	p->pci.l1ss_support = p->l1ss_link;	/* otherwise dw_pcie_setup_rc() clears the L1SS capability */
 	ret = regulator_enable(p->vdd18);
 	if (ret)
 		goto err_idle;
@@ -245,7 +245,7 @@ static int gs101_pcie_power_on(struct gs101_pcie *p)
 	ret = clk_bulk_prepare_enable(p->num_clks, p->clks);
 	if (ret)
 		goto err_isol;
-	if (p->l1ss_link) {	/* vor dem ersten Zugriff auf den I/A-Block (core_up) */
+	if (p->l1ss_link) {	/* before the first access to the I/A block (core_up) */
 		ret = clk_bulk_prepare_enable(p->num_ia_clks, p->ia_clks);
 		if (ret)
 			goto err_clks;
@@ -271,7 +271,7 @@ err_idle:
 	return ret;
 }
 
-/* Gegenstück zu gs101_pcie_power_on(), Schritte 4–5 von Link-Aus */
+/* Counterpart of gs101_pcie_power_on(), steps 4-5 of link off */
 static void gs101_pcie_power_off(struct gs101_pcie *p)
 {
 	if (!p->powered)
@@ -299,7 +299,7 @@ static int gs101_pcie_core_up(struct gs101_pcie *p)
 	int ret;
 
 	gpiod_set_value_cansleep(p->perst, 1);
-	/* LTSSM aus (überlebt evtl. einen Warmstart ohne .shutdown), Freigaben 0 */
+	/* LTSSM off (may survive a warm start without .shutdown), enables 0 */
 	memset(p->irq_en, 0, sizeof(p->irq_en));
 	ret = gs101_pcie_seq_run(p->base, &gs101_pcie_core_pre);
 	if (!ret)
@@ -307,16 +307,16 @@ static int gs101_pcie_core_up(struct gs101_pcie *p)
 	if (!ret)
 		ret = gs101_pcie_seq_run(p->base, p->k->phy_config);
 	/*
-	 * Android exynos_pcie_rc_use_ia („Added for CDR Lock“), direkt nach
-	 * phy_config: Hardware-Ablauf für den L1.2-Ausstieg. Nur mit L1ss –
-	 * ohne den Schalter kein Zugriff auf den I/A-Block (Android: immer).
+	 * Android exynos_pcie_rc_use_ia ("Added for CDR Lock"), right after
+	 * phy_config: hardware sequence for the L1.2 exit. Only with L1ss -
+	 * without the switch no access to the I/A block (Android: always).
 	 */
 	if (!ret && p->l1ss_link)
 		ret = gs101_pcie_seq_run(p->base, p->k->ia);
 	if (ret)
 		return ret;
 
-	/* wie Android nur prüfen und melden */
+	/* as on Android, only check and report */
 	p->pll = !readl_poll_timeout(phy + PHY_PLL_LOCK, v, v & PLL_LOCK, 1,
 				     GS101_PCIE_LOCK_TIMEOUT_US);
 	p->cdr = !readl_poll_timeout(phy + PHY_CDR_LOCK, v, v & CDR_LOCK, 1,
@@ -355,7 +355,7 @@ static int gs101_pcie_core_up(struct gs101_pcie *p)
 	return 0;
 }
 
-/* Schritt 11 (Spec 3.3), nach dw_pcie_setup_rc(): wie Android exynos_pcie_setup_rc */
+/* Step 11 (spec 3.3), after dw_pcie_setup_rc(): as Android exynos_pcie_setup_rc */
 static void gs101_pcie_rc_setup(struct gs101_pcie *p)
 {
 	struct dw_pcie *pci = &p->pci;
@@ -372,18 +372,18 @@ static void gs101_pcie_rc_setup(struct gs101_pcie *p)
 	dw_pcie_writew_dbi(pci, PCI_DEVICE_ID, GS101_PCIE_DEVICE_ID + p->k->ch);
 
 	/*
-	 * Ohne L1ss ohne ASPM-Unterstützung melden: 7.3 schaltet auf DT-Plattformen
-	 * L0s/L1 sonst von selbst ein (pcie_aspm_override_default_link_state),
-	 * L1SS blendet der DW-Kern ohnehin aus. Mit L1ss bleibt das ASPM-Feld wie
-	 * bei Android so, wie die Hardware es meldet; der ASPM-Kern muss dann per
-	 * „pcie_aspm=off“ still sein (gs101_pcie_l1ss_wahl).
+	 * Without L1ss report no ASPM support: otherwise 7.3 enables L0s/L1 by
+	 * itself on DT platforms (pcie_aspm_override_default_link_state);
+	 * the DW core hides L1SS anyway. With L1ss the ASPM field stays, as on
+	 * Android, as the hardware reports it; the ASPM core must then be silenced
+	 * with "pcie_aspm=off" (gs101_pcie_l1ss_wahl).
 	 */
 	v = dw_pcie_readl_dbi(pci, exp + PCI_EXP_LNKCAP);
 	v &= ~(PCI_EXP_LNKCAP_L1EL | PCI_EXP_LNKCAP_SLS);
 	if (!p->l1ss_link)
 		v &= ~PCI_EXP_LNKCAP_ASPMS;
 	v |= FIELD_PREP(PCI_EXP_LNKCAP_L1EL, 7);	/* L1-Exit 64 µs */
-	/* Android meldet immer Gen3; das Modem wechselt je Aufbau zwischen Gen1 und Gen3 */
+	/* Android always reports Gen3; the modem switches between Gen1 and Gen3 per bring-up */
 	v |= p->k->modem ? PCI_EXP_LNKCAP_SLS_8_0GB : pci->max_link_speed;
 	dw_pcie_writel_dbi(pci, exp + PCI_EXP_LNKCAP, v);
 
@@ -417,7 +417,7 @@ static bool gs101_pcie_link_up(struct dw_pcie *pci)
 	return p->powered && gs101_pcie_ltssm_up(gs101_pcie_ltssm(p));
 }
 
-/* Schritte 11–13 (Spec 3.3): LTSSM an, auf L0 warten, sonst bis zu 10 Versuche */
+/* Steps 11-13 (spec 3.3): LTSSM on, wait for L0, else up to 10 attempts */
 static int gs101_pcie_start_link(struct dw_pcie *pci)
 {
 	struct gs101_pcie *p = to_gs101_pcie(pci);
@@ -436,7 +436,7 @@ static int gs101_pcie_start_link(struct dw_pcie *pci)
 					 GS101_PCIE_L0_TIMEOUT_US);
 		ltssm &= GS101_LTSSM_MASK;
 		if (!ret) {
-			usleep_range(2800, 3000);	/* Android: Wechsel auf die Zielgeschwindigkeit */
+			usleep_range(2800, 3000);	/* Android: change to the target speed */
 			speed = dw_pcie_readw_dbi(pci, exp + PCI_EXP_LNKSTA) & PCI_EXP_LNKSTA_CLS;
 		}
 		p->last_ltssm = ltssm;
@@ -447,9 +447,9 @@ static int gs101_pcie_start_link(struct dw_pcie *pci)
 			p->tries_last = tries;
 			p->bringups++;
 			/*
-			 * Mit bcmdhd-Runtime-PM kommt der Link nach jedem
-			 * Leerlauf neu hoch: nur Auffälliges melden, der Rest
-			 * steht in debugfs (status).
+			 * With bcmdhd runtime PM the link comes up again after
+			 * every idle period: report only anomalies, the rest
+			 * is in debugfs (status).
 			 */
 			if (tries > 1)
 				dev_info(p->dev, "Link oben: Gen%u nach %u Versuchen, PLL %d CDR %d OC %d\n",
@@ -483,7 +483,7 @@ static int gs101_pcie_start_link(struct dw_pcie *pci)
 	}
 }
 
-/* Android send_pme_turn_off: Endgerät in L2/L3 Ready, begrenzt warten */
+/* Android send_pme_turn_off: endpoint to L2/L3 Ready, bounded wait */
 static void gs101_pcie_pme_turn_off(struct gs101_pcie *p)
 {
 	u32 v;
@@ -504,9 +504,9 @@ static void gs101_pcie_pme_turn_off(struct gs101_pcie *p)
 }
 
 /*
- * Android exynos_pcie_set_ready_cto_recovery: nach einer Störung (Link-Abbruch,
- * Completion-Timeout) das Endgerät in den Reset und das Training anhalten. Den
- * Rest räumt gs101_pcie_link_off() vor dem nächsten Aufbau ab.
+ * Android exynos_pcie_set_ready_cto_recovery: after a fault (link down,
+ * completion timeout) put the endpoint into reset and stop training. The
+ * rest is cleaned up by gs101_pcie_link_off() before the next bring-up.
  */
 void gs101_pcie_abschuetteln(struct gs101_pcie *p)
 {
@@ -515,7 +515,7 @@ void gs101_pcie_abschuetteln(struct gs101_pcie *p)
 		elbi_w(p, ELBI_APP_LTSSM_ENABLE, 0);
 }
 
-/* Für cpif bei einer Störung (Android exynos_pcie_rc_register_dump, gekürzt) */
+/* For cpif on a fault (Android exynos_pcie_rc_register_dump, shortened) */
 void gs101_pcie_melden(struct gs101_pcie *p)
 {
 	struct dw_pcie *pci = &p->pci;
@@ -533,7 +533,7 @@ void gs101_pcie_melden(struct gs101_pcie *p)
 		 elbi_r(p, ELBI_IRQ0), elbi_r(p, ELBI_IRQ1), elbi_r(p, ELBI_IRQ2));
 }
 
-/* Link-Aus (Spec 3.4); auch bei endgültigem Scheitern und beim Shutdown */
+/* Link off (spec 3.4); also on final failure and at shutdown */
 void gs101_pcie_link_off(struct gs101_pcie *p)
 {
 	u32 v;
@@ -542,7 +542,7 @@ void gs101_pcie_link_off(struct gs101_pcie *p)
 		gs101_pcie_set_state(p, GS101_PCIE_AUS);
 		return;
 	}
-	/* erst die Freigaben, dann der Zustand: sonst meldete der Handler IRQ_NONE */
+	/* enables first, then the state: otherwise the handler would report IRQ_NONE */
 	memset(p->irq_en, 0, sizeof(p->irq_en));
 	elbi_w(p, ELBI_IRQ0_EN, 0);
 	elbi_w(p, ELBI_IRQ1_EN, 0);
@@ -554,10 +554,10 @@ void gs101_pcie_link_off(struct gs101_pcie *p)
 	if (v >= GS101_LTSSM_RCVRY_LOCK && v <= GS101_LTSSM_L1_IDLE)
 		gs101_pcie_pme_turn_off(p);
 
-	/* die L1ss-Register sind mit dem Link weg; bcmdhd schaltet nach dem Aufbau neu ein */
+	/* the L1ss registers are gone with the link; bcmdhd re-enables after bring-up */
 	p->l1ss_an = false;
 	p->l1ss_fremd = false;
-	if (p->l1ss_link)	/* Android poweroff: „Disable history buffer“ */
+	if (p->l1ss_link)	/* Android poweroff: "Disable history buffer" */
 		elbi_w(p, ELBI_STATE_HISTORY_CHECK,
 		       elbi_r(p, ELBI_STATE_HISTORY_CHECK) & ~HISTORY_BUFFER_ENABLE);
 
@@ -572,7 +572,7 @@ void gs101_pcie_link_off(struct gs101_pcie *p)
 	gs101_pcie_power_off(p);
 }
 
-/* Link und Chip aus: Remove, Shutdown, gescheiterter Probe */
+/* Link and chip off: remove, shutdown, failed probe */
 static void gs101_pcie_all_off(struct gs101_pcie *p)
 {
 	gs101_pcie_link_off(p);
@@ -591,9 +591,9 @@ static int gs101_pcie_host_init(struct dw_pcie_rp *pp)
 		return dev_err_probe(p->dev, ret, "Einschalten fehlgeschlagen\n");
 	if (p->k->modem) {
 		/*
-		 * Das Modem ist noch aus: wie Androids Probe (resumed_phydown)
-		 * nur Takte an, Freigaben 0, PHY abgeschaltet. PERST# bleibt
-		 * gesetzt, die DBI-Register gehen auch so.
+		 * The modem is still off: like Android's probe (resumed_phydown)
+		 * only clocks on, enables 0, PHY powered down. PERST# stays
+		 * asserted, the DBI registers work anyway.
 		 */
 		memset(p->irq_en, 0, sizeof(p->irq_en));
 		ret = gs101_pcie_seq_run(p->base, &gs101_pcie_core_pre);
@@ -607,9 +607,9 @@ static int gs101_pcie_host_init(struct dw_pcie_rp *pp)
 		return dev_err_probe(p->dev, ret, "PHY/Controller-Init fehlgeschlagen\n");
 	}
 	/*
-	 * Erst jetzt anfordern: core_up hat die ELBI-Freigaben gelöscht, die
-	 * Leitung ist ruhig. Vorher könnte ein vom Bootloader hinterlassener
-	 * Pegel während der 200 ms WL_REG_ON-Verzögerung als unbehandelt gelten.
+	 * Request only now: core_up has cleared the ELBI enables, the
+	 * line is quiet. Before that, a level left by the bootloader could
+	 * count as unhandled during the 200 ms WL_REG_ON delay.
 	 */
 	if (!p->irq_requested) {
 		ret = devm_request_irq(p->dev, p->irq, gs101_pcie_irq, IRQF_SHARED,
@@ -623,7 +623,7 @@ static int gs101_pcie_host_init(struct dw_pcie_rp *pp)
 	return 0;
 }
 
-/* Schritt 14 (Spec 3.3): nach der Aufzählung */
+/* Step 14 (spec 3.3): after enumeration */
 static void gs101_pcie_host_post_init(struct dw_pcie_rp *pp)
 {
 	struct gs101_pcie *p = to_gs101_pcie(to_dw_pcie_from_pp(pp));
@@ -639,10 +639,10 @@ static void gs101_pcie_host_post_init(struct dw_pcie_rp *pp)
 	}
 	gs101_pcie_osc_gating(p, true);
 	/*
-	 * Erst alte Statusbits quittieren (ELBI überlebt das Aus, z. B. ein
-	 * Link-Abbruch vom letzten unbind), dann „an“, dann freigeben: Sonst
-	 * stünde die Pegel-SPI sofort an, während der Handler noch IRQ_NONE
-	 * meldet (Review C.1).
+	 * First acknowledge old status bits (ELBI survives power-off, e.g. a
+	 * link down from the last unbind), then "an", then enable: otherwise
+	 * the level SPI would be asserted immediately while the handler still
+	 * reports IRQ_NONE (review C.1).
 	 */
 	elbi_w(p, ELBI_IRQ0, elbi_r(p, ELBI_IRQ0));
 	elbi_w(p, ELBI_IRQ1, elbi_r(p, ELBI_IRQ1));
@@ -658,8 +658,8 @@ static void gs101_pcie_host_post_init(struct dw_pcie_rp *pp)
 }
 
 /*
- * C.2: Aufbau ohne dw_pcie_host_init() (keine devm-Neuzuteilung) für
- * exynos_pcie_pm_resume(): wie Samsungs exynos_pcie_rc_poweron.
+ * C.2: bring-up without dw_pcie_host_init() (no devm reallocation) for
+ * exynos_pcie_pm_resume(): like Samsung's exynos_pcie_rc_poweron.
  */
 int gs101_pcie_bring_up(struct gs101_pcie *p)
 {
@@ -681,7 +681,7 @@ int gs101_pcie_bring_up(struct gs101_pcie *p)
 	return 0;
 }
 
-/* Modem: Root-Port ist aufgezählt, bis cpif den Link verlangt, alles aus */
+/* Modem: root port is enumerated; everything off until cpif requests the link */
 static void gs101_pcie_modem_post_init(struct dw_pcie_rp *pp)
 {
 	struct gs101_pcie *p = to_gs101_pcie(to_dw_pcie_from_pp(pp));
@@ -695,7 +695,7 @@ static void gs101_pcie_host_deinit(struct dw_pcie_rp *pp)
 	gs101_pcie_all_off(to_gs101_pcie(to_dw_pcie_from_pp(pp)));
 }
 
-/* kein MSI in C.1 (Android: use-msi = "false"); INTx über interrupt-map */
+/* no MSI in C.1 (Android: use-msi = "false"); INTx via interrupt-map */
 static int gs101_pcie_msi_init(struct dw_pcie_rp *pp)
 {
 	return 0;
@@ -714,9 +714,9 @@ static const struct dw_pcie_ops gs101_pcie_dw_ops = {
 };
 
 /*
- * Modem: MSI über den Empfänger im DesignWare-Kern (iMSI-RX). Seine Leitung
- * ist dieselbe SPI wie ELBI – der eigene Handler verteilt die MSI, deshalb
- * meldet der Probe dem Kern keine MSI-Leitung (pp.msi_irq[0] < 0).
+ * Modem: MSI via the receiver in the DesignWare core (iMSI-RX). Its line
+ * is the same SPI as ELBI - our own handler dispatches the MSI, so the
+ * probe reports no MSI line to the core (pp.msi_irq[0] < 0).
  */
 static const struct dw_pcie_host_ops gs101_pcie_modem_host_ops = {
 	.init = gs101_pcie_host_init,
@@ -725,9 +725,9 @@ static const struct dw_pcie_host_ops gs101_pcie_modem_host_ops = {
 };
 
 /*
- * Beim Probe kein Training, nur Androids exynos_pcie_setup_rc vor der
- * Aufzählung: Es blendet BAR0 und ROM des Root-Ports aus, die sonst den Anfang
- * des Speicherfensters belegten (dort liegt bei Android BAR0 des Modems).
+ * No training at probe, only Android's exynos_pcie_setup_rc before
+ * enumeration: it hides BAR0 and ROM of the root port, which would otherwise
+ * occupy the start of the memory window (where Android puts the modem's BAR0).
  */
 static int gs101_pcie_modem_start_link(struct dw_pcie *pci)
 {
@@ -741,9 +741,9 @@ static const struct dw_pcie_ops gs101_pcie_modem_dw_ops = {
 };
 
 /*
- * Android exynos_pcie_msi_post_process: Die ELBI-Leitung meldet nur die
- * steigende Flanke. Kommt während des Abarbeitens eine weitere MSI, bliebe sie
- * liegen; kurz alles sperren und wieder freigeben erzeugt eine neue Flanke.
+ * Android exynos_pcie_msi_post_process: the ELBI line only signals the
+ * rising edge. If another MSI arrives during processing it would stay
+ * pending; briefly masking everything and unmasking creates a new edge.
  */
 static void gs101_pcie_msi(struct gs101_pcie *p)
 {
@@ -762,12 +762,12 @@ static void gs101_pcie_msi(struct gs101_pcie *p)
 }
 
 /*
- * Geteilt mit dem INTx des Endgeräts und den Root-Port-Diensten (PME, AER,
- * bwctrl) auf derselben SPI. Quittiert wie Android alle ELBI-Statusbits,
- * meldet aber nur bei gesetzten UND freigegebenen Bits IRQ_HANDLED (IRQ2
- * steht dauerhaft auf 0x30000000) – sonst erkennte Linux eine hängende
- * Leitung nie (Review C.1). Keine automatische Rettung in C.1: Link-Abbruch
- * einmal melden, dann seine Freigabe abschalten.
+ * Shared with the endpoint's INTx and the root port services (PME, AER,
+ * bwctrl) on the same SPI. Acknowledges all ELBI status bits as Android does,
+ * but reports IRQ_HANDLED only for bits that are set AND enabled (IRQ2
+ * permanently reads 0x30000000) - otherwise Linux would never detect a stuck
+ * line (review C.1). No automatic recovery in C.1: report link down
+ * once, then disable its enable bit.
  */
 static irqreturn_t gs101_pcie_irq(int irq, void *data)
 {
@@ -905,21 +905,21 @@ static int gs101_pcie_probe(struct platform_device *pdev)
 	p->ia_ok = true;
 	for (i = 0; i < GS101_PCIE_RG_COUNT; i++) {
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, rg_names[i]);
-		/* I/A fehlt in einem älteren DT: Treiber läuft, nur L1ss nicht */
+		/* I/A missing in an older DT: driver runs, only L1ss does not */
 		if (!res && i == GS101_PCIE_RG_IA) {
 			p->ia_ok = false;
 			continue;
 		}
-		/* der I/A-Ablauf bekommt die Basen des Kanals als feste Werte */
+		/* the I/A sequence gets the channel's bases as fixed values */
 		if (res && p->k->phys[i] && res->start != p->k->phys[i])
 			p->ia_ok = false;
 		p->base[i] = devm_platform_ioremap_resource_byname(pdev, rg_names[i]);
 		if (IS_ERR(p->base[i]))
 			return PTR_ERR(p->base[i]);
 	}
-	/* sonst fordert dw_pcie_get_resources() „elbi“ ein zweites Mal an (-EBUSY) */
+	/* otherwise dw_pcie_get_resources() requests "elbi" a second time (-EBUSY) */
 	p->pci.elbi_base = p->base[GS101_PCIE_RG_ELBI];
-	/* nur ein Wort in CMU_HSI2, die der Takttreiber schon belegt: nicht anfordern */
+	/* only one word in CMU_HSI2, which the clock driver already owns: do not request */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cmu");
 	if (!res && !p->k->modem)
 		return dev_err_probe(dev, -EINVAL, "Bereich „cmu“ fehlt\n");
@@ -944,9 +944,9 @@ static int gs101_pcie_probe(struct platform_device *pdev)
 	if (p->num_clks < 0)
 		return dev_err_probe(dev, p->num_clks, "Takte fehlen\n");
 	/*
-	 * Die Takte des I/A-Blocks stehen im DT am Ende (Namen „ia…“) und
-	 * laufen nur an einem Link mit L1ss – ohne den Schalter bleibt die
-	 * Taktliste, wie sie war.
+	 * The clocks of the I/A block are at the end in the DT (names "ia...") and
+	 * only run on a link with L1ss - without the switch the clock list
+	 * stays as it was.
 	 */
 	while (p->num_clks > 0 && p->clks[p->num_clks - 1].id &&
 	       str_has_prefix(p->clks[p->num_clks - 1].id, "ia")) {
@@ -987,8 +987,8 @@ static int gs101_pcie_probe(struct platform_device *pdev)
 		return ret;
 
 	/*
-	 * Android exynos_pcie_rc_probe: mit use-sicd = "true" ein idle-ip,
-	 * gleich ruhend; beschäftigt, solange der Link versorgt ist.
+	 * Android exynos_pcie_rc_probe: with use-sicd = "true" an idle-ip,
+	 * idle right away; busy as long as the link is powered.
 	 */
 	if (of_property_match_string(dev->of_node, "use-sicd", "true") == 0) {
 		p->idle_ip = exynos_get_idle_ip_index(dev_name(dev));
@@ -1011,10 +1011,10 @@ static void gs101_pcie_remove(struct platform_device *pdev)
 
 	gs101_pcie_compat_detach(p);
 	dw_pcie_host_deinit(&p->pci.pp);	/* ruft gs101_pcie_host_deinit() */
-	gs101_pcie_compat_release(p);	/* erst jetzt: IRQ ist still, keine neue Ereignis-Arbeit */
+	gs101_pcie_compat_release(p);	/* only now: IRQ is quiet, no new event work */
 }
 
-/* vor Neustart/Ausschalten: Chip aus, PHY isoliert (Bootloader-Ausgangszustand) */
+/* before reboot/power-off: chip off, PHY isolated (bootloader initial state) */
 static void gs101_pcie_shutdown(struct platform_device *pdev)
 {
 	struct gs101_pcie *p = platform_get_drvdata(pdev);
@@ -1031,11 +1031,11 @@ static const struct of_device_id gs101_pcie_of_match[] = {
 MODULE_DEVICE_TABLE(of, gs101_pcie_of_match);
 
 /*
- * Android exynos_pcie_rc_suspend_noirq: mit Link aus die PHY isolieren. Bei
- * uns nach gs101_pcie_power_off() schon so; nach resumed_phydown steht sie wie
- * bei Android auf Bypass und wird hier wieder isoliert. Ein Link, der noch
- * oben ist (kein Abonnent hat ihn abgeschaltet), bleibt wie bei Android
- * unberührt.
+ * Android exynos_pcie_rc_suspend_noirq: with the link down, isolate the PHY.
+ * Here that is already the case after gs101_pcie_power_off(); after
+ * resumed_phydown it is in bypass as on Android and is isolated again here.
+ * A link that is still up (no subscriber switched it off) stays untouched,
+ * as on Android.
  */
 static int gs101_pcie_suspend_noirq(struct device *dev)
 {
@@ -1047,13 +1047,13 @@ static int gs101_pcie_suspend_noirq(struct device *dev)
 }
 
 /*
- * Android exynos_pcie_rc_resumed_phydown (resume_noirq bei Link aus): nach dem
- * Systemschlaf steht die PHY im Reset-Zustand des Blocks, nicht im
- * abgeschalteten. Takte an, Interrupt-Freigaben 0, Bypass, OSCCLK-Gating aus,
- * CAL phy_all_pwrdn, Takte aus. Das Gating bleibt wie bei Android aus, bis der
- * Link aufgebaut wird; den Bypass nimmt .complete wieder zurück.
- * TCXO_BUF_CTRL (PMU 0x3C10) prüft Android hier und setzt fehlende Bits
- * (Maske 0x40C, pcie-exynos-rc.c:2692-2702); gelesen 2026-11-24: 0xf0f.
+ * Android exynos_pcie_rc_resumed_phydown (resume_noirq with link down): after
+ * system sleep the PHY is in the block's reset state, not powered down.
+ * Clocks on, interrupt enables 0, bypass, OSCCLK gating off,
+ * CAL phy_all_pwrdn, clocks off. Gating stays off as on Android until the
+ * link is brought up; .complete reverts the bypass.
+ * Android checks TCXO_BUF_CTRL (PMU 0x3C10) here and sets missing bits
+ * (mask 0x40C, pcie-exynos-rc.c:2692-2702); read 2026-11-24: 0xf0f.
  */
 #define PMU_TCXO_BUF_CTRL		0x3c10
 #define PMU_TCXO_CHECK_MASK		0x40c
@@ -1065,7 +1065,7 @@ static int gs101_pcie_resume_noirq(struct device *dev)
 
 	if (READ_ONCE(p->state) == GS101_PCIE_AN || p->powered)
 		return 0;
-	if (p->k->modem && !p->schienen)	/* Modem aus: PHY ohne Strom, nichts abzuschalten */
+	if (p->k->modem && !p->schienen)	/* modem off: PHY unpowered, nothing to switch off */
 		return 0;
 	if (clk_bulk_prepare_enable(p->num_clks, p->clks)) {
 		dev_warn(dev, "resumed_phydown: Takte nicht an\n");
@@ -1090,10 +1090,10 @@ static int gs101_pcie_resume_noirq(struct device *dev)
 }
 
 /*
- * Android exynos_pcie_suspend_prepare/exynos_pcie_resume_complete (Kanal 1:
- * use-phy-isol-en): vor dem Schlaf Bypass, nach dem Aufwachen bei Link aus
- * wieder isolieren. Ohne .complete bliebe die PHY nach jedem Aufwachen ohne
- * Link-Aufbau (WLAN aus) im Bypass.
+ * Android exynos_pcie_suspend_prepare/exynos_pcie_resume_complete (channel 1:
+ * use-phy-isol-en): bypass before sleep, isolate again after wake-up with the
+ * link down. Without .complete the PHY would stay in bypass after every wake-up
+ * without link bring-up (WLAN off).
  */
 static int gs101_pcie_prepare(struct device *dev)
 {

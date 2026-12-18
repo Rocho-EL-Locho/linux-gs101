@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * gs101-PCIe: Kompatibilitätsschicht für Googles bcmdhd an Kanal 1 (Phase C.2,
- * Spec docs/superpowers/specs/2026-10-14-pixel6-c2-wlan-bcmdhd-design.md 3.3)
- * und für Googles Modemtreiber cpif an Kanal 0 (Telefonie M.1, weiter unten).
- * Die sechs exynos_pcie_*-Funktionen, die bcmdhd aus Samsungs pcie-exynos-rc.c
- * erwartet, mit derselben Semantik wie exynos_pcie_rc_poweron/poweroff:
- * Aus/An lässt das PCI-Gerät bestehen (bcmdhd stellt seine Konfiguration
- * selbst wieder her); nur ein Endgerät ohne Treiber wird entfernt.
- * Dazu ASPM L1 / L1-Substates wie Androids exynos_pcie_rc_set_l1ss() für
- * EP_BCM_WIFI, hinter dem Schalter pcie_gs101.l1ss (Vorgabe 0 = aus, wie
- * Androids use-l1ss = "false"): Plan
+ * gs101 PCIe: compatibility layer for Google's bcmdhd on channel 1 (phase C.2,
+ * spec docs/superpowers/specs/2026-10-14-pixel6-c2-wlan-bcmdhd-design.md 3.3)
+ * and for Google's modem driver cpif on channel 0 (telephony M.1, further down).
+ * The six exynos_pcie_* functions that bcmdhd expects from Samsung's pcie-exynos-rc.c,
+ * with the same semantics as exynos_pcie_rc_poweron/poweroff:
+ * off/on keeps the PCI device (bcmdhd restores its configuration
+ * itself); only an endpoint without driver is removed.
+ * Plus ASPM L1 / L1 substates as Android's exynos_pcie_rc_set_l1ss() for
+ * EP_BCM_WIFI, behind the switch pcie_gs101.l1ss (default 0 = off, like
+ * Android's use-l1ss = "false"): plan
  * docs/wlan/2026-11-24-pcie-l1ss-portierungsplan.md.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #include <linux/bits.h>
 #include <linux/debugfs.h>
@@ -35,8 +35,8 @@
 #include "pcie-gs101.h"
 
 /*
- * Je Kanal die Instanz; die Sperre serialisiert auch alle An/Aus-Aufrufe.
- * Getrennt, damit ein hakender Link-Aufbau zum Modem das WLAN nicht aufhält.
+ * The instance per channel; the lock also serialises all on/off calls.
+ * Separate so that a stuck link bring-up to the modem does not hold up WLAN.
  */
 static struct gs101_pcie_ch {
 	struct mutex lock;
@@ -63,10 +63,10 @@ static struct pci_dev *gs101_pcie_ep(struct pci_dev *rp)
 }
 
 /*
- * Wie Samsungs skip_config: im Zustand „aus“ kein DBI-Zugriff auf den
- * Root-Port (Takte aus → Hänger), Lesen liefert ~0. Prüfung und Zugriff
- * unter cfg_lock, den auch gs101_pcie_set_state() nimmt – so überlappt kein
- * Zugriff den Wechsel nach „aus“. Bus 1: gs101_pcie_child_read/_write.
+ * Like Samsung's skip_config: in state "aus" no DBI access to the
+ * root port (clocks off → hang), reads return ~0. Check and access
+ * under cfg_lock, which gs101_pcie_set_state() also takes - so no
+ * access overlaps the transition to "aus". Bus 1: gs101_pcie_child_read/_write.
  */
 static int gs101_pcie_own_read(struct pci_bus *bus, unsigned int devfn, int where,
 			       int size, u32 *val)
@@ -107,14 +107,14 @@ static struct pci_ops gs101_pcie_root_ops = {
 };
 
 /*
- * Bus 1 wie Samsungs exynos_pcie_rc_{rd,wr}_other_conf_new: Bei Link aus
- * gelingt der Zugriff ohne Wirkung, Lesen liefert 0 (dort bleibt *val
- * unberührt, der PCI-Kern hat es mit 0 vorbelegt). bcmdhd schaltet den Link
- * in seinem .suspend ab und erst in .resume wieder an; dazwischen liest der
- * PCI-Kern in resume_noirq PMCSR. Mit ~0 (DW-Vorgabe) meldet er bei jedem
- * Aufwachen „Unable to change power state from D3hot to D0, device
- * inaccessible“, mit 0 sieht er wie unter Android D0 und schweigt; das
- * Endgerät weckt bcmdhd danach selbst (pci_set_power_state liest neu).
+ * Bus 1 like Samsung's exynos_pcie_rc_{rd,wr}_other_conf_new: with the link
+ * down the access succeeds without effect, reads return 0 (there *val stays
+ * untouched; the PCI core pre-set it to 0). bcmdhd switches the link off
+ * in its .suspend and only on again in .resume; in between the PCI core
+ * reads PMCSR in resume_noirq. With ~0 (DW default) it reports on every
+ * wake-up "Unable to change power state from D3hot to D0, device
+ * inaccessible"; with 0 it sees D0 as under Android and stays silent; the
+ * endpoint is woken by bcmdhd itself afterwards (pci_set_power_state re-reads).
  */
 static int gs101_pcie_child_read(struct pci_bus *bus, unsigned int devfn, int where,
 				 int size, u32 *val)
@@ -211,7 +211,7 @@ EXPORT_SYMBOL_GPL(exynos_pcie_pm_resume);
 
 static void gs101_pcie_l1ss_ruecknahme(struct gs101_pcie *p, struct pci_dev *ep);
 
-/* Link aus, Chip bleibt versorgt; Endgerät ohne Treiber entfernen. Unter der Kanalsperre. */
+/* Link off, chip stays powered; remove endpoint without driver. Under the channel lock. */
 static void gs101_pcie_suspend_locked(struct gs101_pcie *p)
 {
 	struct pci_dev *rp, *ep;
@@ -220,10 +220,10 @@ static void gs101_pcie_suspend_locked(struct gs101_pcie *p)
 	rp = gs101_pcie_rp(p);
 	ep = gs101_pcie_ep(rp);
 	/*
-	 * bcmdhd schaltet L1ss vor seinem Link-Aus selbst ab. Auf den übrigen
-	 * Wegen (debugfs „aus“, rmmod) hier, damit der gesicherte Root-Port
-	 * kein ASPM enthält: Nach dem Aufbau ist L1ss wie bei Android aus, bis
-	 * bcmdhd es wieder einschaltet.
+	 * bcmdhd switches L1ss off itself before its link off. On the other
+	 * paths (debugfs "aus", rmmod) it is done here, so that the saved root
+	 * port contains no ASPM: after bring-up L1ss is off as on Android until
+	 * bcmdhd switches it on again.
 	 */
 	gs101_pcie_l1ss_ruecknahme(p, ep);
 	act = gs101_pcie_suspend_action(READ_ONCE(p->state) == GS101_PCIE_AN, ep,
@@ -239,7 +239,7 @@ static void gs101_pcie_suspend_locked(struct gs101_pcie *p)
 	pci_dev_put(rp);
 }
 
-/* wie Samsungs exynos_pcie_rc_poweroff: nur der Link, WL_REG_ON bleibt */
+/* like Samsung's exynos_pcie_rc_poweroff: only the link, WL_REG_ON stays */
 void exynos_pcie_pm_suspend(int ch_num)
 {
 	if (gs101_pcie_compat_ch(ch_num))
@@ -260,9 +260,9 @@ int gs101_pcie_link_an(int ch_num)
 EXPORT_SYMBOL_GPL(gs101_pcie_link_an);
 
 /*
- * Für bcmdhds dhd_wlan_power(): an = WL_REG_ON an (Link folgt mit
- * pm_resume); aus = Link aus wie pm_suspend, dann WL_REG_ON aus – die
- * Firmware ist danach weg, das Endgerät ohne Treiber entfernt.
+ * For bcmdhd's dhd_wlan_power(): on = WL_REG_ON on (link follows with
+ * pm_resume); off = link off like pm_suspend, then WL_REG_ON off - the
+ * firmware is gone afterwards, the endpoint without driver removed.
  */
 int gs101_pcie_wlan_power(int ch_num, int on)
 {
@@ -282,10 +282,10 @@ int gs101_pcie_wlan_power(int ch_num, int on)
 EXPORT_SYMBOL_GPL(gs101_pcie_wlan_power);
 
 /*
- * ASPM L1 / L1-Substates (Plan 1.3–1.6). Schalter l1ss: 0 = wie bisher (kein
- * Register wird angefasst, Rückgabe 0), 1 = wie Android. Die Sperrmaske wird
- * in beiden Fällen nachgeführt, damit debugfs die Aufrufe von bcmdhd zeigt
- * und ein Einschalten zur Laufzeit den richtigen Stand vorfindet.
+ * ASPM L1 / L1 substates (plan 1.3-1.6). Switch l1ss: 0 = as before (no
+ * register is touched, returns 0), 1 = as on Android. The block mask is
+ * updated in both cases so that debugfs shows bcmdhd's calls and enabling
+ * it at runtime finds the correct state.
  */
 static bool gs101_pcie_l1ss;
 
@@ -299,7 +299,7 @@ struct gs101_pcie_l1ss_ctx {
 	struct pci_dev *ep;
 };
 
-/* RC über DBI wie Androids rd/wr_own_conf, EP über den Bus; Link ist an (pm_lock) */
+/* RC via DBI like Android's rd/wr_own_conf, EP via the bus; link is up (pm_lock) */
 static int gs101_pcie_l1ss_rd(void *data, bool ep, u32 off, u32 *val)
 {
 	struct gs101_pcie_l1ss_ctx *c = data;
@@ -326,8 +326,8 @@ static const struct gs101_pcie_cfg_io gs101_pcie_l1ss_io = {
 };
 
 /*
- * Android schreibt an feste Offsets; hier vorher gegen die Capability-Listen
- * geprüft. Beim Modem sucht Android die des Endgeräts (@basen, s. cfg_op).
+ * Android writes to fixed offsets; here checked against the capability lists
+ * first. For the modem Android searches those of the endpoint (@basen, see cfg_op).
  */
 static int gs101_pcie_l1ss_offsets(struct gs101_pcie *p, struct pci_dev *ep,
 				   u32 basen[GS101_PCIE_CFG_BASEN])
@@ -349,9 +349,9 @@ static int gs101_pcie_l1ss_offsets(struct gs101_pcie *p, struct pci_dev *ep,
 }
 
 /*
- * Wächter (Plan Schritt 3): Stehen ASPM-Bits in LNKCTL, ohne dass diese
- * Schicht sie gesetzt hat, war der ASPM-Kern oder ein anderer am Werk –
- * melden und L1ss gesperrt lassen, bis der Link neu aufgebaut ist.
+ * Watchdog (plan step 3): if ASPM bits are set in LNKCTL without this
+ * layer having set them, the ASPM core or someone else was at work -
+ * report and keep L1ss blocked until the link is brought up again.
  */
 static bool gs101_pcie_l1ss_waechter(struct gs101_pcie *p, struct pci_dev *ep)
 {
@@ -370,7 +370,7 @@ static bool gs101_pcie_l1ss_waechter(struct gs101_pcie *p, struct pci_dev *ep)
 	return true;
 }
 
-/* Einschaltfolge (Android set_l1ss, enable, Maske 0). Unter der Kanalsperre, Link an, @ep da. */
+/* Power-on sequence (Android set_l1ss, enable, mask 0). Under the channel lock, link up, @ep present. */
 static int gs101_pcie_l1ss_einschalten(struct gs101_pcie *p, struct pci_dev *ep)
 {
 	struct gs101_pcie_l1ss_ctx c = { p, ep };
@@ -386,7 +386,7 @@ static int gs101_pcie_l1ss_einschalten(struct gs101_pcie *p, struct pci_dev *ep)
 		return ret;
 	if (gs101_pcie_l1ss_waechter(p, ep))
 		return -EPERM;
-	p->l1ss_an = true;	/* ab jetzt können Bits stehen, auch wenn die Folge abbricht */
+	p->l1ss_an = true;	/* from now on bits may be set, even if the sequence aborts */
 	p->l1ss_ein++;
 	ret = gs101_pcie_cfg_run(p->k->l1ss_ein, &gs101_pcie_l1ss_io, &c, true, basen);
 	if (ret)
@@ -394,7 +394,7 @@ static int gs101_pcie_l1ss_einschalten(struct gs101_pcie *p, struct pci_dev *ep)
 	return ret;
 }
 
-/* Ausschaltfolge, falls eingeschaltet; die Sperrmaske bleibt. Unter der Kanalsperre. */
+/* Power-off sequence, if enabled; the block mask stays. Under the channel lock. */
 static void gs101_pcie_l1ss_ruecknahme(struct gs101_pcie *p, struct pci_dev *ep)
 {
 	struct gs101_pcie_l1ss_ctx c = { p, ep };
@@ -405,7 +405,7 @@ static void gs101_pcie_l1ss_ruecknahme(struct gs101_pcie *p, struct pci_dev *ep)
 		return;
 	p->l1ss_ausg++;
 	if (ep && gs101_pcie_l1ss_offsets(p, ep, basen))
-		ep = NULL;	/* Endgerät antwortet nicht: wenigstens den Root-Port */
+		ep = NULL;	/* endpoint does not answer: at least the root port */
 	ret = gs101_pcie_cfg_run(p->k->l1ss_aus, &gs101_pcie_l1ss_io, &c, !!ep, basen);
 	if (ret)
 		dev_err(p->dev, "L1ss: Ausschaltfolge abgebrochen (%d)\n", ret);
@@ -413,11 +413,11 @@ static void gs101_pcie_l1ss_ruecknahme(struct gs101_pcie *p, struct pci_dev *ep)
 }
 
 /*
- * Android exynos_pcie_l1_exit (:3774–3826): nur bei freier Sperrmaske den
- * Link per Software aus L1 holen, bis 300 × 10 µs auf L0 warten, zurück in
- * den Hardware-Modus. Statt Androids eigenem Spinlock cfg_lock: der hält
- * zugleich den Zustand „an“ fest (ELBI ohne Takt hinge). bcmdhd ruft die
- * Funktion in unserem Bau nicht auf.
+ * Android exynos_pcie_l1_exit (:3774-3826): only with a clear block mask
+ * pull the link out of L1 by software, wait up to 300 × 10 µs for L0, back to
+ * hardware mode. Instead of Android's own spinlock, cfg_lock: it also
+ * pins the state "an" (ELBI without clock would hang). bcmdhd does not
+ * call this function in our build.
  */
 #define GS101_PCIE_L1_EXIT_TRIES	300	/* MAX_L1_EXIT_TIMEOUT */
 
@@ -465,11 +465,11 @@ int exynos_pcie_l1_exit(int ch_num)
 EXPORT_SYMBOL_GPL(exynos_pcie_l1_exit);
 
 /*
- * Android exynos_pcie_rc_l1ss_ctrl/exynos_pcie_rc_set_l1ss (:3828–4282).
- * Rückgaben wie dort: -1 bei Link aus (nur die Maske), 0 sonst; zusätzlich
- * Fehler, wenn die Einschaltfolge abgelehnt wird. Sperre: die des Kanals
- * statt Androids conf_lock – alle Aufrufer laufen im Prozesskontext, und der
- * Link kann darunter nicht aus- oder angehen.
+ * Android exynos_pcie_rc_l1ss_ctrl/exynos_pcie_rc_set_l1ss (:3828-4282).
+ * Return values as there: -1 with link down (mask only), 0 otherwise; in
+ * addition an error if the power-on sequence is rejected. Lock: the channel's
+ * instead of Android's conf_lock - all callers run in process context, and
+ * the link cannot go down or up underneath it.
  */
 int exynos_pcie_rc_l1ss_ctrl(int enable, int id, int ch_num)
 {
@@ -510,9 +510,9 @@ int exynos_pcie_rc_l1ss_ctrl(int enable, int id, int ch_num)
 EXPORT_SYMBOL_GPL(exynos_pcie_rc_l1ss_ctrl);
 
 /*
- * Notschalter zur Laufzeit: 1 → 0 nimmt eine stehende Einschaltfolge zurück
- * und sperrt; 0 → 1 wirkt erst am nächsten Link-Aufbau (I/A, LNKCAP, L1SS-
- * Fähigkeit des RC) und mit dem nächsten Einschalten durch bcmdhd.
+ * Runtime kill switch: 1 → 0 reverts an active power-on sequence
+ * and blocks; 0 → 1 takes effect only at the next link bring-up (I/A, LNKCAP,
+ * L1SS capability of the RC) and with the next enable by bcmdhd.
  */
 static int gs101_pcie_l1ss_param_set(const char *val, const struct kernel_param *kp)
 {
@@ -524,7 +524,7 @@ static int gs101_pcie_l1ss_param_set(const char *val, const struct kernel_param 
 	ret = kstrtobool(val, &neu);
 	if (ret)
 		return ret;
-	/* erst der Schalter: ein Einschalten, das die Sperre schon hat, nimmt die Schleife zurück */
+	/* switch first: an enable that already holds the lock reverts the loop */
 	WRITE_ONCE(gs101_pcie_l1ss, neu);
 	for (ch = 0; !neu && ch < GS101_PCIE_KANAELE; ch++) {
 		guard(mutex)(&gs101_pcie_chs[ch].lock);
@@ -548,9 +548,9 @@ module_param_cb(l1ss, &gs101_pcie_l1ss_param_ops, &gs101_pcie_l1ss, 0644);
 MODULE_PARM_DESC(l1ss, "ASPM L1/L1-Substates an WLAN und Modem wie Android (0 = aus, Vorgabe)");
 
 /*
- * Wie Android über das Endgerät in reg->user zum Kanal. Ohne die Kanalsperre:
- * cpif meldet sich im Probe seines PCI-Treibers an, und den ruft der Scan nach
- * dem Link-Aufbau auf. Die Instanz lebt, solange ihr Endgerät da ist.
+ * As on Android via the endpoint in reg->user to the channel. Without the
+ * channel lock: cpif registers in the probe of its PCI driver, which the scan
+ * calls after link bring-up. The instance lives as long as its endpoint exists.
  */
 static struct gs101_pcie *gs101_pcie_von_user(struct exynos_pcie_register_event *reg)
 {
@@ -585,7 +585,7 @@ void gs101_pcie_event_raise(struct gs101_pcie *p, u32 event)
 {
 	unsigned long flags;
 
-	/* Modem: eine Störung, eine Meldung („already in recovery“) bis zum nächsten Aufbau */
+	/* Modem: one fault, one report ("already in recovery") until the next bring-up */
 	if (p->k->modem) {
 		if (READ_ONCE(p->linkdown) || READ_ONCE(p->cto))
 			return;
@@ -601,7 +601,7 @@ void gs101_pcie_event_raise(struct gs101_pcie *p, u32 event)
 	schedule_work(&p->event_work);
 }
 
-/* Rückruf außerhalb des IRQ; event_mutex hält ein gleichzeitiges Abmelden auf */
+/* callback outside the IRQ; event_mutex holds off a concurrent unsubscribe */
 static void gs101_pcie_event_work(struct work_struct *w)
 {
 	struct gs101_pcie *p = container_of(w, struct gs101_pcie, event_work);
@@ -632,7 +632,7 @@ static int gs101_pcie_wlan_show(struct seq_file *s, void *data)
 	struct pci_dev *rp, *ep;
 
 	guard(mutex)(&gs101_pcie_ch(p)->lock);
-	if (gs101_pcie_ch(p)->inst != p) {	/* Remove läuft: Bus nicht mehr anfassen */
+	if (gs101_pcie_ch(p)->inst != p) {	/* remove in progress: do not touch the bus anymore */
 		seq_puts(s, "Zustand    abgemeldet\n");
 		return 0;
 	}
@@ -696,10 +696,10 @@ static const struct file_operations gs101_pcie_wlan_fops = {
 };
 
 /*
- * Diagnose und Handschalter (Android: sysfs l12_state, PCS PM_POWER_STATE,
- * Verlaufspuffer). Erst ELBI/PCS, dann DBI (weckt den Link nicht:
- * DBI_L1_EXIT_DISABLE), zuletzt das Endgerät – dessen Konfigzugriff holt den
- * Link aus L1, der PCS-Zustand oben ist also der vor dem Lesen.
+ * Diagnostics and manual switch (Android: sysfs l12_state, PCS PM_POWER_STATE,
+ * history buffer). First ELBI/PCS, then DBI (does not wake the link:
+ * DBI_L1_EXIT_DISABLE), finally the endpoint - its config access pulls the
+ * link out of L1, so the PCS state above is the one before the read.
  */
 #define PCS_PM_POWER_STATE		0x188
 #define ELBI_HISTORY_REG(x)		(0xc0c + (x) * 4)
@@ -786,7 +786,7 @@ static int gs101_pcie_l1ss_open(struct inode *inode, struct file *file)
 	return single_open(file, gs101_pcie_l1ss_show, inode->i_private);
 }
 
-/* „an“/„aus“ wie Androids l12_state (Sperrer TEST); „exit“ löst exynos_pcie_l1_exit aus */
+/* "an"/"aus" like Android's l12_state (blocker TEST); "exit" triggers exynos_pcie_l1_exit */
 static ssize_t gs101_pcie_l1ss_write(struct file *file, const char __user *ubuf,
 				     size_t len, loff_t *ppos)
 {
@@ -809,7 +809,7 @@ static ssize_t gs101_pcie_l1ss_write(struct file *file, const char __user *ubuf,
 		ret = exynos_pcie_l1_exit(p->k->ch);
 	else
 		return -EINVAL;
-	if (ret == -1)			/* Android: Link aus, nur die Maske geführt */
+	if (ret == -1)			/* Android: link down, only mask kept */
 		return -ENOLINK;
 	return ret ? ret : len;
 }
@@ -824,10 +824,10 @@ static const struct file_operations gs101_pcie_l1ss_fops = {
 };
 
 /*
- * Das Modem meldet im Startlader die Klasse 0 („nicht definiert“); solchen
- * Geräten gibt der PCI-Kern keine Adressen (pdev_resources_assignable). Darum
- * der Scan in Einzelschritten, dazwischen bekommt es eine Klasse. Android baut
- * die Ressourcen stattdessen in cpif von Hand um.
+ * In its boot loader the modem reports class 0 ("not defined"); the PCI core
+ * assigns no addresses to such devices (pdev_resources_assignable). Hence
+ * the scan in single steps, in between it gets a class. Android instead
+ * rearranges the resources by hand in cpif.
  */
 static void gs101_pcie_modem_scan(struct gs101_pcie *p)
 {
@@ -841,9 +841,9 @@ static void gs101_pcie_modem_scan(struct gs101_pcie *p)
 	if (ep && ep->class >> 8 == PCI_CLASS_NOT_DEFINED)
 		ep->class = PCI_CLASS_COMMUNICATION_OTHER << 8;
 	/*
-	 * Nach dem Systemschlaf ist der Link aus, bis cpif ihn aufbaut. Ohne
-	 * diese 0 wartet der PCI-Kern beim Aufwachen 1 s auf ihn und erklärt
-	 * das Modem dann endgültig für getrennt (alle Zugriffe liefern ~0).
+	 * After system sleep the link is down until cpif brings it up. Without
+	 * this 0 the PCI core waits 1 s for it at wake-up and then declares
+	 * the modem permanently disconnected (all accesses return ~0).
 	 */
 	if (ep)
 		ep->d3cold_delay = 0;
@@ -855,10 +855,10 @@ static void gs101_pcie_modem_scan(struct gs101_pcie *p)
 }
 
 /*
- * Modem (Kanal 0): die Funktionen, die Googles cpif aus pcie-exynos-rc.c
- * nutzt. Der Link ist nur oben, solange Daten fließen: cpif schaltet ihn mit
- * poweron/poweroff, gesteuert von den Weckleitungen zwischen AP und Modem.
- * Anders als bei bcmdhd bleibt das Endgerät auch ohne Treiber stehen.
+ * Modem (channel 0): the functions that Google's cpif uses from pcie-exynos-rc.c.
+ * The link is only up while data flows: cpif switches it with
+ * poweron/poweroff, controlled by the wake lines between AP and modem.
+ * Unlike with bcmdhd, the endpoint stays even without driver.
  */
 static struct gs101_pcie *gs101_pcie_modem_inst(int ch_num)
 {
@@ -866,8 +866,8 @@ static struct gs101_pcie *gs101_pcie_modem_inst(int ch_num)
 }
 
 /*
- * Für cpif: Modem wird ein- (@an) bzw. ausgeschaltet. Solange es läuft, bleiben
- * die PHY-Schienen wie bei Android auch ohne Link an (schneller Aufbau).
+ * For cpif: modem is being switched on (@an) or off. While it runs, the
+ * PHY rails stay on even without link, as on Android (fast bring-up).
  */
 int gs101_pcie_modem_schienen(int ch_num, bool an)
 {
@@ -912,7 +912,7 @@ int exynos_pcie_poweron(int ch_num, int spd)
 		p = gs101_pcie_chs[ch_num].inst;
 		if (!p)
 			return -ENODEV;
-		/* nach einer Störung erst sauber abbauen, sonst wie Android: schon oben → fertig */
+		/* after a fault first tear down cleanly, otherwise as on Android: already up → done */
 		if (READ_ONCE(p->linkdown) || READ_ONCE(p->cto))
 			gs101_pcie_link_off(p);
 		else if (READ_ONCE(p->state) == GS101_PCIE_AN)
@@ -931,7 +931,7 @@ int exynos_pcie_poweron(int ch_num, int spd)
 		pci_dev_put(ep);
 		pci_dev_put(rp);
 	}
-	/* ohne die Sperre: der Scan ruft den Probe von cpif auf, der uns wieder ruft */
+	/* without the lock: the scan calls cpif's probe, which calls us again */
 	if (scan)
 		gs101_pcie_modem_scan(p);
 	return 0;
@@ -951,7 +951,7 @@ void exynos_pcie_poweroff(int ch_num)
 		return;
 	rp = gs101_pcie_rp(p);
 	ep = gs101_pcie_ep(rp);
-	/* toter Link (Modem abgestürzt): nur den Root-Port, sonst sicherte rp_sichern sein ASPM mit */
+	/* dead link (modem crashed): only the root port, else rp_sichern would save its ASPM too */
 	gs101_pcie_l1ss_ruecknahme(p, exynos_pcie_rc_chk_link_status(ch_num) ? ep : NULL);
 	gs101_pcie_rp_sichern(p);
 	gs101_pcie_link_off(p);
@@ -961,7 +961,7 @@ void exynos_pcie_poweroff(int ch_num)
 }
 EXPORT_SYMBOL_GPL(exynos_pcie_poweroff);
 
-/* 1 = Link oben. Auch aus dem Interrupt-Kontext (cpif vor jeder Türklingel) */
+/* 1 = link up. Also from interrupt context (cpif before every doorbell) */
 int exynos_pcie_rc_chk_link_status(int ch_num)
 {
 	struct gs101_pcie *p = gs101_pcie_modem_inst(ch_num);
@@ -1013,7 +1013,7 @@ void exynos_pcie_rc_set_cpl_timeout_state(int ch_num, bool recovery)
 }
 EXPORT_SYMBOL_GPL(exynos_pcie_rc_set_cpl_timeout_state);
 
-/* cpif hat den Link für tot erklärt (Türklingel liest ~0): wie ein Link-Abbruch behandeln */
+/* cpif declared the link dead (doorbell reads ~0): treat like a link down */
 void exynos_pcie_rc_force_linkdown_work(int ch_num)
 {
 	struct gs101_pcie *p = gs101_pcie_modem_inst(ch_num);
@@ -1044,8 +1044,8 @@ void exynos_pcie_set_ready_cto_recovery(int ch_num)
 EXPORT_SYMBOL_GPL(exynos_pcie_set_ready_cto_recovery);
 
 /*
- * Zieladresse der MSI (cpif: reservierter Bereich cp_msi_rmem). Wirkt ab dem
- * nächsten Aufbau (dw_pcie_msi_init) und für danach vergebene MSI.
+ * Target address of the MSI (cpif: reserved region cp_msi_rmem). Takes effect
+ * from the next bring-up (dw_pcie_msi_init) and for MSIs allocated afterwards.
  */
 int exynos_pcie_set_msi_ctrl_addr(int ch_num, u64 msi_ctrl_addr)
 {
@@ -1058,7 +1058,7 @@ int exynos_pcie_set_msi_ctrl_addr(int ch_num, u64 msi_ctrl_addr)
 }
 EXPORT_SYMBOL_GPL(exynos_pcie_set_msi_ctrl_addr);
 
-/* Androids Registerabzüge; hier eine Zeile mit dem Wesentlichen */
+/* Android's register dumps; here one line with the essentials */
 void exynos_pcie_rc_register_dump(int ch_num)
 {
 	struct gs101_pcie *p = gs101_pcie_modem_inst(ch_num);
@@ -1068,7 +1068,7 @@ void exynos_pcie_rc_register_dump(int ch_num)
 }
 EXPORT_SYMBOL_GPL(exynos_pcie_rc_register_dump);
 
-/* Handbetrieb zur Diagnose ohne cpif: „1“…„3“ = Link an mit Gen1…3, „0“ = aus */
+/* Manual mode for diagnostics without cpif: "1"..."3" = link up with Gen1...3, "0" = off */
 static int gs101_pcie_link_show(struct seq_file *s, void *data)
 {
 	struct gs101_pcie *p = s->private;
@@ -1136,14 +1136,14 @@ void gs101_pcie_compat_attach(struct gs101_pcie *p)
 	struct pci_dev *rp;
 
 	bridge->bus->ops = &gs101_pcie_root_ops;
-	/* Bus 1: die Zugriffe des DW-Kerns, davor die Prüfung auf Link aus */
+	/* Bus 1: the DW core's accesses, preceded by the link-down check */
 	p->child_ops = bridge->child_ops;
 	gs101_pcie_child_ops.map_bus = p->child_ops->map_bus;
 	bridge->child_ops = &gs101_pcie_child_ops;
 	/*
-	 * Strom schaltet allein diese Schicht. Runtime-PM des Root-Ports
-	 * (D0/D3hot/D3cold) liefe sonst gegen den abgeschalteten Controller
-	 * („device inaccessible“) und verfälschte dessen Zustand im PCI-Kern.
+	 * Power is switched by this layer alone. Runtime PM of the root port
+	 * (D0/D3hot/D3cold) would otherwise run against the powered-down controller
+	 * ("device inaccessible") and corrupt its state in the PCI core.
 	 */
 	rp = gs101_pcie_rp(p);
 	if (rp) {
@@ -1159,7 +1159,7 @@ void gs101_pcie_compat_attach(struct gs101_pcie *p)
 	debugfs_create_file("l1ss", 0600, p->debugfs, p, &gs101_pcie_l1ss_fops);
 	guard(mutex)(&gs101_pcie_ch(p)->lock);
 	WRITE_ONCE(gs101_pcie_ch(p)->inst, p);
-	/* Wächter gleich nach der Aufzählung: hat der ASPM-Kern schon etwas eingeschaltet? */
+	/* Watchdog right after enumeration: has the ASPM core already enabled something? */
 	if (p->l1ss_link && !p->k->modem) {
 		u32 basen[GS101_PCIE_CFG_BASEN];
 		struct pci_dev *ep;
@@ -1179,7 +1179,7 @@ void gs101_pcie_compat_detach(struct gs101_pcie *p)
 	WRITE_ONCE(gs101_pcie_ch(p)->inst, NULL);
 }
 
-/* nach dw_pcie_host_deinit(): link_off hat die IRQ-Freigaben gelöscht, der Handler meldet nichts mehr */
+/* after dw_pcie_host_deinit(): link_off cleared the IRQ enables, the handler reports nothing */
 void gs101_pcie_compat_release(struct gs101_pcie *p)
 {
 	cancel_work_sync(&p->event_work);

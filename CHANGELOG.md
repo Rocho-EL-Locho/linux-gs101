@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Comments in our drivers translated to English (143 files). Code is unchanged: checked file by file with the
+  comments removed. Kernel messages and parameter names are still German; they are used by scripts and will be
+  renamed together with them.
+
 ## 7.3.9-r323 (2026-12-18)
 
 First release as a separate repository.

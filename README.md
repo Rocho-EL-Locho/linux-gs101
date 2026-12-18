@@ -21,7 +21,8 @@ fixes, one commit per change. Issues and questions go to the [main project](http
   Bluetooth (BCM4389), haptics (CS40L25), fingerprint sensor (Goodix behind Trusty), thermal control, flashlight.
 - The Wi-Fi driver (Broadcom bcmdhd) and the modem driver (cpif) are built out of tree and are not part of this
   repository yet.
-- Many comments and some parameter names are still in German; they are being translated.
+- Kernel messages and some parameter names are still in German; they will be renamed together with the scripts
+  that use them. Comments are English.
 
 ## Building
 

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Kamera K.1 (lokal, postmarketOS): Frontsensor Sony IMX355 – Lebenszeichen.
- * Ziel: Mainline-imx355 probt und liest die Chip-ID (0x0355) ueber hsi2c_2.
- * Nur Energie + MCLK + I2C; CSIS/Streaming erst K.2.
+ * Camera K.1 (local, postmarketOS): front sensor Sony IMX355 - sign of life.
+ * Goal: mainline imx355 probes and reads the chip ID (0x0355) via hsi2c_2.
+ * Only power + MCLK + I2C; CSIS/streaming only in K.2.
  *
- * Annahmen (K.1, im Test zu bestaetigen):
- *  - avdd=ldo1 (3,05 V), dvdd=ldo_dummy (Bit 7, 1,8 V) wie Android-Front
- *    (ldo1 + ldo_dummy). dovdd=board-always-on 1,8 V (Platzhalter).
- *  - SLG51000-CS wird vom Bootloader/HW gehalten (Mainline hat keinen s2mpg11-gpio
- *    fuer die dlg,cs-Leitung) -> erst ohne cs-gpio versuchen.
- *  - 4 Lanes @24 MHz -> link-frequency 360 MHz (imx355 rechnet das aus ext_clk).
+ * Assumptions (K.1, to be confirmed in testing):
+ *  - avdd=ldo1 (3.05 V), dvdd=ldo_dummy (bit 7, 1.8 V) as on the Android front
+ *    (ldo1 + ldo_dummy). dovdd=board-always-on 1.8 V (placeholder).
+ *  - SLG51000 CS is held by bootloader/HW (mainline has no s2mpg11-gpio
+ *    for the dlg,cs line) -> first try without cs-gpio.
+ *  - 4 lanes @24 MHz -> link-frequency 360 MHz (imx355 computes it from ext_clk).
  */
 
 #include <dt-bindings/leds/common.h>
@@ -25,9 +25,9 @@
 	};
 };
 
-/* s2mpg11-GPIO-Controller (K.1b): treibt u. a. die SLG51000-CS-Leitung.
- * Kindknoten unter dem Sub-PMIC pmic-2 (Label s2mpg11), bindet an den
- * minimalen gpio-s2mpg11-Treiber (gpio-regmap). */
+/* s2mpg11 GPIO controller (K.1b): drives among others the SLG51000 CS line.
+ * Child node under the sub-PMIC pmic-2 (label s2mpg11), binds to the
+ * minimal gpio-s2mpg11 driver (gpio-regmap). */
 &s2mpg11 {
 	s2mpg11_gpio: gpio {
 		compatible = "samsung,s2mpg11-gpio";
@@ -55,23 +55,23 @@
 	slg51000: pmic@75 {
 		compatible = "dlg,slg51000";
 		reg = <0x75>;
-		/* Enable-Leitungen am Sub-PMIC s2mpg11 (Android-Werte). Der Treiber
-		 * schaltet sie wie Googles slg51000-core: bb, buck (je 2 ms), cs
-		 * (10 ms), pu; aus in umgekehrter Folge, 1 s nach dem letzten
-		 * Zugriff, wenn kein Ausgang mehr an ist. Ungeordnetes oder
-		 * gleichzeitiges Enable latcht den SLG51000. */
+		/* Enable lines on the sub-PMIC s2mpg11 (Android values). The driver
+		 * switches them like Google's slg51000-core: bb, buck (2 ms each), cs
+		 * (10 ms), pu; off in reverse order, 1 s after the last access,
+		 * when no output is on any more. Unordered or simultaneous
+		 * enable latches up the SLG51000. */
 		dlg,pu-gpios   = <&s2mpg11_gpio 4 GPIO_ACTIVE_HIGH>;
 		dlg,buck-gpios = <&s2mpg11_gpio 3 GPIO_ACTIVE_HIGH>;
 		dlg,bb-gpios   = <&s2mpg11_gpio 1 GPIO_ACTIVE_HIGH>;
 		dlg,cs-gpios   = <&s2mpg11_gpio 0 GPIO_ACTIVE_HIGH>;
 
-		/* Stock-DT oriole (dtbo, "Oriole DVT"): dlg,op-mode = 4, keine
-		 * Spannungs-Schreibzugriffe -> OTP-Werte bleiben: ldo1 3,05 V
-		 * (VSEL 0x82), VSEL 0x3100 1,8 V (0x3c). Die Grenzen hier
-		 * entsprechen genau diesen Werten, der Kern schreibt also nur
-		 * nach einem Warmstart aus einem abweichenden Stand zurück.
-		 * ldo7 (Bit 6) bleibt ohne Knoten: es teilt VSEL 0x3100 mit
-		 * ldo_dummy und wird vom Frontsensor nicht benutzt. */
+		/* Stock DT oriole (dtbo, "Oriole DVT"): dlg,op-mode = 4, no
+		 * voltage writes -> OTP values stay: ldo1 3.05 V
+		 * (VSEL 0x82), VSEL 0x3100 1.8 V (0x3c). The limits here
+		 * match exactly these values, so the core only writes back
+		 * after a warm boot from a different state.
+		 * ldo7 (bit 6) has no node: it shares VSEL 0x3100 with
+		 * ldo_dummy and is not used by the front sensor. */
 		regulators {
 			slg51000_ldo1: ldo1 {
 				regulator-name = "cam_ldo1";
@@ -88,10 +88,10 @@
 			};
 
 			/*
-			 * Kamera K.6 (Rückkameras): Android schaltet für den GN1
-			 * ldo1/2/3, für den IMX386 ldo1/4. Spannungen wie auf dem
-			 * Gerät (OTP), ldo3 und ldo6 wie Androids reg-init
-			 * (0x2300 = 0xa0 -> 2,8 V, 0x2900 = 0xa0 -> 1,2 V).
+			 * Camera K.6 (rear cameras): Android switches ldo1/2/3
+			 * for the GN1, ldo1/4 for the IMX386. Voltages as on the
+			 * device (OTP), ldo3 and ldo6 as in Android's reg-init
+			 * (0x2300 = 0xa0 -> 2.8 V, 0x2900 = 0xa0 -> 1.2 V).
 			 */
 			slg51000_ldo2: ldo2 {
 				regulator-name = "cam_ldo2";
@@ -120,10 +120,10 @@
 	};
 
 	/*
-	 * Taschenlampe: LM3644TT, HWEN gpp23-6 (STROBE gpp27-0 ungenutzt).
-	 * Beide Ausgänge sind bestückt (einzeln gemessen). Obergrenze je
-	 * Ausgang = Reset-Vorgabe des Chips (Code 0x3f, 178 mA); Androids
-	 * Stufen sind nicht ermittelt.
+	 * Flashlight: LM3644TT, HWEN gpp23-6 (STROBE gpp27-0 unused).
+	 * Both outputs are populated (measured individually). Limit per
+	 * output = chip reset default (code 0x3f, 178 mA); Android's
+	 * levels have not been determined.
 	 */
 	flash-led@63 {
 		compatible = "ti,lm3644";
@@ -144,9 +144,9 @@
 &hsi2c_2 {
 	clock-frequency = <400000>;
 	status = "okay";
-	/* MCLK-Pad gpp5-0 (FUNC_2) hier mit-muxen: Der Mainline-imx355 wendet
-	 * seinen eigenen pinctrl-default-State nicht an (Pad blieb UNCLAIMED).
-	 * Am i2c-Controller (immer aktiv) wird der Pad zuverlaessig gemuxt. */
+	/* Mux the MCLK pad gpp5-0 (FUNC_2) here as well: mainline imx355 does not
+	 * apply its own pinctrl default state (pad stayed UNCLAIMED).
+	 * On the i2c controller (always active) the pad is muxed reliably. */
 	pinctrl-names = "default";
 	pinctrl-0 = <&hsi2c2_bus &sensor_mclk2_fn>;
 
@@ -164,9 +164,9 @@
 		dovdd-supply = <&cam_dovdd>;
 		orientation = <0>;	/* Frontkamera (libcamera: Location) */
 		/*
-		 * Android SENSOR_ORIENTATION 270. Gerätetest (Snapshot, K.4):
-		 * rotation 0 war um 90° verdreht, 90 um 180° → 270 (Fehler
-		 * linear in rotation, beide Vorzeichen ergeben 270).
+		 * Android SENSOR_ORIENTATION 270. Device test (Snapshot, K.4):
+		 * rotation 0 was turned by 90°, 90 by 180° → 270 (error
+		 * linear in rotation, both signs give 270).
 		 */
 		rotation = <270>;
 		/* MCLK-Pad wird am hsi2c_2-Controller gemuxt (s.o.) */
@@ -181,11 +181,11 @@
 };
 
 /*
- * Kamera K.2: CSIS-Empfänger (8 Links) + DC-PHY-Block + SYSREG_CSIS.
- * Adressen/IRQs aus Androids lwis_csi (vendor_boot-DT). Alle Register
- * liegen in pd_csis; der Treiber greift nur bei eingeschalteter Domäne zu.
- * SYSREG_CSIS bewusst als eigenes reg statt syscon: eine syscon-Regmap
- * wäre per regmap-debugfs auch bei Domäne aus lesbar (Hänger).
+ * Camera K.2: CSIS receiver (8 links) + DC-PHY block + SYSREG_CSIS.
+ * Addresses/IRQs from Android's lwis_csi (vendor_boot DT). All registers
+ * lie in pd_csis; the driver only accesses them with the domain on.
+ * SYSREG_CSIS deliberately as its own reg instead of syscon: a syscon regmap
+ * would be readable via regmap debugfs even with the domain off (hang).
  */
 &soc {
 	csis: csis@1a440000 {
@@ -228,20 +228,20 @@
 			      "shared0_div4", "shared1_div4", "shared2_div2",
 			      "dvfs";
 		/*
-		 * Android: CSIS-Bus in der DVFS-Domäne CAM (ECT), Stufe je
-		 * Stream über den ACPM-Takt „dvfs“ (Firmware stellt Spannung,
-		 * Mux und Teiler). Die Reset-Vorgabe /6 (66,56 MHz) ist
-		 * zu langsam für den Datenweg (K.3 r125); bis zum ersten Stream
-		 * die Boot-Stufe NM von VDD_INT (PLL_SHARED2_DIV2 / 1).
+		 * Android: CSIS bus in the DVFS domain CAM (ECT), level per
+		 * stream via the ACPM clock "dvfs" (firmware sets voltage,
+		 * mux and divider). The reset default /6 (66.56 MHz) is
+		 * too slow for the data path (K.3 r125); until the first stream
+		 * the boot level NM of VDD_INT (PLL_SHARED2_DIV2 / 1).
 		 */
 		assigned-clocks = <&cmu_top CLK_DOUT_CMU_CSIS_BUS>;
 		assigned-clock-rates = <399360000>;
 		samsung,pmu-syscon = <&pmu_system_controller>;
 		/*
-		 * Je Sensor ein Port, Port-Nummer = CSIS-Link (K.6): Hauptkamera
-		 * GN1 an Link 0 (C-PHY), Ultraweit IMX386 an Link 1 (HAL),
-		 * Frontsensor IMX355 an Link 4 (Link-Suche K.2). Alle an derselben
-		 * Senke, der aktivierte Link wählt.
+		 * One port per sensor, port number = CSIS link (K.6): main camera
+		 * GN1 on link 0 (C-PHY), ultrawide IMX386 on link 1 (HAL),
+		 * front sensor IMX355 on link 4 (link search K.2). All on the same
+		 * sink, the enabled link selects.
 		 */
 		ports {
 			#address-cells = <1>;
@@ -283,13 +283,13 @@
 };
 
 /*
- * Kamera K.6 (lokal): Rückkameras. Hauptkamera Samsung GN1 an hsi2c_1 @0x3d
- * (MCLK CIS_CLK3 über Pad gpp9-0 = mclk4, Reset gpp2-2), Ultraweit Sony
- * IMX386 an hsi2c_3 @0x1a (MCLK CIS_CLK0 über mclk1, Reset gpp6-3). Werte
- * aus Androids gs101-oriole-camera.dtsi (LWIS), Einschaltfolge dort:
- * GN1 ldo1 -> ldo2 -> ldo3 -> Reset frei -> MCLK, je 1 ms (MCLK 9 ms);
- * IMX386 ldo1 (3 ms) -> ldo4 -> MCLK -> Reset frei (10 ms).
- * Reset: physisch HIGH = Betrieb (wie IMX355) -> GPIO_ACTIVE_LOW.
+ * Camera K.6 (local): rear cameras. Main camera Samsung GN1 on hsi2c_1 @0x3d
+ * (MCLK CIS_CLK3 via pad gpp9-0 = mclk4, reset gpp2-2), ultrawide Sony
+ * IMX386 on hsi2c_3 @0x1a (MCLK CIS_CLK0 via mclk1, reset gpp6-3). Values
+ * from Android's gs101-oriole-camera.dtsi (LWIS), power-up sequence there:
+ * GN1 ldo1 -> ldo2 -> ldo3 -> release reset -> MCLK, 1 ms each (MCLK 9 ms);
+ * IMX386 ldo1 (3 ms) -> ldo4 -> MCLK -> release reset (10 ms).
+ * Reset: physically HIGH = running (like IMX355) -> GPIO_ACTIVE_LOW.
  */
 &usi1 {
 	samsung,mode = <USI_MODE_I2C>;
@@ -307,7 +307,7 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&hsi2c1_bus &sensor_mclk4_fn>;
 
-	/* Fokusaktor der GN1 (Android-DT actuator@0 „act-ak7377“) */
+	/* Focus actuator of the GN1 (Android DT actuator@0 "act-ak7377") */
 	ak7377: lens@c {
 		compatible = "asahi-kasei,ak7377";
 		reg = <0x0c>;
@@ -326,8 +326,8 @@
 		vdd1-supply = <&slg51000_ldo1>;
 		vdd2-supply = <&slg51000_ldo2>;
 		vdd3-supply = <&slg51000_ldo3>;
-		orientation = <1>;	/* Rückkamera */
-		rotation = <270>;	/* Snapshot: 90 stand auf dem Kopf */
+		orientation = <1>;	/* rear camera */
+		rotation = <270>;	/* Snapshot: 90 was upside down */
 		lens-focus = <&ak7377>;
 
 		port {
@@ -356,8 +356,8 @@
 		reset-gpios = <&gpp6 3 GPIO_ACTIVE_LOW>;
 		vdd1-supply = <&slg51000_ldo1>;
 		vdd4-supply = <&slg51000_ldo4>;
-		orientation = <1>;	/* Rückkamera */
-		rotation = <270>;	/* Snapshot: 90 stand auf dem Kopf */
+		orientation = <1>;	/* rear camera */
+		rotation = <270>;	/* Snapshot: 90 was upside down */
 
 		port {
 			/* 4 Lanes D-PHY, 1548 Mbit/s je Lane (HAL), CSIS-Link 1 */

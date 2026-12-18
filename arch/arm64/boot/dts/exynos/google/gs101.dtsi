@@ -505,17 +505,17 @@
 			mboxes = <&ap2apm_mailbox>;
 			shmem = <&apm_sram>;
 
-			/* Lokal (Pixel 6): SoC-Temperaturen über den TMU-Kanal */
+			/* Local (Pixel 6): SoC temperatures via the TMU channel */
 			tmu: tmu {
 				compatible = "google,gs101-acpm-tmu";
 				/* TMU_TOP (BIG/MID/LITTLE), TMU_SUB (G3D/ISP/TPU) */
 				interrupts = <GIC_SPI 769 IRQ_TYPE_LEVEL_HIGH 0>,
 					     <GIC_SPI 770 IRQ_TYPE_LEVEL_HIGH 0>;
 				/*
-				 * Androids PI-Beiwerte je Zone (BIG, MID, LITTLE,
-				 * G3D, ISP, TPU); 0 = Regler der Zone bleibt
-				 * step_wise. G3D: das GPU-Kühlgerät hat kein
-				 * Leistungsmodell.
+				 * Android's PI coefficients per zone (BIG, MID, LITTLE,
+				 * G3D, ISP, TPU); 0 = the zone's governor stays
+				 * step_wise. G3D: the GPU cooling device has no
+				 * power model.
 				 */
 				google,k-po = <60 60 20 0 0 0>;
 				google,k-pu = <60 60 20 0 0 0>;
@@ -527,26 +527,25 @@
 	};
 
 	/*
-	 * Lokal (Pixel 6): je Zone genau Androids acht Schwellen in Androids
-	 * Reihenfolge (gs101.dtsi). Der Treiber gibt sie in dieser Reihenfolge
-	 * an die ACPM-Firmware; der Platz hat dort Bedeutung (Platz 0 ist die
-	 * Kälteschwelle der Firmware – stehen Plätze auf 0 °C oder vertauscht,
-	 * bremst die Firmware die Kerne dauerhaft, gemessen r210). Plätze nie
-	 * umsortieren oder weglassen.
-	 * Die CPU-Zonen regelt power_allocator mit Androids PI-Beiwerten
-	 * (Knoten tmu, sustainable-power wie Android) auf die Regelschwelle
-	 * (Platz 2); Platz 1 (70 °C) ist „passive“, damit ab dort geregelt
-	 * und alle 50 ms abgefragt wird. Die G3D-Zone bleibt bei step_wise
-	 * (15 °C Hysterese hält die Stufe) mit „hardlimit“ 98 °C = höchste
-	 * Drosselstufe. Die hardlimit-Zuordnungen der CPU-Zonen wirken nur,
-	 * wenn eine Zone von Hand auf step_wise gestellt wird (Zahl =
-	 * max_state des Kühlgeräts: cpu6 16, cpu4 13, GPU 11). Androids
-	 * Stilllegen der Kerne bei 108 °C („pause“) ist nicht umgesetzt.
+	 * Local (Pixel 6): per zone exactly Android's eight thresholds in Android's
+	 * order (gs101.dtsi). The driver passes them in this order to the ACPM
+	 * firmware; the slot has a meaning there (slot 0 is the firmware's cold
+	 * threshold - if slots are at 0 °C or swapped, the firmware throttles the
+	 * cores permanently, measured r210). Never reorder or omit slots.
+	 * The CPU zones are regulated by power_allocator with Android's PI
+	 * coefficients (node tmu, sustainable-power as on Android) to the control
+	 * threshold (slot 2); slot 1 (70 °C) is "passive", so regulation and
+	 * 50 ms polling start there. The G3D zone stays on step_wise (15 °C
+	 * hysteresis holds the step) with "hardlimit" 98 °C = highest
+	 * throttling step. The hardlimit mappings of the CPU zones only take
+	 * effect when a zone is manually switched to step_wise (number =
+	 * max_state of the cooling device: cpu6 16, cpu4 13, GPU 11). Android's
+	 * shutdown of cores at 108 °C ("pause") is not implemented.
 	 */
 	thermal-zones {
 		big-thermal {
 			polling-delay-passive = <50>;
-			/* wie Android (gs_tmu polling_delay_off = 0): nur der TMU-Interrupt, über der Einschaltschwelle 50 ms */
+			/* as on Android (gs_tmu polling_delay_off = 0): TMU interrupt only, 50 ms above the trip point */
 			polling-delay = <0>;
 			sustainable-power = <2000>;
 			thermal-sensors = <&tmu 0>;
@@ -618,7 +617,7 @@
 
 		mid-thermal {
 			polling-delay-passive = <50>;
-			/* wie Android (gs_tmu polling_delay_off = 0): nur der TMU-Interrupt, über der Einschaltschwelle 50 ms */
+			/* as on Android (gs_tmu polling_delay_off = 0): TMU interrupt only, 50 ms above the trip point */
 			polling-delay = <0>;
 			sustainable-power = <1000>;
 			thermal-sensors = <&tmu 1>;
@@ -690,7 +689,7 @@
 
 		little-thermal {
 			polling-delay-passive = <50>;
-			/* wie Android (gs_tmu polling_delay_off = 0): nur der TMU-Interrupt, über der Einschaltschwelle 50 ms */
+			/* as on Android (gs_tmu polling_delay_off = 0): TMU interrupt only, 50 ms above the trip point */
 			polling-delay = <0>;
 			sustainable-power = <200>;
 			thermal-sensors = <&tmu 2>;
@@ -758,7 +757,7 @@
 
 		g3d-thermal {
 			polling-delay-passive = <50>;
-			/* wie Android (gs_tmu polling_delay_off = 0): nur der TMU-Interrupt, über der Einschaltschwelle 50 ms */
+			/* as on Android (gs_tmu polling_delay_off = 0): TMU interrupt only, 50 ms above the trip point */
 			polling-delay = <0>;
 			sustainable-power = <200>;
 			thermal-sensors = <&tmu 3>;
@@ -826,7 +825,7 @@
 			};
 		};
 
-		/* nur Anzeige: ISP hat bei uns kein Kühlgerät */
+		/* display only: ISP has no cooling device here */
 		isp-thermal {
 			polling-delay-passive = <0>;
 			polling-delay = <0>;
@@ -883,7 +882,7 @@
 			};
 		};
 
-		/* nur Anzeige: TPU hat bei uns kein Kühlgerät */
+		/* display only: TPU has no cooling device here */
 		tpu-thermal {
 			polling-delay-passive = <0>;
 			polling-delay = <0>;
@@ -974,9 +973,9 @@
 		ranges;
 
 		/*
-		 * Kopie des APM-SRAM (0x5000–0x40000) vom letzten Start, die bl2
-		 * nach einem Reset hier ablegt (APM-Adresse a = 0x9000f000 + a):
-		 * Fehlerrahmen und FlexPMU-Zustand der ACPM-Firmware.
+		 * Copy of the APM SRAM (0x5000-0x40000) from the last boot, which bl2
+		 * stores here after a reset (APM address a = 0x9000f000 + a):
+		 * error frames and FlexPMU state of the ACPM firmware.
 		 */
 		acpm_dump_reserved: acpm-dump@90014000 {
 			reg = <0x0 0x90014000 0x3b000>;
@@ -999,9 +998,9 @@
 		};
 
 		/*
-		 * Kopf des debug-snapshot-Bereichs (Android DSS_HEADER_ADDR): der
-		 * Debug-Kern legt nach einem Reset bei +0x3000 die Register des
-		 * APM-Kerns ab, der Bootloader wertet sie aus.
+		 * Header of the debug-snapshot area (Android DSS_HEADER_ADDR): after
+		 * a reset the debug core stores the registers of the APM core at
+		 * +0x3000, the bootloader evaluates them.
 		 */
 		dss_header_reserved: dss-header@d8100000 {
 			reg = <0x0 0xd8100000 0x10000>;
@@ -1038,7 +1037,7 @@
 		compatible = "simple-bus";
 		#address-cells = <1>;
 		#size-cells = <1>;
-		/* dahinter die Config-/MEM-Fenster von PCIe-Kanal 0 (Modem) und 1 (WLAN), lokal */
+		/* followed by the config/MEM windows of PCIe channel 0 (modem) and 1 (WLAN), local */
 		ranges = <0x0 0x0 0x0 0x40000000>,
 			 <0x40000000 0x0 0x40000000 0x1000000>,
 			 <0x60000000 0x0 0x60000000 0x1000000>;
@@ -2128,7 +2127,7 @@
 			clock-names = "oscclk", "bus", "dpgtc", "usb31drd",
 				      "usbdpdbg";
 			samsung,sysreg = <&sysreg_hsi0>;
-			/* Lokal (S.2.3): CMU_HSI0 liegt in der Domäne HSI0 */
+			/* Local (S.2.3): CMU_HSI0 lies in the HSI0 domain */
 			power-domains = <&pd_hsi0>;
 		};
 
@@ -2136,9 +2135,9 @@
 			compatible = "google,gs101-hsi0-sysreg", "syscon";
 			reg = <0x11020000 0x10000>;
 			/*
-			 * Lokal (S.2.3): ohne clocks wie sysreg_dpu – sonst
-			 * hielte der Syscon CMU_HSI0 dauernd aktiv und
-			 * pd_hsi0 ginge nie aus. Das Gate läuft automatisch.
+			 * Local (S.2.3): without clocks like sysreg_dpu - otherwise
+			 * the syscon would keep CMU_HSI0 active permanently and
+			 * pd_hsi0 would never turn off. The gate runs automatically.
 			 */
 		};
 
@@ -2154,7 +2153,7 @@
 				 <&cmu_hsi0 CLK_GOUT_HSI0_UASC_HSI0_CTRL_PCLK>,
 				 <&cmu_hsi0 CLK_GOUT_HSI0_USB31DRD_I_USBDPPHY_SCL_APB_PCLK>;
 			clock-names = "phy", "ref", "ctrl_aclk", "ctrl_pclk", "scl_pclk";
-			/* Lokal (S.2.3): Verbraucher der Domäne HSI0 */
+			/* Local (S.2.3): consumer of the HSI0 domain */
 			power-domains = <&pd_hsi0>;
 			#phy-cells = <1>;
 			samsung,pmu-syscon = <&pmu_system_controller>;
@@ -2170,7 +2169,7 @@
 				 <&cmu_hsi0 CLK_GOUT_HSI0_UASC_HSI0_LINK_ACLK>,
 				 <&cmu_hsi0 CLK_GOUT_HSI0_UASC_HSI0_LINK_PCLK>;
 			clock-names = "bus_early", "susp_clk", "link_aclk", "link_pclk";
-			/* Lokal (S.2.3): Verbraucher der Domäne HSI0 */
+			/* Local (S.2.3): consumer of the HSI0 domain */
 			power-domains = <&pd_hsi0>;
 			#address-cells = <1>;
 			#size-cells = <1>;
@@ -2219,13 +2218,13 @@
 		};
 
 		/*
-		 * PCIe-Kanal 0 (HSI1, „GEN4_0“, Instanz 003): Modem (Telefonie
-		 * M.1, lokal). Werte wie Androids gs101.dtsi (pcie_0) und das
-		 * Board-DT; „cmu“ (OSCCLK-Gating) fasst Android nur an Kanal 1 an.
+		 * PCIe channel 0 (HSI1, "GEN4_0", instance 003): modem (telephony
+		 * M.1, local). Values as in Android's gs101.dtsi (pcie_0) and the
+		 * board DT; Android only touches "cmu" (OSCCLK gating) on channel 1.
 		 */
 		pcie_0: pcie@11920000 {
 			compatible = "google,gs101-pcie-modem";
-			linux,pci-domain = <1>;		/* WLAN behält 0000 */
+			linux,pci-domain = <1>;		/* WLAN keeps 0000 */
 			use-sicd = "true";
 			reg = <0x11920000 0x2000>,
 			      <0x11950000 0x2000>,
@@ -2260,7 +2259,7 @@
 				 <&cmu_hsi1 CLK_GOUT_HSI1_QE_PCIE_GEN4A_HSI1_PCLK>,
 				 <&cmu_hsi1 CLK_GOUT_HSI1_SSMT_PCIE_IA_GEN4A_0_ACLK>,
 				 <&cmu_hsi1 CLK_GOUT_HSI1_SSMT_PCIE_IA_GEN4A_0_PCLK>,
-				 /* I/A-Sequenzer am Ende, wie bei Kanal 1 */
+				 /* I/A sequencers at the end, as on channel 1 */
 				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_IA_GEN4A_0_I_CLK>,
 				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_IA_GEN4B_0_I_CLK>;
 			clock-names = "phy_refclk", "dbi", "mstr", "slv", "apb",
@@ -2303,7 +2302,7 @@
 			interrupts = <GIC_SPI 503 IRQ_TYPE_LEVEL_HIGH 0>;
 		};
 
-		/* PCIe-Kanal 1 (HSI2, „GEN4_1“, Instanz 003): WLAN, Phase C.1 (lokal) */
+		/* PCIe channel 1 (HSI2, "GEN4_1", instance 003): WLAN, phase C.1 (local) */
 		pcie_1: pcie@14520000 {
 			compatible = "google,gs101-pcie";
 			linux,pci-domain = <0>;
@@ -2346,12 +2345,12 @@
 				 <&cmu_hsi2 CLK_GOUT_HSI2_SSMT_PCIE_IA_GEN4A_1_ACLK>,
 				 <&cmu_hsi2 CLK_GOUT_HSI2_SSMT_PCIE_IA_GEN4A_1_PCLK>,
 				 /*
-				  * I/A-Sequenzer (L1.2-Ausstieg), müssen am Ende stehen: der
-				  * Treiber schaltet die Takte „ia…“ nur an einem Link mit
-				  * pcie_gs101.l1ss=1 ein. Kanal 1 ist „GEN4A_1“ (Androids
-				  * IRQ_PCIE_GEN4A_1_HSI2 = SPI 509). Dass der Block bei
-				  * 0x14500000 an GEN4A und nicht an GEN4B hängt, sagt nur
-				  * der Name – bis zur Prüfung am Gerät laufen beide.
+				  * I/A sequencers (L1.2 exit), must come last: the driver
+				  * enables the "ia..." clocks only on a link with
+				  * pcie_gs101.l1ss=1. Channel 1 is "GEN4A_1" (Android's
+				  * IRQ_PCIE_GEN4A_1_HSI2 = SPI 509). That the block at
+				  * 0x14500000 belongs to GEN4A and not GEN4B is only
+				  * implied by the name - both run until checked on the device.
 				  */
 				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_IA_GEN4A_1_I_CLK>,
 				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_IA_GEN4B_1_I_CLK>;
@@ -2460,65 +2459,65 @@
 			};
 
 			/*
-			 * Lokal (Phase 5d.1): Energiedomänen ohne Linux-Nutzer.
-			 * genpd schaltet sie nach sync_state ab; der Treiber ruft
-			 * vor dem Aus/nach dem An den TZPC-SMC (samsung,dtzpc).
-			 * Alle übrigen Domänen stehen bewusst nicht im DT und
-			 * bleiben, wie der Bootloader sie lässt, an.
+			 * Local (phase 5d.1): power domains without a Linux user.
+			 * genpd turns them off after sync_state; the driver calls
+			 * the TZPC SMC (samsung,dtzpc) before off/after on.
+			 * All other domains are deliberately not in the DT and
+			 * stay on, as the bootloader leaves them.
 			 */
 
 			/*
-			 * Lokal (Phase 5d.2): Anzeige. DPU hängt an DISP; Verbraucher
-			 * DECON, DPP, DSIM und cmu_dpu (Runtime-PM). Bei Display aus
-			 * geben alle ab, genpd schaltet beide ab.
+			 * Local (phase 5d.2): display. DPU hangs off DISP; consumers
+			 * DECON, DPP, DSIM and cmu_dpu (runtime PM). With the display
+			 * off all release them, genpd turns both off.
 			 */
 			/*
-			 * Lokal (Phase S.2.1): Shader-Kerne der GPU („cores“ bei
-			 * Android). panfrost schaltet sie per Runtime-PM ab, wenn
-			 * die GPU ruht. Ohne Eltern: G3D (top, mit CMU_G3D) bleibt
-			 * an wie vom Bootloader – Android sichert für top ~45
-			 * CMU-Register, das fehlt hier noch.
+			 * Local (phase S.2.1): GPU shader cores ("cores" on
+			 * Android). panfrost turns them off via runtime PM when
+			 * the GPU is idle. No parent: G3D (top, with CMU_G3D) stays
+			 * on as left by the bootloader - Android saves ~45 CMU
+			 * registers for top, which is still missing here.
 			 */
 			/*
-			 * Lokal (S.2.3): G3D (top, mit CMU_G3D) wie bei Android
-			 * als Eltern der Shader-Kerne. Ruht die GPU, gehen beide
-			 * aus; der Treiber sichert Androids g3d_save-Liste und
-			 * ruft nach dem An den TZPC-SMC. Ohne das bleibt G3D
-			 * über SYS_SLEEP "an", und danach scheitert jeder
-			 * GPU-Auftrag.
+			 * Local (S.2.3): G3D (top, with CMU_G3D) as on Android
+			 * as parent of the shader cores. When the GPU is idle,
+			 * both turn off; the driver saves Android's g3d_save list
+			 * and calls the TZPC SMC after power-on. Without this G3D
+			 * stays "on" across SYS_SLEEP, and afterwards every
+			 * GPU job fails.
 			 */
 			/*
-			 * Lokal (S.2.3): EH (Speicherkompressor „Emerald Hill“),
-			 * ohne Linux-Treiber. Android schaltet die Domäne im
-			 * Systemschlaf ab (genpd, Treiber eh ruht). Bleibt sie an,
-			 * wird Block CORE in der MIF-Abschaltung der ACPM-Firmware
-			 * nicht „idle“ (PMLINK-Anforderung 0x78) und die Firmware
-			 * stürzt absichtlich ab. genpd schaltet sie nach sync_state
-			 * ab.
+			 * Local (S.2.3): EH (memory compressor "Emerald Hill"),
+			 * without a Linux driver. Android turns the domain off in
+			 * system sleep (genpd, driver eh idle). If it stays on,
+			 * block CORE does not become "idle" in the ACPM firmware's
+			 * MIF shutdown (PMLINK request 0x78) and the firmware
+			 * crashes deliberately. genpd turns it off after
+			 * sync_state.
 			 */
 			pd_eh: power-domain@1c00 {
 				compatible = "google,gs101-pd";
 				reg = <0x1c00 0x80>;
 				#power-domain-cells = <0>;
 				label = "eh";
-				/* Lokal: wie Android gs101-pm-domains.dtsi, kein idle-ip */
+				/* Local: as in Android's gs101-pm-domains.dtsi, no idle-ip */
 				skip-idle-ip;
 				samsung,dtzpc = <&dtzpc_eh>;
 			};
 
 			/*
-			 * Lokal (S.2.3): HSI0 (USB) wie Android – an, solange
-			 * der Typ-C-Port eine Datenrolle hat. Verbraucher
-			 * (cmu_hsi0, PHY, dwc3-Glue mit Runtime-PM) kommen
-			 * schrittweise dazu; bis dahin hält
-			 * exynos_pm_domains.hsi0_immer_an die Domäne an.
+			 * Local (S.2.3): HSI0 (USB) as on Android - on while
+			 * the Type-C port has a data role. Consumers
+			 * (cmu_hsi0, PHY, dwc3 glue with runtime PM) are added
+			 * step by step; until then
+			 * exynos_pm_domains.hsi0_immer_an keeps the domain on.
 			 */
 			pd_hsi0: power-domain@2080 {
 				compatible = "google,gs101-pd";
 				reg = <0x2080 0x80>;
 				#power-domain-cells = <0>;
 				label = "hsi0";
-				/* Lokal: wie Android gs101-pm-domains.dtsi, kein idle-ip */
+				/* Local: as in Android's gs101-pm-domains.dtsi, no idle-ip */
 				skip-idle-ip;
 				samsung,dtzpc = <&dtzpc_hsi0>;
 			};
@@ -2528,7 +2527,7 @@
 				reg = <0x1e00 0x80>;
 				#power-domain-cells = <0>;
 				label = "g3d";
-				/* Lokal: wie Android gs101-pm-domains.dtsi, kein idle-ip */
+				/* Local: as in Android's gs101-pm-domains.dtsi, no idle-ip */
 				skip-idle-ip;
 				samsung,dtzpc = <&dtzpc_g3d>;
 			};
@@ -2547,7 +2546,7 @@
 				#power-domain-cells = <0>;
 				power-domains = <&pd_disp>;
 				label = "dpu";
-				/* Lokal: wie Android gs101-pm-domains.dtsi, kein idle-ip */
+				/* Local: as in Android's gs101-pm-domains.dtsi, no idle-ip */
 				skip-idle-ip;
 				samsung,dtzpc = <&dtzpc_dpu>;
 			};
@@ -2557,7 +2556,7 @@
 				reg = <0x2280 0x80>;
 				#power-domain-cells = <0>;
 				label = "disp";
-				/* Lokal: wie Android gs101-pm-domains.dtsi, kein idle-ip */
+				/* Local: as in Android's gs101-pm-domains.dtsi, no idle-ip */
 				skip-idle-ip;
 				samsung,dtzpc = <&dtzpc_disp>;
 			};
@@ -2726,10 +2725,10 @@
 				pinctrl-names = "default";
 				samsung,uart-fifosize = <256>;
 				/*
-				 * Lokal (SICD Schritt 7): RTS-Steuerung wie Android
-				 * gs101-usi.dtsi (samsung,rts-gpio-control, Zustände
-				 * „rts“/„tx_dat“ in gs101-pinctrl.dtsi): gpa3-1 TX,
-				 * gpa3-2 RTS, Bank gpa3 im Alive-Pinctrl bei 0x60.
+				 * Local (SICD step 7): RTS control as in Android's
+				 * gs101-usi.dtsi (samsung,rts-gpio-control, states
+				 * "rts"/"tx_dat" in gs101-pinctrl.dtsi): gpa3-1 TX,
+				 * gpa3-2 RTS, bank gpa3 in the alive pinctrl at 0x60.
 				 */
 				samsung,rts-gpio-control;
 				google,rts-bank = <&pinctrl_gpio_alive 0x60>;
@@ -2769,7 +2768,7 @@
 			status = "disabled";
 		};
 
-		/* Lokal (Phase 5d.1): DTZPC-Adressen für den TZPC-SMC der Energiedomänen */
+		/* Local (phase 5d.1): DTZPC addresses for the TZPC SMC of the power domains */
 		dtzpc_csis: dtzpc@1a410000 {
 			compatible = "google,gs101-dtzpc";
 			reg = <0x1a410000 0x10000>;
@@ -2824,7 +2823,7 @@
 				 <&cmu_top CLK_DOUT_CMU_DPU_BUS>;
 			clock-names = "oscclk", "bus";
 			samsung,sysreg = <&sysreg_dpu>;
-			/* Lokal (Phase 5d.2): Register über Runtime-PM gesichert */
+			/* Local (phase 5d.2): registers saved via runtime PM */
 			power-domains = <&pd_dpu>;
 		};
 
@@ -2835,9 +2834,9 @@
 		};
 
 		/*
-		 * Lokal (Phase 5d.2): ohne „clocks“ – sonst hält der Syscon
-		 * gout_dpu_sysreg_dpu_pclk dauerhaft vorbereitet, cmu_dpu bliebe
-		 * aktiv und pd_dpu nie aus. Das Gate läuft automatisch (HWACG).
+		 * Local (phase 5d.2): without "clocks" - otherwise the syscon keeps
+		 * gout_dpu_sysreg_dpu_pclk prepared permanently, cmu_dpu would stay
+		 * active and pd_dpu never off. The gate runs automatically (HWACG).
 		 */
 		sysreg_dpu: syscon@1c020000 {
 			compatible = "google,gs101-dpu-sysreg", "syscon";
@@ -2862,14 +2861,14 @@
 		};
 
 		/*
-		 * Lokal (5e.3 Schritt 2): SysMMU der Anzeige, Adressen, IRQ,
-		 * Domäne, QoS und TLB-Eigenschaften wie Androids
-		 * gs101-sysmmu.dtsi. Kunde ist ab Schritt 4 der DECON („iommus“
-		 * an decon0); im Durchlass (Vorgabe) schreibt der Treiber
-		 * weiterhin kein Register. Weggelassen: Secure-IRQ,
-		 * sysmmu,secure_base, panic-action. Android hat am Knoten keinen
-		 * Takt (Q-Kanal); hier das Gatter der Stufe 1 unter Androids
-		 * Namen „gate“, damit CMU_DPU beim Zugriff sicher läuft.
+		 * Local (5e.3 step 2): SysMMU of the display; addresses, IRQ,
+		 * domain, QoS and TLB properties as in Android's
+		 * gs101-sysmmu.dtsi. From step 4 the client is the DECON ("iommus"
+		 * on decon0); in bypass (default) the driver still writes
+		 * no register. Omitted: secure IRQ, sysmmu,secure_base,
+		 * panic-action. Android has no clock on the node (Q-channel);
+		 * here the stage-1 gate under Android's name "gate", so that
+		 * CMU_DPU is reliably running during accesses.
 		 */
 		sysmmu_dpu0: sysmmu@1c100000 {
 			compatible = "samsung,sysmmu-v8";
@@ -2969,7 +2968,7 @@
 
 		decon0: display-controller@1c300000 {
 			compatible = "google,gs101-decon";
-			/* Lokal (Phase 5d.2): + CMU_DISP und SYSREG_DISP (Rückschreiben nach DISP-Aus) */
+			/* Local (phase 5d.2): + CMU_DISP and SYSREG_DISP (restored after DISP off) */
 			reg = <0x1c300000 0x6000>, <0x1c310000 0x6000>,
 			      <0x1c320000 0x10000>, <0x1c330000 0x6000>,
 			      <0x1c200000 0x4000>, <0x1c220000 0x1000>;
@@ -2986,18 +2985,18 @@
 			clock-names = "pclk", "busp", "busd", "aclk_dma", "aclk_dpp";
 			power-domains = <&pd_dpu>;
 			/*
-			 * Lokal (5e.3 Schritt 4): Kunde der DPU-SysMMUs ist
-			 * der DECON, Reihenfolge wie Androids drmdecon0
-			 * (gs101-drm-dpu.dtsi). Ohne samsung,iommu-group
-			 * (ein Kunde, keine Gruppe) und samsung,tzmp (keine
-			 * geschützten Inhalte). Vorgabe des Treibers ist
-			 * Durchlass (samsung_iommu.durchlass=1).
+			 * Local (5e.3 step 4): the client of the DPU SysMMUs is
+			 * the DECON, order as in Android's drmdecon0
+			 * (gs101-drm-dpu.dtsi). Without samsung,iommu-group
+			 * (one client, no group) and samsung,tzmp (no
+			 * protected content). The driver default is
+			 * bypass (samsung_iommu.durchlass=1).
 			 */
 			iommus = <&sysmmu_dpu0>, <&sysmmu_dpu1>, <&sysmmu_dpu2>;
 			status = "disabled";
 		};
 
-		/* Lokal (Phase 5d.1): DTZPC-Adressen für den TZPC-SMC der Energiedomänen */
+		/* Local (phase 5d.1): DTZPC addresses for the TZPC SMC of the power domains */
 		dtzpc_g2d: dtzpc@1c610000 {
 			compatible = "google,gs101-dtzpc";
 			reg = <0x1c610000 0x10000>;
@@ -3033,10 +3032,10 @@
 			power-domains = <&pd_embedded_g3d>;
 			#cooling-cells = <2>;
 			/*
-			 * Lokal (Pixel 6): Takte über ACPM statt des 24,5-MHz-
-			 * Oszillators. "core" = G3D (Shader-Kerne, per devfreq
-			 * geregelt), "l2" = G3DL2 und "mif" = Speicher werden in
-			 * panfrost_devfreq mitgezogen. Spannungen regelt ACPM.
+			 * Local (Pixel 6): clocks via ACPM instead of the 24.5 MHz
+			 * oscillator. "core" = G3D (shader cores, controlled by
+			 * devfreq), "l2" = G3DL2 and "mif" = memory follow along
+			 * in panfrost_devfreq. ACPM controls the voltages.
 			 */
 			clocks = <&acpm_ipc GS101_CLK_ACPM_DVFS_G3D>,
 				 <&acpm_ipc GS101_CLK_ACPM_DVFS_G3DL2>,
@@ -3089,7 +3088,7 @@
 					opp-hz = /bits/ 64 <572000000>;
 				};
 
-				/* ab r206: mit Temperaturüberwachung (hardlimit 98 °C) */
+				/* since r206: with temperature monitoring (hardlimit 98 °C) */
 				opp-701000000 {
 					opp-hz = /bits/ 64 <701000000>;
 				};
@@ -3123,7 +3122,7 @@
 		   <GIC_PPI 12 (GIC_CPU_MASK_SIMPLE(8) | IRQ_TYPE_LEVEL_LOW) 0>;
 	};
 
-	/* Trusty TEE (SMC, kein MMIO) – für AoC-Start über hwmgr, E.2 */
+	/* Trusty TEE (SMC, no MMIO) - for AoC start via hwmgr, E.2 */
 	trusty: trusty {
 		compatible = "android,trusty-smc-v1";
 

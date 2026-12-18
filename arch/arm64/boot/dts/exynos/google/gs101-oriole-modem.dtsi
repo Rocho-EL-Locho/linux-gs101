@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Pixel 6 (oriole): Modem Exynos 5123 an PCIe-Kanal 0 (Telefonie M.1).
+ * Pixel 6 (oriole): modem Exynos 5123 on PCIe channel 0 (telephony M.1).
  *
- * Die Knoten „cpif“ und „cp_shmem“ sind wörtlich Androids Board-DT (Stock-
- * dtbo, Fragment „modemif“) für Googles Modemtreiber cpif: Lage der Ringpuffer
- * im gemeinsamen Speicher, Bits der Statuswörter und die Kanäle. Ohne „s2mpu“
- * (Stufe-2-Schutz, bei uns ohne Treiber). Ohne geladenen cpif rührt sie
- * niemand an, das Modem bleibt aus.
+ * The nodes "cpif" and "cp_shmem" are verbatim Android's board DT (stock
+ * dtbo, fragment "modemif") for Google's modem driver cpif: location of the
+ * ring buffers in shared memory, bits of the status words and the channels.
+ * Without "s2mpu" (stage-2 protection, no driver here). Without cpif loaded
+ * nobody touches them, the modem stays off.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 
 / {
 	reserved-memory {
-		/* Adressen wie Android: das Modem bekommt sie als feste Fenster */
+		/* Addresses as on Android: the modem gets them as fixed windows */
 		cp_rmem_1: cp-rmem-1@e8000000 {
 			reg = <0x0 0xe8000000 0x1c00000>;	/* Empfang (PKTPROC) */
 			rmem_index = <2>;
@@ -549,7 +549,7 @@
 	status = "okay";
 };
 
-/* Über SPI lädt der AP dem Modem den ersten Starter, alles Weitere geht über PCIe */
+/* The AP loads the first bootloader into the modem via SPI, everything else goes via PCIe */
 &usi9 {
 	samsung,mode = <USI_MODE_SPI>;
 	status = "okay";

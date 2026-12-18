@@ -15,17 +15,17 @@
 	model = "Oriole";
 	compatible = "google,gs101-oriole", "google,gs101";
 
-	/* Lokal (Pixel 6): Nennkapazität für den Fuel Gauge */
+	/* Local (Pixel 6): design capacity for the fuel gauge */
 	oriole_battery: battery {
 		compatible = "simple-battery";
 		charge-full-design-microamp-hours = <4524000>;
 	};
 
 	/*
-	 * Fingerabdrucksensor (lokal): hängt an USI0 von PERIC1, der Bus
-	 * gehört Trusty (spi_0 und usi0 bleiben "disabled"). Android lässt
-	 * alle Takte an, hier hält sie der Treiber, solange er offen ist –
-	 * sonst greift Trusty auf einen stehenden Bus zu.
+	 * Fingerprint sensor (local): sits on USI0 of PERIC1, the bus
+	 * belongs to Trusty (spi_0 and usi0 stay "disabled"). Android leaves
+	 * all clocks on, here the driver holds them while it is open -
+	 * otherwise Trusty accesses a stopped bus.
 	 */
 	fingerprint {
 		compatible = "goodix,fingerprint";
@@ -49,9 +49,9 @@
 		monitored-battery = <&oriole_battery>;
 
 		/*
-		 * Akkumodell wie Android (lokal): max77759_fg in
-		 * gs101-raviole-battery.dtsi und gs101-oriole-battery.dtsi.
-		 * Akku-ID aus dem Pack-EEPROM, genaue Übereinstimmung.
+		 * Battery model as on Android (local): max77759_fg in
+		 * gs101-raviole-battery.dtsi and gs101-oriole-battery.dtsi.
+		 * Battery ID from the pack EEPROM, exact match.
 		 */
 		maxim,batt-id-range-pct = <0>;
 		maxim,filtercfg-temp = <100>;
@@ -65,10 +65,10 @@
 	};
 
 	/*
-	 * Laden wie Android (lokal): Werte aus google,battery der Stock-dtbo
-	 * (CP3A.261005.002.A1), Alterung aus google,batt-id-3-lsn – Akku Lishen,
-	 * im Pack-EEPROM erkannt; Coslight (ID 2) hat dieselben Werte.
-	 * Ströme in Prozent der Nennkapazität, Temperatur in Zehntelgrad.
+	 * Charging as on Android (local): values from google,battery of the stock
+	 * dtbo (CP3A.261005.002.A1), aging from google,batt-id-3-lsn - battery
+	 * Lishen, detected in the pack EEPROM; Coslight (ID 2) has the same values.
+	 * Currents in percent of design capacity, temperature in tenths of a degree.
 	 */
 	pmic@66 {
 		google,fuel-gauge = <&fuel_gauge>;
@@ -114,12 +114,12 @@
 				regulator-min-microvolt = <1600000>;
 				regulator-max-microvolt = <1950000>;
 				/*
-				 * Lokal (Kamera K.1r): wie Android (L31M_DISP_VDDI,
-				 * regulator-always-on). Der NFC-Chip st21nfc hängt am
-				 * selben Bus hsi2c_7 wie der Kamera-PMIC SLG51000;
-				 * schaltet der Regler-Kern die Schiene nach 30 s als
-				 * unbenutzt ab, belastet der stromlose Chip den Bus und
-				 * SLG51000-Zugriffe laufen in Timeouts.
+				 * Local (camera K.1r): as on Android (L31M_DISP_VDDI,
+				 * regulator-always-on). The NFC chip st21nfc sits on
+				 * the same bus hsi2c_7 as the camera PMIC SLG51000;
+				 * if the regulator core turns the rail off after 30 s as
+				 * unused, the unpowered chip loads the bus and
+				 * SLG51000 accesses run into timeouts.
 				 */
 				regulator-always-on;
 			};
@@ -130,12 +130,12 @@
 &cont_splash_mem {
 	reg = <0x0 0xfac00000 (1080 * 2400 * 4)>;
 	/*
-	 * Lokal (5e.3 Schritt 4): Das Bootbild liest der DMA der DPU physisch
-	 * bei 0xfac00000, bis gs101-drm das erste eigene Bild setzt. Für den
-	 * DECON als Kunden der SysMMU ist der Bereich darum 1:1 abzubilden
-	 * (IOMMU_RESV_DIRECT, Androids Gegenstück: samsung,iommu-identity-map);
-	 * wirksam wird das erst mit einer Übersetzungsdomäne (Schritt 5).
-	 * Adresse und Größe in den Zellen des Busses des Kunden (soc: 1/1).
+	 * Local (5e.3 step 4): the DPU DMA reads the boot image physically
+	 * at 0xfac00000 until gs101-drm sets the first own frame. For the
+	 * DECON as SysMMU client the region must therefore be mapped 1:1
+	 * (IOMMU_RESV_DIRECT, Android's counterpart: samsung,iommu-identity-map);
+	 * this only takes effect with a translation domain (step 5).
+	 * Address and size in the cells of the client's bus (soc: 1/1).
 	 */
 	iommu-addresses = <&decon0 0xfac00000 (1080 * 2400 * 4)>;
 
@@ -161,17 +161,17 @@
 	fts,y-max = <2400>;
 
 	/*
-	 * Lokal: Der Touch folgt dem Panel (drm_panel_follower) – Gegenstück zu
-	 * Androids st,panel_map/panel_bridge: bei Display aus Sense off, IRQ
-	 * gesperrt, Pins im Schlafzustand.
+	 * Local: the touch follows the panel (drm_panel_follower) - counterpart of
+	 * Android's st,panel_map/panel_bridge: with display off sense off, IRQ
+	 * disabled, pins in sleep state.
 	 */
 	panel = <&panel_s6e3fc3>;
 };
 
 /*
- * Lokal, bewusste Abweichung von Android: Dort handelt touch_bus_negotiator
- * den Touch-Bus über ap2aoc/aoc2ap mit dem AoC aus. Bei uns lädt der AoC
- * keinen Touch-Treiber, also bleibt der Bus fest beim AP (wie Raven):
+ * Local, deliberate deviation from Android: there touch_bus_negotiator
+ * negotiates the touch bus with the AoC via ap2aoc/aoc2ap. Here the AoC
+ * loads no touch driver, so the bus stays fixed at the AP (like Raven):
  * low = AP, high = AoC.
  */
 &gpp26 {
@@ -194,8 +194,8 @@
 };
 
 /*
- * 5e.3: Notschalter = status "disabled" an allen dreien – der DECON hat dann
- * keine SysMMU (DMA wie bis r291), der Treiber bindet nicht.
+ * 5e.3: kill switch = status "disabled" on all three - the DECON then has
+ * no SysMMU (DMA as up to r291), the driver does not bind.
  */
 &sysmmu_dpu0 {
 	status = "okay";
@@ -211,7 +211,7 @@
 
 &dsim0 {
 	status = "okay";
-	/* TE vom Panel: EINT bei Display an, Eingang bei Display aus (Android hw_te_on/off) */
+	/* TE from the panel: EINT with display on, input with display off (Android hw_te_on/off) */
 	pinctrl-names = "hw_te_on", "hw_te_off";
 	pinctrl-0 = <&disp_te_pri_on>;
 	pinctrl-1 = <&disp_te_pri_off>;

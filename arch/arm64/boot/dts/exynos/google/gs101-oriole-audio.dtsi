@@ -878,8 +878,8 @@
 	};
 };
 
-/* --- Lautsprecher-Verstärker CS35L41 L/R an SPI13 (aus gs101-raviole-audio.dtsi,
- *     an Mainline angepasst: s2mpg11_bucka, cs-gpios, ohne Android-pinctrl/controller-data) --- */
+/* --- Speaker amplifiers CS35L41 L/R on SPI13 (from gs101-raviole-audio.dtsi,
+ *     adapted to mainline: s2mpg11_bucka, cs-gpios, no Android pinctrl/controller-data) --- */
 &aoc_snd_card {
 	codec_cfg {
 		cfg_l {
@@ -893,11 +893,11 @@
 	};
 
 	/*
-	 * SCLK/BCLK-Konfiguration der cs35l41-Verstärker (aus Android
-	 * gs101-raviole-audio.dtsi). Ohne diese findet aoc_of_parse_clk
-	 * keinen Takt ("no clks"), set_sys_clk bricht ab und der Amp
-	 * läuft beim GLOBAL_EN in den Timeout (-110). src="BCLK" setzt den
-	 * Verstärker-SCLK auf die TDM-Bitclock (id 0 = SCLK bei cs35l41).
+	 * SCLK/BCLK configuration of the cs35l41 amplifiers (from Android's
+	 * gs101-raviole-audio.dtsi). Without it aoc_of_parse_clk finds
+	 * no clock ("no clks"), set_sys_clk aborts and the amp
+	 * runs into the timeout (-110) at GLOBAL_EN. src="BCLK" sets the
+	 * amplifier SCLK to the TDM bit clock (id 0 = SCLK on cs35l41).
 	 */
 	clks {
 		sys {
@@ -963,16 +963,16 @@
 		cirrus,boost-cap-microfarad = <30>;
 		cirrus,asp-sdout-hiz = <3>;
 		/*
-		 * Eigene CSPL-Abstimmung je Verstärker (Android: cirrus,tuning-has-prefix):
+		 * Separate CSPL tuning per amplifier (Android: cirrus,tuning-has-prefix):
 		 * cirrus/cs35l41-dsp1-spk-prot-google-oriole[-l|-r].{wmfw,bin}
 		 */
 		cirrus,subsystem-id = "google-oriole";
 		/*
-		 * GPIO2 = Interrupt-Ausgang, Push-Pull, aktiv High (Android:
-		 * Unterknoten cirrus,gpio-config2 mit gpio-src-select 0x5 und
-		 * gpio-output-enable; Mainline liest die flachen Eigenschaften).
-		 * Ohne sie bleibt GPIO2 Eingang, die Leitung hängt in der Luft
-		 * und der Pegel-Interrupt feuert dauernd.
+		 * GPIO2 = interrupt output, push-pull, active high (Android:
+		 * subnode cirrus,gpio-config2 with gpio-src-select 0x5 and
+		 * gpio-output-enable; mainline reads the flat properties).
+		 * Without them GPIO2 stays an input, the line floats
+		 * and the level interrupt fires continuously.
 		 */
 		cirrus,gpio2-src-select = <5>;
 		cirrus,gpio2-output-enable;
@@ -993,17 +993,17 @@
 		cirrus,boost-cap-microfarad = <30>;
 		cirrus,asp-sdout-hiz = <3>;
 		/*
-		 * Eigene CSPL-Abstimmung je Verstärker (Android: cirrus,tuning-has-prefix):
+		 * Separate CSPL tuning per amplifier (Android: cirrus,tuning-has-prefix):
 		 * cirrus/cs35l41-dsp1-spk-prot-google-oriole[-l|-r].{wmfw,bin}
 		 */
 		cirrus,subsystem-id = "google-oriole";
 		cirrus,right-channel-amp;
 		/*
-		 * GPIO2 = Interrupt-Ausgang, Push-Pull, aktiv High (Android:
-		 * Unterknoten cirrus,gpio-config2 mit gpio-src-select 0x5 und
-		 * gpio-output-enable; Mainline liest die flachen Eigenschaften).
-		 * Ohne sie bleibt GPIO2 Eingang, die Leitung hängt in der Luft
-		 * und der Pegel-Interrupt feuert dauernd.
+		 * GPIO2 = interrupt output, push-pull, active high (Android:
+		 * subnode cirrus,gpio-config2 with gpio-src-select 0x5 and
+		 * gpio-output-enable; mainline reads the flat properties).
+		 * Without them GPIO2 stays an input, the line floats
+		 * and the level interrupt fires continuously.
 		 */
 		cirrus,gpio2-src-select = <5>;
 		cirrus,gpio2-output-enable;

@@ -1268,9 +1268,9 @@ struct dwc3 {
 	struct usb_role_switch	*role_sw;
 	enum usb_dr_mode	role_switch_default_mode;
 	/*
-	 * Lokal (Pixel 6, S.2.3): solange der Typ-C-Port eine Datenrolle
-	 * meldet, hält der Rollenschalter eine Runtime-PM-Referenz auf den
-	 * Kern (Android: pm_runtime_get_sync in dwc3_otg_start_gadget/host).
+	 * Local (Pixel 6, S.2.3): as long as the Type-C port reports a data
+	 * role, the role switch holds a runtime PM reference on the core
+	 * (Android: pm_runtime_get_sync in dwc3_otg_start_gadget/host).
 	 */
 	bool			rolle_haelt_wach;
 	bool			rolle_gehalten;

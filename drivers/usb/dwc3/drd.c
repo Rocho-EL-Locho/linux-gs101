@@ -472,10 +472,9 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 	}
 
 	/*
-	 * Lokal (Pixel 6, S.2.3): Kabel an (Rolle Gerät/Host) = Kern wach;
-	 * Kabel ab (Rolle none) = Referenz zurück, der Kern ruht nach dem
-	 * Autosuspend. Aufrufe sind durch die Sperre des Rollenschalters
-	 * serialisiert.
+	 * Local (Pixel 6, S.2.3): cable in (role device/host) = core awake;
+	 * cable out (role none) = reference dropped, the core rests after
+	 * autosuspend. Calls are serialised by the role switch's lock.
 	 */
 	if (dwc->rolle_haelt_wach) {
 		if (role != USB_ROLE_NONE && !dwc->rolle_gehalten) {
@@ -486,8 +485,8 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 			pm_runtime_put_autosuspend(dwc->dev);
 		}
 		/*
-		 * Wie dwc3-otg bei Android: Angeschlossene Geräte (Rolle Host)
-		 * halten das Handy wach, im Schlaf wären sie stromlos.
+		 * As dwc3-otg on Android: attached devices (role host) keep
+		 * the phone awake, in sleep they would be unpowered.
 		 */
 		if (role == USB_ROLE_HOST)
 			__pm_stay_awake(dwc->host_wach);

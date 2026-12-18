@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * BC1.2-Erkennung des MAX77759 und Stromgrenze für Netzteile ohne Typ-C-Angabe
- * (Pixel 6, lokal).
+ * BC1.2 detection of the MAX77759 and current limit for supplies without a
+ * Type-C advertisement (Pixel 6, local).
  *
- * Nach Googles bc_max77759.c und usb_psy.c (kernel/google-modules/soc/gs,
- * Copyright 2020-2021 Google LLC). Ein Kabel mit USB-A-Stecker sagt über die
- * CC-Leitung nur „Grundwert“, tcpm meldet dafür 0 mA. Was die Quelle liefern darf,
- * erkennt der Chip dann selbsttätig an D+/D-:
+ * Based on Google's bc_max77759.c and usb_psy.c (kernel/google-modules/soc/gs,
+ * Copyright 2020-2021 Google LLC). A cable with a USB-A plug only signals
+ * "default" over the CC line, tcpm reports 0 mA for it. What the source may
+ * deliver is then detected by the chip automatically on D+/D-:
  *
- *   SDP (Rechner)            100 mA, nach der USB-Anmeldung 500/900 mA
- *   CDP (Rechner, Laden)     500 mA, nach 3 s 1500 mA
- *   DCP (Ladegerät)          500 mA, nach 3 s 1500 mA
- *   SDP ohne Anmeldung       wie DCP: Kabel ohne Datenleitungen an einem Netzteil
+ *   SDP (computer)             100 mA, after USB enumeration 500/900 mA
+ *   CDP (computer, charging)   500 mA, after 3 s 1500 mA
+ *   DCP (charger)              500 mA, after 3 s 1500 mA
+ *   SDP without enumeration    like DCP: cable without data lines on a charger
  *
- * Das Netzteil-Objekt heißt wie bei Android "usb"; dwc3 meldet dorthin, wie viel
- * Strom der Rechner freigegeben hat (usb-psy-name), der Lader liest CURRENT_MAX.
+ * The supply object is called "usb" as on Android; dwc3 reports there how much
+ * current the host has granted (usb-psy-name), the charger reads CURRENT_MAX.
  */
 
 #include <linux/cleanup.h>
@@ -51,7 +51,7 @@
 #define DCP_UA				1500000	/* CDP_DCP_ICL_UA */
 #define DCP_WARTE_MS			3000	/* BC_VOTE_DELAY_MS */
 #define SDP_FRIST_MS			5000	/* SDP_ENUMERATION_TIMEOUT_MS */
-#define START_FRIST_MS			90000	/* bis USB nach dem Start eingerichtet ist */
+#define START_FRIST_MS			90000	/* until USB is set up after boot */
 
 static bool bc12 = true;
 module_param(bc12, bool, 0444);
@@ -63,11 +63,11 @@ struct max_bc12 {
 	struct delayed_work work;
 	struct mutex lock;		/* alles Folgende */
 	enum power_supply_usb_type typ;
-	bool senke;			/* tcpm lädt aus VBUS */
-	bool wiederholt;		/* Erkennung schon einmal von Hand angestoßen */
+	bool senke;			/* tcpm charges from VBUS */
+	bool wiederholt;		/* detection already triggered manually once */
 	unsigned long seit;		/* jiffies der Erkennung */
-	int gadget_ua;			/* vom Rechner freigegeben, 0 = nicht angemeldet */
-	bool angemeldet;		/* seit dem Anstecken hat sich ein Rechner gemeldet */
+	int gadget_ua;			/* granted by the host, 0 = not enumerated */
+	bool angemeldet;		/* a host has responded since plug-in */
 	int grenze_ua;
 };
 
@@ -85,7 +85,7 @@ static const char *typ_name(enum power_supply_usb_type typ)
 	}
 }
 
-/* Grenze zum jetzigen Stand; warte_ms: wann neu zu rechnen ist (0 = nie) */
+/* Limit for the current state; warte_ms: when to recompute (0 = never) */
 static int bc12_grenze(struct max_bc12 *b, unsigned int *warte_ms)
 {
 	const unsigned int alter = jiffies_to_msecs(jiffies - b->seit);
@@ -104,12 +104,12 @@ static int bc12_grenze(struct max_bc12 *b, unsigned int *warte_ms)
 		*warte_ms = DCP_WARTE_MS - alter;
 		return DCP_ANFANG_UA;
 	case POWER_SUPPLY_USB_TYPE_SDP:
-		/* auch im USB-Ruhezustand 100 mA, weniger kann der Lader nicht */
+		/* 100 mA even in USB suspend, the charger cannot do less */
 		if (b->gadget_ua)
 			return clamp(b->gadget_ua, SDP_UA, SDP_MAX_UA);
 		/*
-		 * Wie Android nur ersatzweise DCP, wenn sich seit dem Anstecken nie
-		 * ein Rechner gemeldet hat – nicht nach einem USB-Reset oder Schlaf.
+		 * As on Android, fall back to DCP only if no host has ever responded
+		 * since plug-in - not after a USB reset or sleep.
 		 */
 		if (b->angemeldet)
 			return SDP_UA;
@@ -139,13 +139,13 @@ static void bc12_work(struct work_struct *work)
 			dev_err(chip->dev, "BC1.2: Status nicht lesbar\n");
 			return;
 		}
-		/* läuft noch: das Ende meldet CHGTYPRUNFINT */
+		/* still running: CHGTYPRUNFINT reports the end */
 		if (st & CHGTYPRUN)
 			return;
 
 		/*
-		 * D+/D- ohne Kontakt: einmal je Anstecken neu versuchen. Nie bei
-		 * angemeldetem USB, die Erkennung trennt die Datenleitungen.
+		 * D+/D- without contact: retry once per plug-in. Never with USB
+		 * enumerated, detection disconnects the data lines.
 		 */
 		if ((st & DCDTMO) && !b->wiederholt && b->senke && !b->gadget_ua) {
 			b->wiederholt = true;
@@ -167,7 +167,7 @@ static void bc12_work(struct work_struct *work)
 		if (typ != b->typ) {
 			b->typ = typ;
 			b->seit = jiffies;
-			/* nach einem PD-Netzteil stehen die Datenschalter offen */
+			/* after a PD supply the data switches are open */
 			if (typ == POWER_SUPPLY_USB_TYPE_SDP || typ == POWER_SUPPLY_USB_TYPE_CDP)
 				max_tcpci_write8(chip, TCPC_VENDOR_USBSW_CTRL,
 						 TCPC_VENDOR_USBSW_CTRL_ENABLE_USB_DATA);
@@ -188,7 +188,7 @@ static void bc12_work(struct work_struct *work)
 		power_supply_changed(b->psy);
 }
 
-/* aus dem Interrupt-Thread: VENDOR_ALERT auswerten und löschen */
+/* from the interrupt thread: evaluate and clear VENDOR_ALERT */
 void max_bc12_alert(struct max_tcpci_chip *chip)
 {
 	u16 alert;
@@ -201,7 +201,7 @@ void max_bc12_alert(struct max_tcpci_chip *chip)
 		mod_delayed_work(system_freezable_wq, &chip->bc12->work, 0);
 }
 
-/* nach jedem (Neu-)Einrichten der TCPC-Register; liefert die Bits für TCPC_ALERT_MASK */
+/* after each (re-)setup of the TCPC registers; returns the bits for TCPC_ALERT_MASK */
 u16 max_bc12_init_regs(struct max_tcpci_chip *chip)
 {
 	if (!bc12)
@@ -215,9 +215,9 @@ u16 max_bc12_init_regs(struct max_tcpci_chip *chip)
 }
 
 /*
- * tcpm nimmt VBUS zum Laden (an) oder gibt ihn auf (aus: abgezogen, Rollentausch).
- * Nach einem Start mit gestecktem Kabel liegt das Ergebnis schon im Chip, deshalb
- * wird es hier immer neu gelesen.
+ * tcpm takes VBUS for charging (on) or releases it (off: unplugged, role swap).
+ * After a boot with the cable plugged in the result is already in the chip,
+ * so it is always re-read here.
  */
 void max_bc12_set_senke(struct max_tcpci_chip *chip, bool an)
 {
@@ -275,7 +275,7 @@ static int bc12_get(struct power_supply *psy, enum power_supply_property p,
 	}
 }
 
-/* dwc3: so viel hat der Rechner bei der USB-Anmeldung freigegeben */
+/* dwc3: this much the host granted during USB enumeration */
 static int bc12_set(struct power_supply *psy, enum power_supply_property p,
 		    const union power_supply_propval *v)
 {

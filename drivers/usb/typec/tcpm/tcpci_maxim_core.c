@@ -240,9 +240,9 @@ static int max_tcpci_set_vbus(struct tcpci *tcpci, struct tcpci_data *tdata, boo
 	}
 
 	/*
-	 * EXT_BST_EN schließt den Lastschalter zwischen externem Wandler und
-	 * VBUS (gs101_ls_mode(), 11 ms), der Regler macht den Rest. Beim
-	 * Abschalten öffnet er zuerst.
+	 * EXT_BST_EN closes the load switch between the external converter and
+	 * VBUS (gs101_ls_mode(), 11 ms), the regulator does the rest. When
+	 * switching off it opens first.
 	 */
 	if (source) {
 		if (!regulator_is_enabled(chip->vbus_reg)) {

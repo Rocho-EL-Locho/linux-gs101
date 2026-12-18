@@ -25,15 +25,15 @@ struct dwc3_exynos_driverdata {
 	const char		*clk_names[DWC3_EXYNOS_MAX_CLOCKS];
 	int			num_clks;
 	int			suspend_clk_idx;
-	/* lokal (Pixel 6, S.2.3): Glue mit Runtime-PM wie Androids dwc3-exynos */
+	/* local (Pixel 6, S.2.3): glue with runtime PM like Android's dwc3-exynos */
 	bool			rpm;
 };
 
 /*
- * Lokal (Pixel 6, S.2.3): den dwc3-Kern für Runtime-PM freigeben (Android:
- * pm_runtime_allow im Glue). Vorgabe an ab Schritt 6: ohne Datenrolle am
- * Typ-C-Port ruhen Kern und Glue, und die Domäne HSI0 geht aus.
- * Notschalter: dwc3_exynos.gs101_rpm=0 (Kern und Glue ruhen nie).
+ * Local (Pixel 6, S.2.3): allow runtime PM for the dwc3 core (Android:
+ * pm_runtime_allow in the glue). Default on from step 6: without a data
+ * role on the Type-C port, core and glue rest and the HSI0 domain goes off.
+ * Emergency switch: dwc3_exynos.gs101_rpm=0 (core and glue never rest).
  */
 static bool gs101_rpm = true;
 module_param(gs101_rpm, bool, 0444);
@@ -46,7 +46,7 @@ struct dwc3_exynos {
 	int			num_clks;
 	int			suspend_clk_idx;
 	bool			rpm;
-	int			idle_ip;	/* nur mit Runtime-PM (gs101): wie Android, sonst -1 */
+	int			idle_ip;	/* only with runtime PM (gs101): as on Android, else -1 */
 
 	struct regulator	*vdd33;
 	struct regulator	*vdd10;
@@ -72,8 +72,8 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 	exynos->rpm = driver_data->rpm;
 	exynos->idle_ip = -1;
 	/*
-	 * Mit Runtime-PM keine zweite Freigabe von susp_clk: sonst bliebe
-	 * immer ein HSI0-Takt vorbereitet und CMU_HSI0 ruhte nie.
+	 * With runtime PM no second enable of susp_clk: otherwise one HSI0
+	 * clock would always stay prepared and CMU_HSI0 would never rest.
 	 */
 	if (exynos->rpm)
 		exynos->suspend_clk_idx = -1;
@@ -89,7 +89,7 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 		}
 	}
 
-	/* Android dwc3_exynos_probe: idle-ip anmelden, beschäftigt */
+	/* Android dwc3_exynos_probe: register idle-ip, busy */
 	if (exynos->rpm)
 		exynos->idle_ip = exynos_get_idle_ip_index(dev_name(dev));
 
@@ -129,12 +129,12 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 	}
 
 	/*
-	 * Kind aktiv => Eltern aktiv: vor dem Anlegen des Kerns einschalten.
-	 * Der Glue bleibt gesperrt wach (forbid), bis feststeht, dass der Kern
-	 * gebunden ist: bindet der Kern erst später (verzögertes Probe, so
-	 * nach einem Kaltstart mit r239), ruhte der Glue sonst sofort, nähme
-	 * dem Controller die Takte und der Kern käme nie in Betrieb (Gerät
-	 * meldet sich am Rechner an, antwortet aber nicht).
+	 * Child active => parent active: power on before creating the core.
+	 * The glue is kept awake (forbid) until it is certain that the core is
+	 * bound: if the core only binds later (deferred probe, as after a cold
+	 * boot with r239), the glue would otherwise rest immediately, take the
+	 * clocks from the controller and the core would never come up (device
+	 * enumerates on the host but does not respond).
 	 */
 	if (exynos->rpm) {
 		pm_runtime_set_active(dev);
@@ -162,7 +162,7 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 		dev_info(dev, "dwc3-Kern beim Anlegen %s, Runtime-PM %s\n",
 			 gebunden ? "gebunden" : "noch nicht gebunden",
 			 gs101_rpm && gebunden ? "freigegeben" : "gesperrt");
-		/* nur ein schon gebundener Kern: sein Probe sperrt sonst wieder */
+		/* only an already bound core: otherwise its probe blocks again */
 		if (gs101_rpm && gebunden) {
 			pm_runtime_allow(&kern->dev);
 			pm_runtime_allow(dev);
@@ -198,7 +198,7 @@ static void dwc3_exynos_remove(struct platform_device *pdev)
 	struct dwc3_exynos	*exynos = platform_get_drvdata(pdev);
 	int i;
 
-	/* Takte müssen an sein, bevor sie unten abgeschaltet werden */
+	/* Clocks must be on before they are switched off below */
 	if (exynos->rpm)
 		pm_runtime_get_sync(&pdev->dev);
 
@@ -301,9 +301,9 @@ static const struct of_device_id exynos_dwc3_match[] = {
 MODULE_DEVICE_TABLE(of, exynos_dwc3_match);
 
 /*
- * Lokal (Pixel 6, S.2.3): Runtime-PM nach Androids Muster
- * (dwc3_exynos_runtime_suspend/_resume): nur die Takte. Ruht auch der Glue,
- * ruht CMU_HSI0, und die Energiedomäne HSI0 darf aus.
+ * Local (Pixel 6, S.2.3): runtime PM following Android's pattern
+ * (dwc3_exynos_runtime_suspend/_resume): only the clocks. If the glue rests
+ * too, CMU_HSI0 rests and the HSI0 power domain may go off.
  */
 static int dwc3_exynos_runtime_suspend(struct device *dev)
 {
@@ -312,7 +312,7 @@ static int dwc3_exynos_runtime_suspend(struct device *dev)
 
 	for (i = exynos->num_clks - 1; i >= 0; i--)
 		clk_disable_unprepare(exynos->clks[i]);
-	/* Android: „inform what USB state is idle to IDLE_IP“ */
+	/* Android: "inform what USB state is idle to IDLE_IP" */
 	exynos_update_ip_idle_status(exynos->idle_ip, EXYNOS_IDLE_IP_RUHEND);
 
 	return 0;
@@ -323,7 +323,7 @@ static int dwc3_exynos_runtime_resume(struct device *dev)
 	struct dwc3_exynos *exynos = dev_get_drvdata(dev);
 	int i, ret;
 
-	/* Android: „inform what USB state is not idle to IDLE_IP“ */
+	/* Android: "inform what USB state is not idle to IDLE_IP" */
 	exynos_update_ip_idle_status(exynos->idle_ip, EXYNOS_IDLE_IP_BESCHAEFTIGT);
 	for (i = 0; i < exynos->num_clks; i++) {
 		ret = clk_prepare_enable(exynos->clks[i]);
@@ -343,7 +343,7 @@ static int dwc3_exynos_suspend(struct device *dev)
 	struct dwc3_exynos *exynos = dev_get_drvdata(dev);
 	int i;
 
-	/* schon zur Laufzeit ruhend: Takte sind aus (Android ebenso) */
+	/* already runtime-suspended: clocks are off (same on Android) */
 	if (exynos->rpm && pm_runtime_status_suspended(dev))
 		return 0;
 

@@ -2664,10 +2664,10 @@ int aoc_audio_start(struct aoc_alsa_stream *alsa_stream)
 		if (err < 0)
 			pr_err("ERR:%d in capture start\n", err);
 		/*
-		 * lokal (E.2b): Androids HAL setzt „MIC Record Soft Gain (dB)“ im Pfad
-		 * „<gerät>-mic-post“ nach jedem Aufnahmestart (mixer_paths.xml); der
-		 * Aufnahmeblock 136 im AoC entsteht erst mit dem Stream, ein vorher
-		 * gesetzter Wert wirkt nicht. Ohne HAL hier nachholen.
+		 * local (E.2b): Android's HAL sets "MIC Record Soft Gain (dB)" in the path
+		 * "<device>-mic-post" after every capture start (mixer_paths.xml); the
+		 * capture block 136 in the AoC only comes into existence with the stream, a value
+		 * set before has no effect. Without the HAL, do it here.
 		 */
 		else if (alsa_stream->chip->mic_record_gain_gesetzt &&
 			 aoc_mic_record_gain_set(alsa_stream->chip,

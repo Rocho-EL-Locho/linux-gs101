@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Schlanker GSA-Shim für den AoC auf dem Pixel 6 (gs101), postmarketOS.
+ * Slim GSA shim for the AoC on the Pixel 6 (gs101), postmarketOS.
  *
- * Googles echter GSA-Treiber (soc/gs .../gsa) zieht pkvm-s2mpu, gsc, tzprot u. a.
- * herein. Für den AoC braucht gm-aoc nur drei Funktionen aus <linux/gsa/gsa_aoc.h>:
- *   gsa_load_aoc_fw_image()  – signierte aoc.bin prüfen/laden (GSA-Mailbox, Kdo 90)
- *   gsa_send_aoc_cmd()       – AoC starten/zurücksetzen (Trusty-IPC an hwmgr.aoc)
- *   gsa_unload_aoc_fw_image() – AoC-Firmware entladen (Trusty-IPC)
- * Beides wurde im Spike (tools/aoc-spike/aoc_start2.c) am Gerät bewiesen.
+ * Google's real GSA driver (soc/gs .../gsa) pulls in pkvm-s2mpu, gsc, tzprot etc.
+ * For the AoC, gm-aoc needs only three functions from <linux/gsa/gsa_aoc.h>:
+ *   gsa_load_aoc_fw_image()  - verify/load the signed aoc.bin (GSA mailbox, cmd 90)
+ *   gsa_send_aoc_cmd()       - start/reset the AoC (Trusty IPC to hwmgr.aoc)
+ *   gsa_unload_aoc_fw_image() - unload the AoC firmware (Trusty IPC)
+ * Both were proven on the device in the spike (tools/aoc-spike/aoc_start2.c).
  *
- * Dieser Treiber bindet an den DT-Knoten "google,gs101-gsa-v1", damit gm-aoc ihn
- * über das gsa-device-phandle findet, und stellt die API als EXPORT_SYMBOL_GPL
- * bereit. tipc-Logik nach GPL gsa_tz.c; Nachrichtenformat nach hwmgr-ipc.h.
+ * This driver binds to the DT node "google,gs101-gsa-v1" so that gm-aoc finds it
+ * via the gsa-device phandle, and provides the API as EXPORT_SYMBOL_GPL.
+ * tipc logic after GPL gsa_tz.c; message format after hwmgr-ipc.h.
  */
 #include <linux/completion.h>
 #include <linux/delay.h>
@@ -42,7 +42,7 @@ struct gsa_aoc_dev {
 	/* Trusty-hwmgr-Kanal */
 	struct tipc_chan *chan;
 	struct mutex req_lock;		/* serialisiert hwmgr-Anfragen */
-	struct mutex rsp_lock;		/* schützt den Antwortpuffer */
+	struct mutex rsp_lock;		/* protects the response buffer */
 	struct completion comp;
 	void *rsp_buf;
 	size_t rsp_size;

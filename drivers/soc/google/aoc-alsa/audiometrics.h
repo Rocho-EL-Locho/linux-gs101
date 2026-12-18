@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Shim: Audiometrics (amplifiers/audiometrics) – auf diesem Port keine Telemetrie. */
+/* Shim: audiometrics (amplifiers/audiometrics) - no telemetry on this port. */
 #ifndef __SHIM_AUDIOMETRICS_H
 #define __SHIM_AUDIOMETRICS_H
 static inline int update_audio_share_pwr_state(int idx, bool on) { return 0; }

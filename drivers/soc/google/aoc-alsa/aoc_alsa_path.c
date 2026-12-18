@@ -961,12 +961,12 @@ static int aoc_capture_eps_trigger(struct aoc_chip *chip, int hw_id, bool on)
 }
 
 /*
- * Gewöhnliche Wiedergabepfade (FE -> Ausgang) bindet der AoC nur, solange der
- * Ausgang läuft: Ein gebundener Pfad hält den TDM-Takt und den HF-Kern des AoC
- * dauernd wach (18 mA im s2idle). Androids HAL setzt den Mixer-Regler dafür
- * erst vor dem Öffnen des PCM und nimmt ihn nach dem Schließen zurück; hier
- * bleibt der Regler die Routenwahl, gebunden wird in be_prepare/be_shutdown.
- * Aufnahme, hostlose Pfade, Telefonie und VoIP binden weiter sofort.
+ * Ordinary playback paths (FE -> output) are bound by the AoC only while the
+ * output is running: a bound path keeps the TDM clock and the HF core of the AoC
+ * permanently awake (18 mA in s2idle). Android's HAL sets the mixer control for this
+ * only before opening the PCM and withdraws it after closing; here
+ * the control remains the route selection, binding happens in be_prepare/be_shutdown.
+ * Capture, hostless paths, telephony and VoIP still bind immediately.
  */
 static bool aoc_path_follows_stream(uint32_t ep_id)
 {
@@ -977,7 +977,7 @@ static bool aoc_path_follows_stream(uint32_t ep_id)
 	return ep_idx != IDX_EP5 && ep_idx != IDX_VOIP;
 }
 
-/* Aufrufer hält path_mutex */
+/* caller holds path_mutex */
 static void aoc_stream_paths_bind(struct aoc_chip *chip, uint32_t hw_id, bool on)
 {
 	uint32_t hw_idx = AOC_ID_TO_INDEX(hw_id);

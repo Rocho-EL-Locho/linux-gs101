@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Shim: ACPM-IPC (nur AoC-Reset-Callback) – auf diesem Port nicht verdrahtet. */
+/* Shim: ACPM IPC (AoC reset callback only) - not wired up on this port. */
 #ifndef __SHIM_ACPM_IPC_CTRL_H
 #define __SHIM_ACPM_IPC_CTRL_H
 #include <linux/of.h>

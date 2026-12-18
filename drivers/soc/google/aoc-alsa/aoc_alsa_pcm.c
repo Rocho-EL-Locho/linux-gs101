@@ -184,26 +184,26 @@ static struct snd_pcm_hardware snd_aoc_playback_hw = {
 	.channels_min = 1,
 	.channels_max = 6,
 	/*
-	 * Der ALSA-Puffer muss in den AoC-Wiedergabe-Dienstring passen (~15 KiB),
-	 * sonst lässt ALSA die App weiter vorausschreiben, als der Ring fasst, und
-	 * aoc_audio_write() verwirft die überzähligen Perioden mit -EFAULT
-	 * (hörbar als Kratzen/Stottern). Deshalb den Puffer auf die Ringgröße
-	 * deckeln; der kleinste Wiedergabe-Ring (audio_playback0) ist 15360 Byte.
-	 * Zusammen mit period_bytes_max (unten) ergibt das ≤ 3–8 Perioden, die
-	 * komplett in den Ring passen (validiert: period 1920 B, Puffer 15360 B).
+	 * The ALSA buffer must fit into the AoC playback service ring (~15 KiB),
+	 * otherwise ALSA lets the app write further ahead than the ring holds, and
+	 * aoc_audio_write() drops the excess periods with -EFAULT
+	 * (audible as crackling/stuttering). Hence cap the buffer at the ring size;
+	 * the smallest playback ring (audio_playback0) is 15360 bytes.
+	 * Together with period_bytes_max (below) this gives <= 3-8 periods that
+	 * fit completely into the ring (validated: period 1920 B, buffer 15360 B).
 	 */
 	.buffer_bytes_max = 15360,
 	.period_bytes_min = 16,
 	/*
-	 * Der AoC-Dienstring für die Wiedergabe ist nur ~15 KiB groß und wird
-	 * vom AoC in Echtzeit geleert; aoc_audio_write() verwirft eine ganze
-	 * Periode mit -EFAULT, wenn sie nicht komplett in den freien Ringplatz
-	 * passt (avail < count). Der HRTIMER taktet den Lesezeiger nur alle
-	 * 10 ms nach, deshalb muss die Periode klein gegenüber dem Ring sein,
-	 * sonst läuft der Ring bei großen Schreibvorgängen über (PipeWire wählte
-	 * sonst 15360 = ganzer Ring → Aussetzer/Stottern). 4096 Byte lässt
-	 * reichlich Spielraum (empirisch lief 1920 sauber) und erlaubt ein
-	 * sauberes 1024-Frame-Quantum bei Stereo/16 bit.
+	 * The AoC service ring for playback is only ~15 KiB and is
+	 * drained by the AoC in real time; aoc_audio_write() drops a whole
+	 * period with -EFAULT if it does not fit completely into the free ring space
+	 * (avail < count). The HRTIMER advances the read pointer only every
+	 * 10 ms, so the period must be small compared to the ring,
+	 * otherwise the ring overflows on large writes (PipeWire otherwise
+	 * chose 15360 = whole ring -> dropouts/stuttering). 4096 bytes leaves
+	 * plenty of headroom (empirically 1920 ran cleanly) and allows a
+	 * clean 1024-frame quantum at stereo/16 bit.
 	 */
 	.period_bytes_max = 4096,
 	.periods_min = 2,
@@ -406,10 +406,10 @@ static int snd_aoc_pcm_open(struct snd_soc_component *component,
 	runtime->private_free = snd_aoc_pcm_free;
 	runtime->hw = snd_aoc_playback_hw;
 	/*
-	 * lokal (E.2b): Aufnahmedaten kommen nur über snd_aoc_pcm_copy() aus dem
-	 * AoC-Ring in den Puffer; ein MMAP-Leser (PulseAudio) sieht dabei veraltete
-	 * Stücke – hörbar als Stottern. Für die Aufnahme daher kein MMAP anbieten,
-	 * die Anwendung liest per read() (wie Androids HAL über tinyalsa pcm_read).
+	 * local (E.2b): capture data only reaches the buffer from the AoC ring via
+	 * snd_aoc_pcm_copy(); an MMAP reader (PulseAudio) sees stale
+	 * chunks - audible as stuttering. Hence offer no MMAP for capture,
+	 * the application reads via read() (like Android's HAL via tinyalsa pcm_read).
 	 */
 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
 		runtime->hw.info &= ~(SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID);
@@ -784,7 +784,7 @@ static int snd_aoc_pcm_mmap(struct snd_soc_component *component,
 			aoc_service_ring_base_phys_addr(alsa_stream->dev, dir, &ring_size);
 	}
 
-	/* lokal: nur den Ring abbilden, nie Speicher des AoC dahinter */
+	/* local: map only the ring, never AoC memory behind it */
 	if (!aoc_ring_base || vma->vm_pgoff ||
 	    vma->vm_end - vma->vm_start > PAGE_ALIGN(ring_size))
 		return -EINVAL;

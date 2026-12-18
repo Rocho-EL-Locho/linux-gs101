@@ -643,8 +643,8 @@ static void aoc_fw_callback(const struct firmware *fw, void *ctx)
 		if (rc < 0) {
 			dev_err(dev, "GSA: Failed to start AOC: %d\n", rc);
 			/*
-			 * Lokal: Android gibt die SICD-Sperre hier nie wieder frei
-			 * (SICD bliebe bis zum Neustart gesperrt) – freigeben.
+			 * Local: Android never releases the SICD block here
+			 * (SICD would stay blocked until reboot) - release it.
 			 */
 			enable_power_mode(0, POWERMODE_TYPE_SYSTEM);
 			goto free_fw;
@@ -2262,9 +2262,9 @@ exit:
 }
 
 /*
- * Shim für den gs101-AoC-Port: keine echten Samsung-dma-heaps (ion_physical_heap
- * braucht den Samsung-dma-heap-Treiber). Es werden nur die Heap-Basisadressen am
- * oberen Ende des Carveouts gesetzt, die die AoC-Firmware als Parameter bekommt.
+ * Shim for the gs101 AoC port: no real Samsung dma-heaps (ion_physical_heap
+ * needs the Samsung dma-heap driver). Only the heap base addresses at the
+ * upper end of the carveout are set, which the AoC firmware gets as parameters.
  */
 bool aoc_create_dma_buf_heaps(struct aoc_prvdata *prvdata)
 {
@@ -2288,8 +2288,8 @@ bool aoc_create_dma_buf_heaps(struct aoc_prvdata *prvdata)
 
 long aoc_unlocked_ioctl_handle_ion_fd(unsigned int cmd, unsigned long arg)
 {
-	/* Shim: ION/dma-buf-Handle-Übersetzung braucht den Samsung-dma-heap-
-	 * Treiber, der hier nicht verdrahtet ist. Für Audio-Grundbetrieb nicht nötig. */
+	/* Shim: ION/dma-buf handle translation needs the Samsung dma-heap
+	 * driver, which is not wired up here. Not needed for basic audio. */
 	return -EINVAL;
 }
 
@@ -2463,9 +2463,9 @@ static int aoc_platform_probe(struct platform_device *pdev)
 	iommu_node = of_parse_phandle(aoc_node, "iommus", 0);
 	if (!iommu_node) {
 		/*
-		 * Auf diesem Port gibt es keinen sysmmu_asoc-Treiber; die
-		 * AoC-SysMMU programmiert der GSA/hwmgr im Secure World. Ohne
-		 * iommus-phandle keine SysMMU-IRQs – als ungültig markieren.
+		 * There is no sysmmu_asoc driver on this port; the
+		 * AoC SysMMU is programmed by the GSA/hwmgr in the secure world. Without
+		 * an iommus phandle there are no SysMMU IRQs - mark as invalid.
 		 */
 		dev_info(dev, "kein iommus-phandle – SysMMU über GSA (ok)\n");
 		prvdata->iommu_nonsecure_irq = 0;
@@ -2527,9 +2527,9 @@ static int aoc_platform_probe(struct platform_device *pdev)
 	prvdata->domain = iommu_get_domain_for_dev(dev);
 	if (!prvdata->domain) {
 		/*
-		 * Auf diesem Port programmiert der GSA/hwmgr die AoC-SysMMU im
-		 * Secure World (gsa-enabled). Eine Linux-IOMMU-Domäne ist daher
-		 * nicht nötig; ohne sysmmu_asoc-Treiber gibt es keine – weiter.
+		 * On this port the GSA/hwmgr programs the AoC SysMMU in the
+		 * secure world (gsa-enabled). A Linux IOMMU domain is therefore
+		 * not needed; without a sysmmu_asoc driver there is none - continue.
 		 */
 		dev_info(dev, "keine Linux-IOMMU-Domäne – SysMMU über GSA (ok)\n");
 	}

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Shim für den gs101-AoC-Port: Android-Debug-Snapshot nicht vorhanden. */
+/* Shim for the gs101 AoC port: Android debug snapshot not available. */
 #ifndef __SHIM_DEBUG_SNAPSHOT_H
 #define __SHIM_DEBUG_SNAPSHOT_H
 #include <linux/printk.h>

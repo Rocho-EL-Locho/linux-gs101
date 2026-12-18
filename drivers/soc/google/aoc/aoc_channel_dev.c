@@ -582,9 +582,9 @@ static ssize_t aocc_read(struct file *file, char __user *buf, size_t count,
 	node = list_first_entry_or_null(&private->pending_aoc_messages,
 					struct aoc_message_node, msg_list);
 	/*
-	 * Lokal: gleich hier aushängen. Google hängt erst nach dem
-	 * copy_to_user aus; zwei gleichzeitige Leser derselben Datei
-	 * bekämen sonst denselben Knoten und gäben ihn doppelt frei.
+	 * Local: unlink right here. Google unlinks only after the
+	 * copy_to_user; two concurrent readers of the same file
+	 * would otherwise get the same node and free it twice.
 	 */
 	if (node) {
 		list_del(&node->msg_list);
@@ -802,9 +802,9 @@ static int aocc_probe(struct aoc_service_dev *dev)
 		dev->prvdata = prvdata;
 		prvdata->demux_task =  kthread_run(&aocc_demux_kthread, dev, dev_name(&dev->dev));
 		/*
-		 * Lokal: sched_setscheduler() ist in Mainline nicht für
-		 * Module exportiert; sched_set_fifo() gibt dem Faden
-		 * ebenfalls SCHED_FIFO (Priorität 50 statt Androids 10).
+		 * Local: sched_setscheduler() is not exported for modules
+		 * in mainline; sched_set_fifo() also gives the thread
+		 * SCHED_FIFO (priority 50 instead of Android's 10).
 		 */
 		if (IS_ERR(prvdata->demux_task))
 			ret = PTR_ERR(prvdata->demux_task);

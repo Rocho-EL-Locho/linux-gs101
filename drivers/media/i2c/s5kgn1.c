@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Samsung S5KGN1 (Pixel 6 Hauptkamera, lokal, postmarketOS, Kamera K.6b).
+ * Samsung S5KGN1 (Pixel 6 main camera, local, postmarketOS, camera K.6b).
  *
- * Aufbau nach dem imx386-Treiber. Boot-Sequenz, Einstellungen v1 (mit
- * Firmware-Patch) und Modi aus Googles Kamera-HAL (REA,
- * docs/kamera/k6/2026-10-25-k6-rea-sensoren.md): Werte 16 Bit, Ausgabe über
- * MIPI C-PHY mit 3 Trios, MCLK 24,576 MHz, RAW10.
+ * Structure after the imx386 driver. Boot sequence, settings v1 (with
+ * firmware patch) and modes from Google's camera HAL (REA,
+ * docs/kamera/k6/2026-10-25-k6-rea-sensoren.md): 16-bit values, output via
+ * MIPI C-PHY with 3 trios, MCLK 24.576 MHz, RAW10.
  */
 
 #include <linux/clk.h>
@@ -26,7 +26,7 @@
 #include <media/v4l2-event.h>
 #include <media/v4l2-fwnode.h>
 
-/* 0x0100 = Streaming, 0x0101 = 3 (H+V gespiegelt) wie die HAL */
+/* 0x0100 = streaming, 0x0101 = 3 (H+V mirrored) as in the HAL */
 #define GN1_REG_MODE_SELECT		CCI_REG16(0x0100)
 #define GN1_MODE_STANDBY		0x0000
 #define GN1_MODE_STREAMING		0x0103
@@ -42,13 +42,13 @@
 #define GN1_EXPOSURE_STEP		2
 #define GN1_EXPOSURE_DEFAULT		0x0400
 
-/* Analogverstärkung = Code / 32, 1..16x */
+/* Analog gain = code / 32, 1..16x */
 #define GN1_REG_ANALOG_GAIN		CCI_REG16(0x0204)
 #define GN1_ANA_GAIN_MIN		32
 #define GN1_ANA_GAIN_MAX		512
 #define GN1_ANA_GAIN_DEFAULT		32
 
-/* Digitalverstärkung = Code / 256, 1..16x */
+/* Digital gain = code / 256, 1..16x */
 #define GN1_REG_DIG_GAIN		CCI_REG16(0x020e)
 #define GN1_DGTL_GAIN_MIN		256
 #define GN1_DGTL_GAIN_MAX		4096
@@ -63,14 +63,14 @@
 #define GN1_PIXEL_RATE			1307660000ULL
 
 /*
- * C-PHY, 3 Trios, ~2716 Msps je Trio (HAL: 24,576 MHz / 4 x 442). Wie bei
- * D-PHY gilt Symbolrate = 2 x Linkfrequenz (gs101-csis rechnet so).
+ * C-PHY, 3 trios, ~2716 Msps per trio (HAL: 24.576 MHz / 4 x 442). As with
+ * D-PHY, symbol rate = 2 x link frequency (that is how gs101-csis computes it).
  */
 #define GN1_LINK_FREQ			1357824000ULL
 #define GN1_LANES			3
-/* Erzeugt mit tools/lyric-tuning/k6_gn1_c.py aus Googles HAL (REA K.6) */
+/* Generated with tools/lyric-tuning/k6_gn1_c.py from Google's HAL (REA K.6) */
 
-/* Boot-Sequenz der HAL, danach 48 ms */
+/* Boot sequence of the HAL, then 48 ms */
 static const struct cci_reg_sequence gn1_boot_regs[] = {
 	{ CCI_REG16(0x6028), 0x4000 },
 	{ CCI_REG16(0x0000), 0x0025 },
@@ -2076,7 +2076,7 @@ struct gn1_mode {
 	unsigned int num_regs;
 };
 
-/* Ausschnitte im Feld 4080x3072 (2x2 aus 8160x6144) wie die Modustabellen */
+/* Crops in the 4080x3072 field (2x2 from 8160x6144) as in the mode tables */
 #define GN1_MODE(w, h, l, t, cw, ch, f, p, m, pw, ph)			\
 	{								\
 		.width = w, .height = h,				\
@@ -2089,7 +2089,7 @@ struct gn1_mode {
 	}
 
 static const struct gn1_mode supported_modes[] = {
-	/* PD-Größen wie die HAL-Modustabellen (REA K.6, K.6e) */
+	/* PD sizes as in the HAL mode tables (REA K.6, K.6e) */
 	GN1_MODE(4080, 3072, 0, 0, 4080, 3072, 7546, 5776, 32, 4064, 768),
 	GN1_MODE(4080, 2288, 0, 392, 4080, 2288, 3773, 5776, 32, 4064, 572),
 	GN1_MODE(2032, 1536, 8, 0, 4064, 3072, 7264, 3000, 14, 2016, 384),
@@ -2136,12 +2136,12 @@ static inline struct gn1 *to_gn1(struct v4l2_subdev *sd)
 }
 
 /*
- * Die HAL startet mit 0x0101 = 3 (H+V gespiegelt); die Bayer-Ordnung ist
- * daher am Bild bestimmt (K.6c): GBRG in allen Modi. Belege: Farbbalken
- * (0x0600 = 2) im Modus 4080x3072 – Gelb ohne Phase (0,1), Cyan ohne (1,0);
- * Szenenbilder aller drei Modi – Grün auf (0,0)/(1,1) (Korrelation 0,9998).
- * Das Testbild der Modi 4080x2288/2032x1536 ist um ein Pixel versetzt.
- * 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR.
+ * The HAL starts with 0x0101 = 3 (H+V mirrored); the Bayer order was
+ * therefore determined from the image (K.6c): GBRG in all modes. Evidence:
+ * colour bars (0x0600 = 2) in mode 4080x3072 - yellow without phase (0,1),
+ * cyan without (1,0); scene images of all three modes - green on (0,0)/(1,1)
+ * (correlation 0.9998). The test pattern of modes 4080x2288/2032x1536 is
+ * shifted by one pixel. 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR.
  */
 static unsigned int bayer = 2;
 module_param(bayer, uint, 0444);
@@ -2242,8 +2242,8 @@ static int gn1_enum_frame_size(struct v4l2_subdev *sd,
 }
 
 /*
- * Standard-Bildrate höchstens max_fps (wie beim imx355 des Pixel 6):
- * libcamera stellt VBLANK nur über die IPA.
+ * Default frame rate at most max_fps (as with the Pixel 6 imx355):
+ * libcamera sets VBLANK only via the IPA.
  */
 static unsigned int max_fps = 30;
 module_param(max_fps, uint, 0644);
@@ -2269,7 +2269,7 @@ static int gn1_set_pad_format(struct v4l2_subdev *sd,
 	s64 hblank;
 	u32 fll;
 
-	/* Nicht bei laufender Pipeline (gs101-csis prüft das Format vorher) */
+	/* Not while the pipeline is running (gs101-csis checks the format beforehand) */
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && media_pad_pipeline(&gn1->pad))
 		return -EBUSY;
 
@@ -2346,7 +2346,7 @@ static int gn1_start_streaming(struct gn1 *gn1)
 	const struct gn1_mode *mode;
 	int ret = 0;
 
-	/* Boot-Sequenz und Grundeinstellung (mit Firmware-Patch) wie die HAL */
+	/* Boot sequence and base settings (with firmware patch) as in the HAL */
 	cci_multi_reg_write(gn1->regmap, gn1_boot_regs, ARRAY_SIZE(gn1_boot_regs), &ret);
 	if (ret)
 		return ret;
@@ -2407,9 +2407,9 @@ static const struct v4l2_subdev_video_ops gn1_video_ops = {
 };
 
 /*
- * Bild auf VC 0 und die Dual-Pixel-PD-Zeilen (links/rechts abwechselnd) auf
- * VC 1, beide RAW10. Eintrag 1 trägt die PD-Größe als Breite | Höhe << 16 in
- * length (lokale Absprache mit gs101-csis, das Feld kennt keine Maße).
+ * Image on VC 0 and the dual-pixel PD lines (left/right alternating) on
+ * VC 1, both RAW10. Entry 1 carries the PD size as width | height << 16 in
+ * length (local agreement with gs101-csis, the field has no dimensions).
  */
 static int gn1_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 			      struct v4l2_mbus_frame_desc *fd)
@@ -2609,7 +2609,7 @@ error:
 	return ret;
 }
 
-/* Der Endpunkt muss 3 C-PHY-Trios und die Linkfrequenz der Modi anbieten */
+/* The endpoint must offer 3 C-PHY trios and the link frequency of the modes */
 static int gn1_check_endpoint(struct gn1 *gn1)
 {
 	struct v4l2_fwnode_endpoint bus_cfg = { .bus_type = V4L2_MBUS_CSI2_CPHY };

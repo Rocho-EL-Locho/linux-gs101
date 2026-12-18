@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Sony IMX386 (Pixel 6 Ultraweitwinkel, lokal, postmarketOS, Kamera K.6a).
+ * Sony IMX386 (Pixel 6 ultrawide, local, postmarketOS, camera K.6a).
  *
- * Aufbau nach dem imx355-Treiber. Register- und Moduswerte aus Googles
- * Kamera-HAL (REA, docs/kamera/k6/2026-10-25-k6-rea-sensoren.md): Init ohne
- * Phasen-AF, Modi der Standardvariante mit 774,144 MHz Linkfrequenz
- * (4 Lanes D-PHY), MCLK 24,576 MHz, RAW10.
+ * Structure after the imx355 driver. Register and mode values from Google's
+ * camera HAL (REA, docs/kamera/k6/2026-10-25-k6-rea-sensoren.md): init without
+ * phase AF, modes of the standard variant with 774.144 MHz link frequency
+ * (4 lanes D-PHY), MCLK 24.576 MHz, RAW10.
  */
 
 #include <linux/clk.h>
@@ -32,7 +32,7 @@
 #define IMX386_REG_CHIP_ID		CCI_REG16(0x0016)
 #define IMX386_CHIP_ID			0x0386
 
-/* Temperatursensor; die HAL schaltet ihn vor dem Streamstart ein */
+/* Temperature sensor; the HAL enables it before stream start */
 #define IMX386_REG_TEMP_CTRL		CCI_REG8(0x0138)
 
 #define IMX386_REG_FLL			CCI_REG16(0x0340)
@@ -43,13 +43,13 @@
 #define IMX386_EXPOSURE_OFFSET		20
 #define IMX386_EXPOSURE_DEFAULT		0x0400
 
-/* Analogverstärkung = 512 / (512 - Code), 1..16x */
+/* Analog gain = 512 / (512 - code), 1..16x */
 #define IMX386_REG_ANALOG_GAIN		CCI_REG16(0x0204)
 #define IMX386_ANA_GAIN_MIN		0
 #define IMX386_ANA_GAIN_MAX		480
 #define IMX386_ANA_GAIN_DEFAULT		0
 
-/* Digitalverstärkung = Code / 256 je Farbe (Gr, R, B, Gb) */
+/* Digital gain = code / 256 per colour (Gr, R, B, Gb) */
 #define IMX386_REG_DIG_GAIN_GR		CCI_REG16(0x020e)
 #define IMX386_REG_DIG_GAIN_R		CCI_REG16(0x0210)
 #define IMX386_REG_DIG_GAIN_B		CCI_REG16(0x0212)
@@ -65,7 +65,7 @@
 
 #define IMX386_LINK_FREQ		774144000ULL
 #define IMX386_LANES			4
-/* Erzeugt mit tools/lyric-tuning/k6_imx386_c.py aus Googles HAL (REA K.6) */
+/* Generated with tools/lyric-tuning/k6_imx386_c.py from Google's HAL (REA K.6) */
 
 static const struct cci_reg_sequence imx386_init_regs[] = {
 	{ CCI_REG8(0x0136), 0x18 },
@@ -468,7 +468,7 @@ static inline struct imx386 *to_imx386(struct v4l2_subdev *sd)
 	return container_of(sd, struct imx386, sd);
 }
 
-/* Ohne Spiegelung liefert der Sensor RGGB (wie IMX355, im Testbild zu prüfen) */
+/* Without mirroring the sensor delivers RGGB (like IMX355, to be checked in the test pattern) */
 #define IMX386_MBUS_CODE	MEDIA_BUS_FMT_SRGGB10_1X10
 
 static const struct imx386_mode *imx386_find_mode(u32 width, u32 height)
@@ -562,8 +562,8 @@ static int imx386_enum_frame_size(struct v4l2_subdev *sd,
 }
 
 /*
- * Standard-Bildrate höchstens max_fps (wie beim imx355 des Pixel 6):
- * libcamera stellt VBLANK nur über die IPA.
+ * Default frame rate at most max_fps (as with the Pixel 6 imx355):
+ * libcamera sets VBLANK only via the IPA.
  */
 static unsigned int max_fps = 30;
 module_param(max_fps, uint, 0644);
@@ -589,7 +589,7 @@ static int imx386_set_pad_format(struct v4l2_subdev *sd,
 	s64 hblank;
 	u32 fll;
 
-	/* Nicht bei laufender Pipeline (gs101-csis prüft das Format vorher) */
+	/* Not while the pipeline is running (gs101-csis checks the format beforehand) */
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && media_pad_pipeline(&imx386->pad))
 		return -EBUSY;
 
@@ -889,7 +889,7 @@ error:
 	return ret;
 }
 
-/* Der Endpunkt muss 4 Lanes und die Linkfrequenz der Modi anbieten */
+/* The endpoint must offer 4 lanes and the link frequency of the modes */
 static int imx386_check_endpoint(struct imx386 *imx386)
 {
 	struct v4l2_fwnode_endpoint bus_cfg = { .bus_type = V4L2_MBUS_CSI2_DPHY };

@@ -150,8 +150,8 @@ static const struct imx355_clk_params imx355_clk_params[] = {
 		.pll_op_prediv = { 2, 3 }
 	},
 	{
-		/* gs101 oscclk = 24.576 MHz (24.0 ist aus diesem Oszillator
-		 * nicht erzeugbar); link_freq skaliert entsprechend. */
+		/* gs101 oscclk = 24.576 MHz (24.0 cannot be generated from this
+		 * oscillator); link_freq scales accordingly. */
 		.ext_clk = 24576000,
 		.extclk_freq = 0x1893,
 		.pll_op_mpy = { 60, 111 },
@@ -722,9 +722,9 @@ static void imx355_update_pad_format(struct imx355 *imx355,
 }
 
 /*
- * Pixel 6 (lokal): Standard-Bildrate höchstens max_fps. libcamera stellt
- * VBLANK nicht selbst; mit den 61-fps-Modi blieb die Belichtung bei 16 ms
- * und das Vorschaubild dunkel (Kamera K.4).
+ * Pixel 6 (local): default frame rate at most max_fps. libcamera does not
+ * set VBLANK itself; with the 61 fps modes exposure stayed at 16 ms
+ * and the preview image was dark (camera K.4).
  */
 static unsigned int max_fps = 30;
 module_param(max_fps, uint, 0644);
@@ -754,9 +754,9 @@ imx355_set_pad_format(struct v4l2_subdev *sd,
 	s64 h_blank;
 
 	/*
-	 * Pixel 6 (lokal): nicht bei laufender Pipeline. gs101-csis prüft das
-	 * Format vor s_stream, seine WDMA hat keine Zeilengrenze – ein größeres
-	 * Format dazwischen schriebe über die Puffer (Review K.4 I1).
+	 * Pixel 6 (local): not while the pipeline is running. gs101-csis checks the
+	 * format before s_stream, its WDMA has no line limit - a larger format
+	 * in between would write past the buffers (review K.4 I1).
 	 */
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && media_pad_pipeline(&imx355->pad))
 		return -EBUSY;
@@ -1042,12 +1042,12 @@ static int imx355_power_on(struct device *dev)
 	int i, ret;
 
 	/*
-	 * REA (Android LWIS oriole): Regler zuerst, DANN MCLK, dann Reset –
-	 * je ~1 ms Settling, 10 ms nach Reset. Mainline hatte MCLK vor den
-	 * Reglern (Takt vor Versorgung), was den Sensor grenzwertig/
-	 * intermittierend machte (-6 beim Chip-ID-Lesen).
-	 * Regler einzeln in Tabellenreihenfolge (avdd=ldo1, dvdd=ldo_dummy),
-	 * nicht parallel wie regulator_bulk_enable.
+	 * REA (Android LWIS oriole): regulators first, THEN MCLK, then reset -
+	 * ~1 ms settling each, 10 ms after reset. Mainline had MCLK before the
+	 * regulators (clock before supply), which made the sensor marginal/
+	 * intermittent (-6 when reading the chip ID).
+	 * Regulators one by one in table order (avdd=ldo1, dvdd=ldo_dummy),
+	 * not in parallel like regulator_bulk_enable.
 	 */
 	for (i = 0; i < ARRAY_SIZE(imx355_supplies); i++) {
 		ret = regulator_enable(imx355->supplies[i].consumer);
@@ -1068,9 +1068,9 @@ static int imx355_power_on(struct device *dev)
 	}
 
 	/*
-	 * MCLK-Pad explizit auf die Takt-Funktion muxen (der Mainline-
-	 * Treiber managt pinctrl sonst nicht; der Kern-default-State
-	 * greift hier nicht -> Pad bleibt unclaimed, kein MCLK, -6).
+	 * Explicitly mux the MCLK pad to the clock function (the mainline
+	 * driver does not manage pinctrl otherwise; the core default state
+	 * does not apply here -> pad stays unclaimed, no MCLK, -6).
 	 */
 	pinctrl_pm_select_default_state(dev);
 

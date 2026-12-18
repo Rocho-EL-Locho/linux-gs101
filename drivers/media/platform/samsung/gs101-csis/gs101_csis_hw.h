@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Reine Registerlogik des gs101-CSIS (Kamera K.2): Werte für CSIS-Register
- * und der DC-PHY-Ablauf als Daten. Ohne MMIO, läuft in KUnit.
+ * Pure register logic of the gs101 CSIS (camera K.2): values for CSIS registers
+ * and the DC-PHY sequence as data. No MMIO, runs in KUnit.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #ifndef __GS101_CSIS_HW_H__
 #define __GS101_CSIS_HW_H__
@@ -22,7 +22,7 @@ enum gs101_csis_wr_region {
 	GS101_CSIS_RG_PAUSE = 0xff,	/* usleep_range(200, 201) */
 };
 
-/* Ein Schritt: mask == 0 schreibt das ganze Register, sonst RMW mit mask. */
+/* One step: mask == 0 writes the whole register, else RMW with mask. */
 struct gs101_csis_wr {
 	u8 region;
 	u16 off;
@@ -35,8 +35,8 @@ struct gs101_csis_wr {
 u32 gs101_csis_settle(u32 mbps, u32 settle_override);
 
 /*
- * CSIS-Bustakt (CMU_TOP CLKCMU_CSIS_BUS): Stufen der DVFS-Domäne CAM aus der
- * ECT des Bootloaders (tools/ect/ect_dvfs.py), Mux-Eingang und Teiler - 1.
+ * CSIS bus clock (CMU_TOP CLKCMU_CSIS_BUS): levels of the DVFS domain CAM from
+ * the bootloader's ECT (tools/ect/ect_dvfs.py), mux input and divider - 1.
  */
 enum gs101_csis_bus_parent {
 	GS101_CSIS_BUS_SHARED3 = 1,		/* fout_shared3_pll 663,552 MHz */
@@ -51,7 +51,7 @@ struct gs101_csis_bus_level {
 	u8 div;			/* Teiler - 1 */
 };
 
-/* Ruhestufe der DVFS-Domäne CAM (Android devfreq CAM: Minimum) */
+/* Idle level of the DVFS domain CAM (Android devfreq CAM: minimum) */
 #define GS101_CSIS_BUS_IDLE_KHZ	67000
 
 const struct gs101_csis_bus_level *gs101_csis_bus_level(u64 need_hz);
@@ -72,26 +72,26 @@ u32 gs101_csis_fmt_enum(unsigned int index);
 void gs101_csis_fmt_adjust(u32 *code, u32 *width, u32 *height);
 
 /*
- * Pufferring des Videoknotens: Die WDMA übernimmt die geladene Adresse zum
- * Bildende, daher wird beim Bildanfang weitergeschaltet (weit weg davon).
+ * Buffer ring of the video node: the WDMA takes over the loaded address at
+ * frame end, so we advance at frame start (far away from it).
  */
 struct gs101_csis_ring {
 	void *active;		/* schreibt die DMA in diesem Bild */
-	void *next;		/* geladen, ab dem nächsten Bild */
-	bool first;		/* erstes FS nach dem Scharfschalten */
+	void *next;		/* loaded, from the next frame on */
+	bool first;		/* first FS after arming */
 };
 
 struct gs101_csis_ring_step {
-	void *done;		/* vollständig, an vb2 abgeben */
-	bool take;		/* freien Puffer übernommen: Adresse laden */
-	bool dropped;		/* Bild überschrieben (kein freier Puffer) */
+	void *done;		/* complete, hand to vb2 */
+	bool take;		/* free buffer taken: load address */
+	bool dropped;		/* frame overwritten (no free buffer) */
 };
 
 struct gs101_csis_ring_step gs101_csis_ring_fs(struct gs101_csis_ring *r, void *free);
 
 /*
- * Die WDMA hat keine Zeilengrenze (SysMMU im Durchlass): Puffer tragen eine
- * Schutzzone hinter dem Bild, die DMA-Maße müssen zum Videoformat passen.
+ * The WDMA has no line limit (SysMMU in bypass): buffers carry a guard
+ * zone after the frame, the DMA dimensions must match the video format.
  */
 #define GS101_CSIS_GUARD_LINES	64
 u32 gs101_csis_buf_size(const struct v4l2_pix_format *pix);

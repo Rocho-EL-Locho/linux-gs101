@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * CSIS-WDMA (Kamera K.3): ein Bild per DMA in einen kohärenten Puffer.
- * Registerlage und Werte per REA aus Googles HAL (docs/kamera/
- * 2026-10-20-k3-rea-hal.md). Die SysMMU der CSIS ist nach dem Einschalten
- * im Reset (Bypass), deshalb ein Puffer unter 4 GiB (32-Bit-DMA-Maske).
+ * CSIS WDMA (camera K.3): one frame via DMA into a coherent buffer.
+ * Register layout and values via REA from Google's HAL (docs/kamera/
+ * 2026-10-20-k3-rea-hal.md). The CSIS SysMMU is in reset (bypass) after
+ * power-on, hence a buffer below 4 GiB (32-bit DMA mask).
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 
 #include <linux/array_size.h>
@@ -58,10 +58,10 @@ static_assert(ARRAY_SIZE(gs101_csis_dma_dump) ==
 	      ARRAY_SIZE(((struct gs101_csis *)0)->dma_reset));
 
 /*
- * Momentaufnahme nach der Aufnahme (Domäne noch an): EBUF-Status, die
- * tatsächlich stehenden WDMA-/DMA-/SYSREG-Werte und SysMMU/S2MPU. Bei
- * SysMMU/S2MPU nur Register, die auch Androids Fehlerbehandlung liest;
- * S2MPU-STATUS (+0x68) nie – hängte bei HSI2 das Gerät auf (C.1).
+ * Snapshot after capture (domain still on): EBUF status, the WDMA/DMA/
+ * SYSREG values actually set and SysMMU/S2MPU. For SysMMU/S2MPU only
+ * registers that Android's error handling reads too; never S2MPU
+ * STATUS (+0x68) - it hung the device on HSI2 (C.1).
  */
 enum { SN_EBUF, SN_WDMA, SN_DMA, SN_SYSREG, SN_SYSMMU, SN_S2MPU };
 
@@ -89,7 +89,7 @@ static const struct {
 static_assert(ARRAY_SIZE(gs101_csis_snap_regs) ==
 	      ARRAY_SIZE(((struct gs101_csis *)0)->mmu_snap));
 
-/* Aufrufer hält c->lock, Domäne an */
+/* Caller holds c->lock, domain on */
 void gs101_csis_mmu_snapshot(struct gs101_csis *c)
 {
 	void __iomem *base[] = {
@@ -109,18 +109,18 @@ static void __iomem *gs101_csis_wdma_base(struct gs101_csis *c)
 	return c->dma + DMA_CSIS_WDMA(c->dma_inst);
 }
 
-/* Pufferadresse in alle Plätze und Zeiger übernehmen (UPDT_PTR_EN) */
+/* Load the buffer address into all slots and pointers (UPDT_PTR_EN) */
 static void gs101_csis_dma_load_ch(void __iomem *ch, dma_addr_t addr)
 {
 	unsigned int i;
 
-	/* Alle Plätze auf den Puffer: ein Platzwechsel schreibt nie nach 0 */
+	/* All slots to the buffer: a slot switch never writes to 0 */
 	for (i = 0; i < DMA_CH_ADDRS; i++)
 		writel(lower_32_bits(addr), ch + DMA_CH_ADDR(i));
 	writel(gs101_csis_dma_ctrl(true), ch + DMA_CH_CTRL);
 }
 
-/* Bild auf Kanal 0, im Dauerbetrieb die PD-Zeilen dahinter auf Kanal 1 (K.6e) */
+/* Frame on channel 0, in continuous mode the PD lines after it on channel 1 (K.6e) */
 static void gs101_csis_dma_load(struct gs101_csis *c, void __iomem *b, dma_addr_t addr)
 {
 	gs101_csis_dma_load_ch(b, addr);
@@ -160,40 +160,40 @@ static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
 	if (++c->dma_win_irqs > GS101_CSIS_DMA_STORM && !c->dma_storm) {
 		c->dma_storm = true;
 		storm = true;
-		/* Ohne IRQ gäbe es kein FRAME_END-Stopp mehr: Kanäle sofort aus */
+		/* Without IRQ there would be no FRAME_END stop: channels off immediately */
 		gs101_csis_dma_stop(c, b);
 		writel(0, b + DMA_INT_MSK);
 		disable_irq_nosync(irq);
 	}
 	spin_unlock(&c->cnt_lock);
 
-	/* Sonst lädt der nächste Bildanfang und schaltet die Kanäle wieder ein (M2) */
+	/* Otherwise the next frame start loads and re-enables the channels (M2) */
 	if (storm)
 		gs101_csis_dma_fault(c);
 
 	/*
-	 * Dauerbetrieb (Videoknoten): Die Adresse lädt der Link-IRQ beim
-	 * Bildanfang (gs101_csis_video_frame_start). FRAME_START0 steht bei
-	 * jedem FRAME_END mit an (r136) – offenbar übernimmt die WDMA dann die
-	 * Adresse für das nächste Bild (r139); hier nur zählen.
+	 * Continuous mode (video node): the link IRQ loads the address at frame
+	 * start (gs101_csis_video_frame_start). FRAME_START0 is also pending at
+	 * every FRAME_END (r136) - apparently the WDMA then takes over the
+	 * address for the next frame (r139); only count here.
 	 */
 	if (READ_ONCE(c->dma_stream))
 		return IRQ_HANDLED;
 	if (src & DMA_INT_FRAME_END1)
 		writel(gs101_csis_dma_ctrl(false), b + DMA_CH1 + DMA_CH_CTRL);
 	if (src & DMA_INT_FRAME_END0) {
-		/* Einzelbild: Kanal sofort aus, sonst überschreibt das nächste Bild */
+		/* Single frame: channel off immediately, else the next frame overwrites */
 		writel(gs101_csis_dma_ctrl(false), b + DMA_CH_CTRL);
 		complete(&c->dma_done);
 	}
 	return IRQ_HANDLED;
 }
 
-/* Fehler- und Bildgrenzen-IRQs für den Dauerbetrieb (ohne LINE_END) */
+/* Error and frame-boundary IRQs for continuous mode (without LINE_END) */
 #define GS101_CSIS_DMA_STREAM_IRQS	(DMA_INT_FRAME_START0 | DMA_INT_FRAME_END0 | \
 					 BIT(12) | BIT(14) | BIT(15) | BIT(20) | BIT(24))
 
-/* Aufrufer hält c->lock, Domäne an. Kanal einrichten und scharf schalten. */
+/* Caller holds c->lock, domain on. Set up and arm the channel. */
 static int gs101_csis_dma_program(struct gs101_csis *c, u32 width, u32 height,
 				  dma_addr_t addr)
 {
@@ -227,21 +227,21 @@ static int gs101_csis_dma_program(struct gs101_csis *c, u32 width, u32 height,
 	reinit_completion(&c->dma_done);
 	c->dma_fault = false;
 
-	/* Grundzustand wie die HAL ohne Bandbreitenvorgabe (csi_wdma.cc) */
+	/* Base state as in the HAL without bandwidth setting (csi_wdma.cc) */
 	writel(0, b + DMA_DATA_CTRL);
 	writel(0, b + DMA_SBWC_CTRL);
 	for (i = 0; i < 3; i++)
 		writel(0, b + DMA_BW_LIMIT(i));
 	writel(stride, b + DMA_CH_STRIDE);
-	/* skip/skip_seq wie die HAL für einen Puffer (csi_wdma.cc) */
+	/* skip/skip_seq as in the HAL for one buffer (csi_wdma.cc) */
 	writel(DMA_CH_SKIP_EN, b + DMA_CH_SKIP);
 	writel(DMA_CH_SKIP_SEQ_ONE, b + DMA_CH_SKIP_SEQ);
 	writel(DMA_FMT_RAW10, b + DMA_CH_FMT);
-	/* Breite, nicht Zeilen (PN9-Test r133); [29:16] lässt die HAL 0 */
+	/* Width, not lines (PN9 test r133); the HAL leaves [29:16] at 0 */
 	writel(width | FIELD_PREP(GENMASK(29, 16), dbg_resol_h), b + DMA_CH_RESOL);
 	writel(BIT(0), b + DMA_CH_FCNTSEQ);
 	if (c->pd_w) {
-		/* HAL-Grundzustand mit PD auf Kanal 1: Format und Breite immer (K.6e) */
+		/* HAL base state with PD on channel 1: format and width always (K.6e) */
 		writel(DMA_FMT_RAW10, b + DMA_CH1 + DMA_CH_FMT);
 		writel(c->pd_w, b + DMA_CH1 + DMA_CH_RESOL);
 	}
@@ -267,7 +267,7 @@ static int gs101_csis_dma_program(struct gs101_csis *c, u32 width, u32 height,
 	return 0;
 }
 
-/* Einzelbild in den debugfs-Puffer. Aufrufer hält c->lock, Domäne an. */
+/* Single frame into the debugfs buffer. Caller holds c->lock, domain on. */
 int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 {
 	size_t fsize = (size_t)gs101_csis_dma_stride(width) * height;
@@ -302,7 +302,7 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 	return gs101_csis_dma_program(c, width, height, c->buf_dma);
 }
 
-/* Dauerbetrieb in vb2-Puffer ab addr. Aufrufer hält c->lock, Domäne an. */
+/* Continuous mode into vb2 buffers from addr. Caller holds c->lock, domain on. */
 int gs101_csis_dma_arm_stream(struct gs101_csis *c, u32 width, u32 height, dma_addr_t addr)
 {
 	c->dma_stream = true;
@@ -310,8 +310,8 @@ int gs101_csis_dma_arm_stream(struct gs101_csis *c, u32 width, u32 height, dma_a
 }
 
 /*
- * Aufrufer hält c->lock, Domäne an. Kanal aus, ein Bild abwarten (ein
- * laufender Burst darf nicht in einen Puffer gehen, der danach frei ist).
+ * Caller holds c->lock, domain on. Channel off, wait one frame (a
+ * running burst must not go into a buffer that is free afterwards).
  */
 void gs101_csis_dma_disarm(struct gs101_csis *c)
 {
@@ -321,7 +321,7 @@ void gs101_csis_dma_disarm(struct gs101_csis *c)
 	if (!c->dma_armed)
 		return;
 	b = gs101_csis_wdma_base(c);
-	/* Unter buf_lock: Der Link-IRQ lädt danach nichts mehr (schaltet nicht wieder ein) */
+	/* Under buf_lock: the link IRQ loads nothing afterwards (does not re-enable) */
 	spin_lock_irqsave(&c->buf_lock, flags);
 	c->dma_stream = false;
 	gs101_csis_dma_stop(c, b);
@@ -332,17 +332,17 @@ void gs101_csis_dma_disarm(struct gs101_csis *c)
 	c->dma_armed = false;
 }
 
-/* Aus dem Link-IRQ beim Bildanfang, Aufrufer hält buf_lock: Puffer fürs nächste Bild */
+/* From the link IRQ at frame start, caller holds buf_lock: buffer for the next frame */
 void gs101_csis_dma_next(struct gs101_csis *c, dma_addr_t addr)
 {
 	gs101_csis_dma_load(c, gs101_csis_wdma_base(c), addr);
 }
 
 /*
- * Aus dem Link-IRQ bei einem Bildfehler oder dem DMA-IRQ bei einem Sturm:
- * Kanal sofort aus, vb2 meldet den Fehler. Bis zum Stopp schreibt die DMA
- * nichts mehr. Unter buf_lock, damit ein gleichzeitiger Bildanfang auf einem
- * anderen Kern nicht wieder einschaltet.
+ * From the link IRQ on a frame error or the DMA IRQ on a storm:
+ * channel off immediately, vb2 reports the error. Until the stop the DMA
+ * writes nothing more. Under buf_lock, so that a simultaneous frame start
+ * on another core does not re-enable it.
  */
 void gs101_csis_dma_fault(struct gs101_csis *c)
 {
@@ -362,9 +362,9 @@ void gs101_csis_dma_fault(struct gs101_csis *c)
 }
 
 /*
- * Nach disarm (DMA steht): hat die DMA hinter das Bild geschrieben? Ohne
- * Zeilengrenze im WDMA wäre das ein Überlauf in fremden Speicher, sobald
- * der Puffer knapp bemessen ist (Review K.3 I1).
+ * After disarm (DMA stopped): did the DMA write past the frame? Without
+ * a line limit in the WDMA that would be an overflow into foreign memory
+ * as soon as the buffer is tightly sized (review K.3 I1).
  */
 void gs101_csis_dma_check_canary(struct gs101_csis *c)
 {

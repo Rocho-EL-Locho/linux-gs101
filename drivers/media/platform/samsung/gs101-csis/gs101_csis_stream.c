@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Streamen über einen CSIS-Link (Kamera K.2 Task 3): Domäne an, DC-PHY
- * aus der Isolation holen und konfigurieren, CSIS-Link einrichten,
- * Interrupts zählen, Sensor starten. Stopp in umgekehrter Reihenfolge.
+ * Streaming over a CSIS link (camera K.2 task 3): domain on, take the
+ * DC-PHY out of isolation and configure it, set up the CSIS link,
+ * count interrupts, start the sensor. Stop in reverse order.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 
 #include <linux/bitfield.h>
@@ -35,7 +35,7 @@ static unsigned int lanes;
 module_param(lanes, uint, 0644);
 MODULE_PARM_DESC(lanes, "MIPI-Lanes (0 = aus dem DT, sonst 4)");
 
-/* Versuchsschalter für die Fehlersuche (K.2), Vorgabe = Normalbetrieb */
+/* Experiment switches for debugging (K.2), default = normal operation */
 static unsigned int pixel_mode = CSIS_PIXEL_MODE_QUAD;
 module_param(pixel_mode, uint, 0644);
 MODULE_PARM_DESC(pixel_mode, "ISP_CONFIG PIXEL_MODE (0 einfach, 1 dual, 2 quad)");
@@ -98,7 +98,7 @@ static void gs101_csis_apply(struct gs101_csis *c, unsigned int link,
 	}
 }
 
-/* Reset-Bits der benutzten PHY-Hälften: 4 Lanes auf 2/4/6 belegen das Paar */
+/* Reset bits of the used PHY halves: 4 lanes on 2/4/6 occupy the pair */
 static u32 gs101_csis_reset_bits(unsigned int link, unsigned int nlanes)
 {
 	u32 bits = BIT(link);
@@ -129,11 +129,11 @@ static irqreturn_t gs101_csis_irq(int irq, void *data)
 	writel(fe, base + CSIS_FE_INT_SRC);
 
 	/*
-	 * Bildfehler im Dauerbetrieb: Die WDMA hat keine Zeilengrenze, ein
-	 * verlorenes FS/FE könnte über den Puffer hinaus schreiben – sofort
-	 * anhalten (Review K.3 I1, Versuch r135: keine Hardware-Grenze). Vor
-	 * dem Bildanfang auswerten: Kommen beide im selben Interrupt, gehört
-	 * der Fehler zum vorigen Bild, es darf nicht als fertig gelten (M1).
+	 * Frame error in continuous mode: the WDMA has no line limit, a lost
+	 * FS/FE could write beyond the buffer - stop immediately (review K.3
+	 * I1, experiment r135: no hardware limit). Evaluate before the frame
+	 * start: if both arrive in the same interrupt, the error belongs to
+	 * the previous frame, which must not count as completed (M1).
 	 */
 	if (src1 & CSIS_INT1_ERRORS)
 		gs101_csis_dma_fault(c);
@@ -156,9 +156,9 @@ static irqreturn_t gs101_csis_irq(int irq, void *data)
 	}
 	if (++c->win_irqs > GS101_CSIS_STORM_IRQS && !c->storm) {
 		/*
-		 * Fehlerflut: Fehler aus, Bildanfang/-ende bleiben. Die FS/FE-
-		 * Register lösen nur mit diesen INT1-Bits einen Interrupt aus
-		 * (Gerätetest r119).
+		 * Error flood: errors off, frame start/end stay. The FS/FE
+		 * registers only raise an interrupt with these INT1 bits
+		 * (device test r119).
 		 */
 		c->storm = true;
 		warn = 1;
@@ -166,9 +166,9 @@ static irqreturn_t gs101_csis_irq(int irq, void *data)
 		writel(CSIS_INT1_FRAME_START | CSIS_INT1_FRAME_END, base + CSIS_INT_MSK1);
 	} else if (c->win_irqs > 2 * GS101_CSIS_STORM_IRQS && !c->storm_all) {
 		/*
-		 * Zweite Stufe: trotz reduzierter Masken weiter Flut (z. B. eine
-		 * klebende Quelle) – alles aus und die Leitung sperren, sonst
-		 * droht ein Hardirq-Livelock. Freigabe beim Stopp (free_irq).
+		 * Second stage: still a flood despite reduced masks (e.g. a
+		 * stuck source) - mask everything and disable the line, otherwise
+		 * a hardirq livelock threatens. Released on stop (free_irq).
 		 */
 		c->storm_all = true;
 		warn = 2;
@@ -180,8 +180,8 @@ static irqreturn_t gs101_csis_irq(int irq, void *data)
 	spin_unlock(&c->cnt_lock);
 
 	/*
-	 * Ohne Fehler-IRQs gibt es keinen Stopp bei Bildfehlern mehr, die WDMA
-	 * hat keine Zeilengrenze: im Videobetrieb anhalten (Review K.4 I2).
+	 * Without error IRQs there is no stop on frame errors any more, the WDMA
+	 * has no line limit: stop in video mode (review K.4 I2).
 	 */
 	if (warn)
 		gs101_csis_dma_fault(c);
@@ -259,9 +259,9 @@ static int gs101_csis_sw_reset(void __iomem *base)
 }
 
 /*
- * Einschaltablauf wie Googles HAL (REA K.3, „CsiDriver-PowerUpLocked"):
- * alle Links und die DMA zurücksetzen, SYSREG SC_CON0..2 = 7, dann den
- * gemeinsamen DMA-Teil einrichten.
+ * Power-up sequence as in Google's HAL (REA K.3, "CsiDriver-PowerUpLocked"):
+ * reset all links and the DMA, SYSREG SC_CON0..2 = 7, then set up the
+ * shared DMA part.
  */
 static int gs101_csis_hal_power_up(struct gs101_csis *c)
 {
@@ -297,7 +297,7 @@ static int gs101_csis_hal_power_up(struct gs101_csis *c)
 	return 0;
 }
 
-/* Link-Register wie die HAL (csi_context.cc): alle vier Kanäle, LRTE, Debug */
+/* Link registers as in the HAL (csi_context.cc): all four channels, LRTE, debug */
 static void gs101_csis_link_config(struct gs101_csis *c, void __iomem *base,
 				   u32 width, u32 height)
 {
@@ -319,7 +319,7 @@ static void gs101_csis_link_config(struct gs101_csis *c, void __iomem *base,
 		       base + CSIS_ISP_CONFIG_CH(ch));
 	writel(gs101_csis_isp_resol(width, height), base + CSIS_ISP_RESOL_CH(0));
 	if (c->pd_w) {
-		/* PD wie die HAL: Kanal 1 wie Kanal 0, aber VC 1 (0x000120AC) */
+		/* PD as in the HAL: channel 1 like channel 0, but VC 1 (0x000120AC) */
 		writel((cfg & ~CSIS_ISP_CONFIG_VC) | FIELD_PREP(CSIS_ISP_CONFIG_VC, 1),
 		       base + CSIS_ISP_CONFIG_CH(1));
 		writel(gs101_csis_isp_resol(c->pd_w, c->pd_h), base + CSIS_ISP_RESOL_CH(1));
@@ -329,9 +329,9 @@ static void gs101_csis_link_config(struct gs101_csis *c, void __iomem *base,
 }
 
 /*
- * EBUF-Kanal wie die HAL (FUN_0102fa60/FUN_01036dc0): Qactive, ein aktiver
- * Kanal (num_of_cameras = Anzahl - 1), Kanal per Modulparameter. Die
- * Zuordnung Link -> Kanal steht in SYSREG (gs101_csis_route).
+ * EBUF channel as in the HAL (FUN_0102fa60/FUN_01036dc0): Qactive, one active
+ * channel (num_of_cameras = count - 1), channel via module parameter. The
+ * link -> channel mapping is in SYSREG (gs101_csis_route).
  */
 static void gs101_csis_ebuf_config(struct gs101_csis *c, u32 width, u32 height)
 {
@@ -368,11 +368,11 @@ static void gs101_csis_hw_stop(struct gs101_csis *c)
 }
 
 /*
- * Abschluss wie Googles HAL („CsiDriver-Stop“, REA S.3): alle Links
- * zurücksetzen und nur QCHANNEL_EN stehen lassen, dann DMA-Takt, DMA-
- * Steuerung (IP_PROCESSING) und EBUF auf 0. Bleibt IP_PROCESSING stehen,
- * gilt der Block als beschäftigt und die Domäne CSIS schaltet nicht ab
- * (PMU STATUS bleibt 1).
+ * Teardown as in Google's HAL ("CsiDriver-Stop", REA S.3): reset all
+ * links and leave only QCHANNEL_EN set, then DMA clock, DMA control
+ * (IP_PROCESSING) and EBUF to 0. If IP_PROCESSING stays set, the block
+ * counts as busy and the CSIS domain does not power off
+ * (PMU STATUS stays 1).
  */
 static void gs101_csis_hal_stop(struct gs101_csis *c)
 {
@@ -393,8 +393,8 @@ static void gs101_csis_hal_stop(struct gs101_csis *c)
 }
 
 /*
- * CSIS-Bustakt auf die CAM-Stufe des Streams (Android: DVFS-Domäne CAM über
- * PM-QoS, K.6c). Ohne Stufentakte im DT bleibt der feste Takt.
+ * CSIS bus clock to the stream's CAM level (Android: DVFS domain CAM via
+ * PM QoS, K.6c). Without level clocks in the DT the fixed clock stays.
  */
 static int gs101_csis_set_bus(struct gs101_csis *c, s64 freq)
 {
@@ -413,7 +413,7 @@ static int gs101_csis_set_bus(struct gs101_csis *c, s64 freq)
 	lv = gs101_csis_bus_level(gs101_csis_bus_need(pixel_rate, freq, c->stream_lanes,
 						      c->stream_cphy, 10));
 	if (c->dvfs) {
-		/* Firmware stellt Spannung, Mux und Teiler (wie Android) */
+		/* Firmware sets voltage, mux and divider (as on Android) */
 		ret = clk_set_rate(c->dvfs, (unsigned long)lv->khz * 1000);
 	} else {
 		parent = c->bus_parent[lv->parent];
@@ -431,9 +431,9 @@ static int gs101_csis_set_bus(struct gs101_csis *c, s64 freq)
 }
 
 /*
- * Nach dem Stream zurück auf Androids Ruhestufe der Domäne CAM
- * (devfreq CAM: freq_info Minimum 67000 kHz). Erst nach dem Abschalten des
- * Blocks aufrufen: 67 MHz sind für den Datenweg zu langsam (K.3 r125).
+ * After the stream back to Android's idle level of the CAM domain
+ * (devfreq CAM: freq_info minimum 67000 kHz). Only call after powering
+ * off the block: 67 MHz is too slow for the data path (K.3 r125).
  */
 static void gs101_csis_bus_idle(struct gs101_csis *c)
 {
@@ -447,10 +447,10 @@ static void gs101_csis_bus_idle(struct gs101_csis *c)
 }
 
 /*
- * PD-Strom des aktiven Sensors für das Bildformat width x height (K.6e):
- * Eintrag auf VC 1 mit RAW10 im Frame-Deskriptor, Größe als Breite | Höhe
- * << 16 in length (Absprache mit s5kgn1). Nur, wenn der Sensor gerade in
- * diesem Format steht. Sonst 0.
+ * PD stream of the active sensor for the frame format width x height (K.6e):
+ * entry on VC 1 with RAW10 in the frame descriptor, size as width | height
+ * << 16 in length (agreed with s5kgn1). Only if the sensor is currently in
+ * this format. Otherwise 0.
  */
 void gs101_csis_sensor_pd(struct gs101_csis *c, u32 width, u32 height, u32 *pd_w, u32 *pd_h)
 {
@@ -486,8 +486,8 @@ void gs101_csis_sensor_pd(struct gs101_csis *c, u32 width, u32 height, u32 *pd_w
 }
 
 /*
- * Stream starten. mf = Format des Videoknotens (Senken-Pad, per
- * link_validate gleich dem Sensor); NULL = debugfs, Format vom Sensor.
+ * Start the stream. mf = format of the video node (sink pad, equal to the
+ * sensor via link_validate); NULL = debugfs, format from the sensor.
  */
 static int gs101_csis_stream_on(struct gs101_csis *c, const struct v4l2_mbus_framefmt *mf)
 {
@@ -516,9 +516,9 @@ static int gs101_csis_stream_on(struct gs101_csis *c, const struct v4l2_mbus_fra
 		return -ENOLINK;
 	if (mf) {
 		/*
-		 * Die WDMA schreibt ohne Grenze, bis FRAME_END: Die Maße müssen
-		 * zu den Puffern passen, und der Sensor muss genau dieses Format
-		 * liefern (auch nach dem Suspend, Sicherheits-Review K.4).
+		 * The WDMA writes without limit until FRAME_END: the dimensions must
+		 * match the buffers, and the sensor must deliver exactly this format
+		 * (also after suspend, security review K.4).
 		 */
 		if (gs101_csis_video_fmt_check(mf, &c->vfmt))
 			return -EPIPE;
@@ -583,9 +583,9 @@ static int gs101_csis_stream_on(struct gs101_csis *c, const struct v4l2_mbus_fra
 		goto err_hw;
 	}
 	/*
-	 * PD (K.6e): Kanal 1 wie die HAL immer einrichten, sobald der Sensor
-	 * PD sendet – ohne ch1_fmt/ch1_resol kommen Bild und PD nur mit 8 Bit
-	 * an (K.6c). Mitschreiben nur, wenn der Puffer Platz dafür hat.
+	 * PD (K.6e): always set up channel 1 like the HAL as soon as the sensor
+	 * sends PD - without ch1_fmt/ch1_resol image and PD arrive with 8 bits
+	 * only (K.6c). Only capture it if the buffer has room for it.
 	 */
 	gs101_csis_sensor_pd(c, fmt.format.width, fmt.format.height, &c->pd_w, &c->pd_h);
 	c->pd_stride = gs101_csis_pd_stride(c->pd_w);
@@ -607,7 +607,7 @@ static int gs101_csis_stream_on(struct gs101_csis *c, const struct v4l2_mbus_fra
 	       base + CSIS_INT_MSK1);
 	writel(BIT(0), base + CSIS_FS_INT_MSK);
 	writel(BIT(0), base + CSIS_FE_INT_MSK);
-	/* Bei C-PHY wie die HAL fest 0x1F */
+	/* For C-PHY fixed 0x1F as in the HAL */
 	writel(gs101_csis_phy_cmn_ctrl(c->stream_cphy ? 4 : c->stream_lanes, true),
 	       base + CSIS_PHY_CMN_CTRL);
 	writel(gs101_csis_cmn_ctrl(readl(base + CSIS_CMN_CTRL), c->stream_lanes,
@@ -646,11 +646,11 @@ err_power:
 }
 
 /*
- * Der Sensor beendet nach dem Stopp noch das laufende Bild und bleibt so
- * lange in HS. Startet der Empfänger in diesem Fenster neu, verpasst er
- * den LP-11 -> HS-Übergang und synchronisiert nie (Gerätetest K.2: ohne
- * Pause scheiterte fast jeder zweite Start). Daher warten, bis Takt und
- * alle benutzten Datenlanes im Stop-State sind.
+ * After the stop the sensor still finishes the current frame and stays
+ * in HS that long. If the receiver restarts in this window, it misses
+ * the LP-11 -> HS transition and never synchronises (device test K.2:
+ * without a pause almost every second start failed). So wait until the
+ * clock and all used data lanes are in the stop state.
  */
 static void gs101_csis_wait_lp11(struct gs101_csis *c)
 {
@@ -667,7 +667,7 @@ static void gs101_csis_wait_lp11(struct gs101_csis *c)
 
 static void gs101_csis_stream_off(struct gs101_csis *c)
 {
-	/* DMA zuerst anhalten: sie hat keine Zeilengrenze (Review K.3 I1) */
+	/* Stop the DMA first: it has no line limit (review K.3 I1) */
 	gs101_csis_dma_disarm(c);
 	if (c->sensor)
 		v4l2_subdev_call(c->sensor, video, s_stream, 0);
@@ -682,8 +682,8 @@ static void gs101_csis_stream_off(struct gs101_csis *c)
 }
 
 /*
- * Versuchszugang (K.2): Register des benutzten Links schreiben, nur bei
- * eingeschalteter Domäne, ausgerichtet und innerhalb des 4-KiB-Fensters.
+ * Experiment access (K.2): write registers of the used link, only with
+ * the domain on, aligned and within the 4 KiB window.
  */
 int gs101_csis_reg_write(struct gs101_csis *c, u32 off, u32 val)
 {
@@ -701,9 +701,9 @@ int gs101_csis_reg_write(struct gs101_csis *c, u32 off, u32 val)
 }
 
 /*
- * Ein Bild aufnehmen: Stream mit scharfer DMA starten, auf FRAME_END der
- * DMA warten (≤ 1 s), Stream stoppen. Das Bild liegt danach in debugfs
- * „frame" (gepacktes RAW10, Zeilen im Abstand frame_stride).
+ * Capture one frame: start the stream with armed DMA, wait for the DMA's
+ * FRAME_END (≤ 1 s), stop the stream. The frame is then in debugfs
+ * "frame" (packed RAW10, lines at a pitch of frame_stride).
  */
 int gs101_csis_capture(struct gs101_csis *c)
 {
@@ -723,9 +723,9 @@ int gs101_csis_capture(struct gs101_csis *c)
 	left = wait_for_completion_timeout(&c->dma_done, HZ);
 	if (c->pd_capture)
 		msleep(40);				/* PD-Kanal fertig schreiben lassen */
-	gs101_csis_mmu_snapshot(c);			/* vor dem Abschalten */
+	gs101_csis_mmu_snapshot(c);			/* before power-off */
 	gs101_csis_stream_off(c);
-	/* Auch ein abgebrochenes Bild lesbar lassen (Diagnose), DMA steht jetzt */
+	/* Keep an aborted frame readable too (diagnosis), the DMA is stopped now */
 	c->frame_complete = left;
 	c->blob.size = (size_t)c->frame_stride * c->frame_height;
 	c->pdblob.size = c->pd_capture ? (size_t)c->pd_stride * c->pd_h : 0;
@@ -755,7 +755,7 @@ static void gs101_csis_activate(struct gs101_csis *c, const struct gs101_csis_in
 	c->dt_cphy = in->cphy;
 }
 
-/* Sensor-Unbind: Stopp und Freigabe in einem kritischen Abschnitt */
+/* Sensor unbind: stop and release in one critical section */
 void gs101_csis_detach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd)
 {
 	struct gs101_csis_input *in;
@@ -774,7 +774,7 @@ void gs101_csis_detach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd)
 	mutex_unlock(&c->lock);
 }
 
-/* Der erste gebundene Sensor wird aktiv */
+/* The first bound sensor becomes active */
 void gs101_csis_attach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd,
 			      unsigned int link, unsigned int lanes, bool cphy)
 {
@@ -790,8 +790,8 @@ void gs101_csis_attach_sensor(struct gs101_csis *c, struct v4l2_subdev *sd,
 }
 
 /*
- * Link vom Sensor zur Senke an/aus (media link_setup): der zuletzt
- * aktivierte Sensor ist der aktive. Nicht während eines Streams.
+ * Link from sensor to sink on/off (media link_setup): the most recently
+ * enabled sensor is the active one. Not during a stream.
  */
 int gs101_csis_select_sensor(struct gs101_csis *c, struct v4l2_subdev *sd, bool on)
 {
@@ -830,8 +830,8 @@ int gs101_csis_stream(struct gs101_csis *c, bool on)
 }
 
 /*
- * Videoknoten (vb2 start/stop_streaming). Beim Stopp steht die DMA, bevor
- * der Aufrufer die Puffer an vb2 zurückgibt (stream_off hält sie zuerst an).
+ * Video node (vb2 start/stop_streaming). On stop the DMA is halted before
+ * the caller returns the buffers to vb2 (stream_off stops it first).
  */
 int gs101_csis_stream_video(struct gs101_csis *c, const struct v4l2_mbus_framefmt *mf)
 {
@@ -846,8 +846,8 @@ int gs101_csis_stream_video(struct gs101_csis *c, const struct v4l2_mbus_framefm
 			c->video_on = true;
 			c->dma_fault = false;
 			/*
-			 * STREAMON zwischen Suspend-Beginn und Einfrieren: erst
-			 * nach dem Aufwachen starten (M3, gs101_csis_video_resume)
+			 * STREAMON between suspend begin and freezing: only start
+			 * after resume (M3, gs101_csis_video_resume)
 			 */
 			if (!c->sleeping)
 				ret = gs101_csis_stream_on(c, &c->video_mfmt);
@@ -863,7 +863,7 @@ int gs101_csis_stream_video(struct gs101_csis *c, const struct v4l2_mbus_framefm
 	return ret;
 }
 
-/* Vor dem System-Suspend: Strom anhalten, bis zum Aufwachen keinen neuen starten */
+/* Before system suspend: stop the stream, start no new one until resume */
 void gs101_csis_sleep(struct gs101_csis *c)
 {
 	mutex_lock(&c->lock);
@@ -874,9 +874,9 @@ void gs101_csis_sleep(struct gs101_csis *c)
 }
 
 /*
- * Nach dem System-Suspend: Videostrom wieder aufnehmen (PM-Notifier). Nicht
- * nach einem Bildfehler: vb2 hat ihn schon gemeldet, die Anwendung muss neu
- * starten (M6).
+ * After system suspend: resume the video stream (PM notifier). Not
+ * after a frame error: vb2 has already reported it, the application must
+ * restart (M6).
  */
 void gs101_csis_video_resume(struct gs101_csis *c)
 {

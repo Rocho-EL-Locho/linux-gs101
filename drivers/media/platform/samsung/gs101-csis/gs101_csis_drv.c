@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * CSIS-Empfänger und DC-PHY des Google gs101 (Pixel 6), Kamera K.2.
+ * CSIS receiver and DC-PHY of the Google gs101 (Pixel 6), camera K.2.
  *
- * Die Register liegen in der Energiedomäne pd_csis; jeder Zugriff bei
- * abgeschalteter Domäne hängt das Gerät auf. Zugriffe deshalb nur mit
- * gs101_csis_power(c, true) (Runtime-PM) und unter c->lock.
+ * The registers lie in the power domain pd_csis; any access with the
+ * domain off hangs the device. Hence accesses only with
+ * gs101_csis_power(c, true) (runtime PM) and under c->lock.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 
 #include <linux/clk.h>
@@ -35,12 +35,12 @@ unsigned int gs101_csis_link_param = UINT_MAX;
 module_param_named(link, gs101_csis_link_param, uint, 0644);
 MODULE_PARM_DESC(link, "benutzter CSIS-Link 0..7 (Vorgabe: DT google,csis-link, sonst 0)");
 
-/* Aufrufer hält c->lock. Referenzgezählt: jedes „an" braucht ein „aus". */
+/* Caller holds c->lock. Reference counted: every "on" needs an "off". */
 /*
- * CMU_CSIS liegt in pd_csis und startet nach jedem Einschalten mit OSCCLK
- * als Bustakt – zu langsam für den Link (K.3: ~39 % jeder Zeile). Erst den
- * APB-Teiler auf /2 (sonst liefe BUSP mit vollen 399 MHz), dann auf
- * CLKCMU_CSIS_BUS umschalten. Nur beim ersten Einschalten (Review K.3 M2).
+ * CMU_CSIS lies in pd_csis and starts with OSCCLK as bus clock after every
+ * power-on - too slow for the link (K.3: ~39 % of every line). First set the
+ * APB divider to /2 (else BUSP would run at the full 399 MHz), then switch to
+ * CLKCMU_CSIS_BUS. Only on the first power-on (review K.3 M2).
  */
 static int gs101_csis_cmu_setup(struct gs101_csis *c)
 {
@@ -63,8 +63,8 @@ static int gs101_csis_cmu_setup(struct gs101_csis *c)
 }
 
 /*
- * Vor dem Abschalten des Bustakts zurück auf OSCCLK, damit der Block beim
- * Abschalten der Domäne nicht ohne Takt dasteht (Review K.3 I2, wie
+ * Back to OSCCLK before turning off the bus clock, so that the block is not
+ * left without a clock when the domain powers off (review K.3 I2, like
  * clk-exynos5433 *_suspend_regs).
  */
 static void gs101_csis_cmu_release(struct gs101_csis *c)
@@ -79,8 +79,8 @@ static void gs101_csis_cmu_release(struct gs101_csis *c)
 }
 
 /*
- * Takte für die Stufenwahl des CSIS-Bus (K.6c). Fehlen sie im DT, bleibt
- * der Takt fest (assigned-clock-rates).
+ * Clocks for selecting the CSIS bus level (K.6c). If they are missing in
+ * the DT, the clock stays fixed (assigned-clock-rates).
  */
 static int gs101_csis_get_bus_clks(struct gs101_csis *c)
 {
@@ -96,10 +96,10 @@ static int gs101_csis_get_bus_clks(struct gs101_csis *c)
 	unsigned int i;
 
 	/*
-	 * Android stellt die CAM-Stufe über die ACPM-Firmware (PM-QoS CAM):
-	 * sie setzt Spannung und CLKCMU_CSIS_BUS gemeinsam. Mux und Teiler
-	 * allein lassen die Spannung auf der 67-MHz-Stufe – bei stromlosem
-	 * DISP reicht sie nicht für 465 MHz (externer Abbruch, 2026-11-12).
+	 * Android sets the CAM level via the ACPM firmware (PM QoS CAM):
+	 * it sets voltage and CLKCMU_CSIS_BUS together. Mux and divider
+	 * alone leave the voltage at the 67 MHz level - with DISP
+	 * unpowered it is not enough for 465 MHz (external abort, 2026-11-12).
 	 */
 	c->dvfs = devm_clk_get_optional(c->dev, "dvfs");
 	if (IS_ERR(c->dvfs))
@@ -332,10 +332,10 @@ static int gs101_csis_bound(struct v4l2_async_notifier *nf, struct v4l2_subdev *
 	int ret;
 
 	/*
-	 * Alle Sensoren an dieselbe Senke, nur der erste aktiviert; libcamera
-	 * schaltet beim Wechsel die übrigen Links dieser Senke ab. Erst nach
-	 * erfolgreicher Link-Erzeugung merken: bei Fehler ruft v4l2-async kein
-	 * unbind, der Zeiger bliebe sonst hängen.
+	 * All sensors to the same sink, only the first enabled; libcamera
+	 * disables the other links of this sink when switching. Only remember
+	 * after successful link creation: on error v4l2-async calls no
+	 * unbind, otherwise the pointer would dangle.
 	 */
 	ret = v4l2_create_fwnode_links_to_pad(sd, &c->pads[GS101_CSIS_PAD_SINK],
 					      c->sensor ? 0 : MEDIA_LNK_FL_ENABLED);
@@ -369,8 +369,8 @@ static const struct v4l2_async_notifier_operations gs101_csis_nf_ops = {
 };
 
 /*
- * Sensoren über den DT-Graph anbinden: je Endpunkt ein Sensor, die Port-
- * Nummer ist der CSIS-Link (K.6). Ohne Endpunkt kein Sensor.
+ * Bind sensors via the DT graph: one sensor per endpoint, the port
+ * number is the CSIS link (K.6). No endpoint, no sensor.
  */
 static int gs101_csis_async(struct gs101_csis *c)
 {
@@ -471,10 +471,10 @@ static void gs101_csis_media_cleanup(struct gs101_csis *c)
 }
 
 /*
- * Vor dem System-Suspend den Stream beenden: PM_SUSPEND_PREPARE kommt vor
- * dem Einfrieren und vor allen Geräte-Suspends, der Sensor ist dann noch
- * ansprechbar (Muster wie der GPS-PM-Notifier). Kein automatisches
- * Wiederaufnehmen in K.2.
+ * Stop the stream before system suspend: PM_SUSPEND_PREPARE comes before
+ * freezing and before all device suspends, the sensor is then still
+ * reachable (pattern like the GPS PM notifier). No automatic
+ * resume in K.2.
  */
 static int gs101_csis_pm_notify(struct notifier_block *nb, unsigned long action,
 				void *data)

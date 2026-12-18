@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Register des CSIS-Empfängers und der DC-PHY im gs101 (Kamera K.2).
- * Offsets aus Googles Kamera-HAL (Registertabellen in liblyric_hwl.so,
- * docs/kamera/2026-10-20-k2-hal-csis-register.txt), Bitfelder aus
- * Samsungs CSIS v5.2 (fimc-is-hw-csi-v5_2.h, GPL).
+ * Registers of the CSIS receiver and the DC-PHY in the gs101 (camera K.2).
+ * Offsets from Google's camera HAL (register tables in liblyric_hwl.so,
+ * docs/kamera/2026-10-20-k2-hal-csis-register.txt), bit fields from
+ * Samsung's CSIS v5.2 (fimc-is-hw-csi-v5_2.h, GPL).
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 #ifndef __GS101_CSIS_REGS_H__
 #define __GS101_CSIS_REGS_H__
@@ -24,7 +24,7 @@
 #define  CSIS_CMN_CTRL_INTERLEAVE	GENMASK(11, 10)	/* HAL: 3 (VC und DT) */
 #define  CSIS_CMN_CTRL_DESKEW_LEVEL	GENMASK(15, 13)	/* HAL: 2 */
 #define  CSIS_CMN_CTRL_UPDATE_SHADOW	GENMASK(19, 16)
-#define  CSIS_CMN_CTRL_QCHANNEL_EN	BIT(20)		/* HAL nach dem Reset */
+#define  CSIS_CMN_CTRL_QCHANNEL_EN	BIT(20)		/* HAL after reset */
 #define  CSIS_CMN_CTRL_PHY_SEL		BIT(21)		/* 0 = D-PHY */
 #define CSIS_UPD_SDW			0x000c		/* gs101, nicht in v5.2 */
 /*
@@ -37,15 +37,15 @@
 #define  CSIS_INT0_ERRORS		(GENMASK(6, 0) | GENMASK(23, 12))
 #define  CSIS_INT0_WRONG_CONFIG		BIT(3)
 /*
- * Interrupt-Maske der Fehler: ohne WRONG_CONFIG. Pakete ohne passenden Kanal
- * (Embedded Data DT 0x12, GN1-PD auf VC 1) lösen es je Zeile aus; das Bit
- * latcht trotzdem und wird beim nächsten Interrupt mitgezählt (K.6c).
+ * Error interrupt mask: without WRONG_CONFIG. Packets without a matching channel
+ * (embedded data DT 0x12, GN1 PD on VC 1) raise it on every line; the bit
+ * latches anyway and is counted along at the next interrupt (K.6c).
  */
 #define  CSIS_INT0_IRQ_ERRORS		(CSIS_INT0_ERRORS & ~CSIS_INT0_WRONG_CONFIG)
 /*
- * VC ungenutzter Kanäle: Kein Sensor sendet VC 31. Mit VC = Kanalnummer
- * (HAL) nimmt Kanal 1 die PD-Zeilen der GN1 (VC 1) an; ohne PDP dahinter
- * liefert der CSIS dann nur 8 Bit je Pixel an EBUF/WDMA (K.6c).
+ * VC of unused channels: no sensor sends VC 31. With VC = channel number
+ * (HAL) channel 1 accepts the GN1's PD lines (VC 1); without a PDP behind it
+ * the CSIS then delivers only 8 bits per pixel to EBUF/WDMA (K.6c).
  */
 #define CSIS_VC_UNUSED			31
 #define CSIS_INT_MSK1			0x0018
@@ -91,7 +91,7 @@
 
 /* CSIS-EBUF (0x1A4C0000), Kamera i ab i * 0x20 (REA K.3) */
 #define EBUF_CTRL			0x0000
-#define  EBUF_CTRL_QACTIVE		BIT(1)		/* HAL „EBUF Qactive" */
+#define  EBUF_CTRL_QACTIVE		BIT(1)		/* HAL "EBUF Qactive" */
 #define EBUF_NUM_OF_CAMERAS		0x0004
 #define EBUF_CTRL_EN(i)			(0x0014 + (i) * 0x20)
 #define EBUF_OUT_SYNC_CTRL(i)		(0x0018 + (i) * 0x20)
@@ -119,19 +119,19 @@
 #define  DMA_CH_CTRL_ENABLE		BIT(0)
 #define  DMA_CH_CTRL_UPDT_PTR_EN	BIT(1)
 #define  DMA_CH_CTRL_UPDT_FRAMEPTR	GENMASK(6, 2)
-#define  DMA_CH_CTRL_UPDT_SKIPPTR	GENMASK(11, 7)	/* HAL bei einem Puffer: 0x1f */
+#define  DMA_CH_CTRL_UPDT_SKIPPTR	GENMASK(11, 7)	/* HAL with one buffer: 0x1f */
 #define DMA_CH_FMT			0x0004		/* [4:0] Datentyp, RAW10 = 7 */
 #define  DMA_FMT_RAW10			7
 #define DMA_CH_SKIP			0x0008
 #define  DMA_CH_SKIP_EN			BIT(31)
-#define DMA_CH_SKIP_SEQ			0x000c		/* Puffermaske, 16-Bit-Hälften getauscht */
-#define  DMA_CH_SKIP_SEQ_ONE		0x00010000	/* HAL bei einem Puffer */
+#define DMA_CH_SKIP_SEQ			0x000c		/* buffer mask, 16-bit halves swapped */
+#define  DMA_CH_SKIP_SEQ_ONE		0x00010000	/* HAL with one buffer */
 #define DMA_CH_ADDR(n)			(0x0010 + (n) * 4)	/* ADDR1..32 */
 #define DMA_CH_ADDRS			32
-#define DMA_CH_RESOL			0x00a4		/* [14:0] Breite in Pixeln (Gerätetest r133) */
+#define DMA_CH_RESOL			0x00a4		/* [14:0] width in pixels (device test r133) */
 #define DMA_CH_STRIDE			0x00a8
-#define DMA_CH_FCNTSEQ			0x00b0		/* Bit n = Puffer n gültig */
-/* Logischer DMA-Kanal 1 (PD der GN1, HAL FUN_0104e2f0): Register von Kanal 0 + 0x100 */
+#define DMA_CH_FCNTSEQ			0x00b0		/* bit n = buffer n valid */
+/* Logical DMA channel 1 (PD of the GN1, HAL FUN_0104e2f0): registers of channel 0 + 0x100 */
 #define DMA_CH1				0x0100
 #define DMA_DATA_CTRL			0x0400
 #define DMA_SBWC_CTRL			0x0440
@@ -144,9 +144,9 @@
 #define  DMA_INT_FRAME_END1		BIT(9)
 
 /*
- * CMU_CSIS (0x1A400000, in pd_csis): User-Mux des Bustakts. Nach dem
- * Einschalten der Domäne steht er auf OSCCLK (24,576 MHz); Android schaltet
- * auf CLKCMU_CSIS_BUS aus CMU_TOP (cal-if gs101 cmucal-sfr.c).
+ * CMU_CSIS (0x1A400000, in pd_csis): user mux of the bus clock. After the
+ * domain powers on it is at OSCCLK (24.576 MHz); Android switches to
+ * CLKCMU_CSIS_BUS from CMU_TOP (cal-if gs101 cmucal-sfr.c).
  */
 #define CMU_CSIS_BUS_USER		0x0600		/* PLL_CON0_MUX_CLKCMU_CSIS_BUS_USER */
 #define  CMU_CSIS_BUS_USER_MUX_SEL	BIT(4)
@@ -156,8 +156,8 @@
 #define  CMU_CSIS_DIV_BUSP_BUSY		BIT(16)
 
 /* SYSREG_CSIS (0x1A420000) */
-#define SYSREG_CSIS_PHY_RESET		0x0500		/* Bit n = Link n, Polarität siehe Ledger */
-#define SYSREG_CSIS_SC_CON(n)		(0x0408 + (n) * 4)	/* HAL „CSIS_SC_CON0..2", Wert 7 */
+#define SYSREG_CSIS_PHY_RESET		0x0500		/* bit n = link n, polarity see ledger */
+#define SYSREG_CSIS_SC_CON(n)		(0x0408 + (n) * 4)	/* HAL "CSIS_SC_CON0..2", value 7 */
 #define SYSREG_CSIS_WDMA_IN(n)		(0x0414 + (n) * 4)	/* CSIS-WDMA n <- EBUF-Kanal */
 #define SYSREG_CSIS_EBUF_IN(n)		(0x0430 + (n) * 4)	/* EBUF-Kanal n <- Link */
 

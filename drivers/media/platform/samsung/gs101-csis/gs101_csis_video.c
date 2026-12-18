@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * V4L2-Schicht des gs101-CSIS (Kamera K.4): Subdev mit Senke (Sensor) und
- * Quelle (Videoknoten), Formate über die Subdev-State-API. Die Quelle folgt
- * immer der Senke; der Empfänger wandelt nicht, er schreibt RAW10 gepackt.
- * Dazu der Videoknoten (MC-zentriert, vb2-dma-contig) im Dauerbetrieb: nach
- * jedem FRAME_END der DMA geht der aktive Puffer an vb2 und der nächste wird
- * geladen; ohne freien Puffer bleibt der aktive (Bild verworfen), damit nie
- * in einen zurückgegebenen Puffer geschrieben wird.
+ * V4L2 layer of the gs101 CSIS (camera K.4): subdev with sink (sensor) and
+ * source (video node), formats via the subdev state API. The source always
+ * follows the sink; the receiver does not convert, it writes packed RAW10.
+ * Plus the video node (MC-centric, vb2-dma-contig) in continuous mode: after
+ * every DMA FRAME_END the active buffer goes to vb2 and the next one is
+ * loaded; without a free buffer the active one stays (frame dropped), so that
+ * a returned buffer is never written to.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 
 #include <linux/media-bus-format.h>
@@ -58,10 +58,10 @@ static int gs101_csis_set_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *
 	struct gs101_csis *c = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt *f = &fmt->format;
 
-	/* Die Quelle folgt der Senke */
+	/* The source follows the sink */
 	if (fmt->pad == GS101_CSIS_PAD_SOURCE)
 		return v4l2_subdev_get_fmt(sd, state, fmt);
-	/* stream_on prüft die Maße noch einmal gegen Puffer und Sensor */
+	/* stream_on checks the dimensions again against buffers and sensor */
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
 	    (READ_ONCE(c->streaming) || READ_ONCE(c->video_on)))
 		return -EBUSY;
@@ -112,7 +112,7 @@ static const struct media_entity_operations gs101_csis_entity_ops = {
 	.link_validate = v4l2_subdev_link_validate,
 };
 
-/* Subdev mit beiden Pads anlegen (vor v4l2_device_register_subdev) */
+/* Create the subdev with both pads (before v4l2_device_register_subdev) */
 int gs101_csis_subdev_init(struct gs101_csis *c)
 {
 	int ret;
@@ -153,9 +153,9 @@ static struct gs101_csis_buffer *to_csis_buf(struct vb2_buffer *vb)
 }
 
 /*
- * Pixelformat auf Unterstütztes bringen, bytesperline/sizeimage füllen. Sendet
- * der aktive Sensor in diesem Format PD-Zeilen (GN1, K.6e), stehen sie im
- * selben Puffer hinter dem Bild: sizeimage > bytesperline * height.
+ * Adjust the pixel format to what is supported, fill bytesperline/sizeimage.
+ * If the active sensor sends PD lines in this format (GN1, K.6e), they are in
+ * the same buffer after the frame: sizeimage > bytesperline * height.
  */
 static void gs101_csis_video_adjust(struct gs101_csis *c, struct v4l2_pix_format *pix,
 				    u32 *pd_w, u32 *pd_h)
@@ -183,19 +183,19 @@ static int gs101_csis_queue_setup(struct vb2_queue *q, unsigned int *nbuffers,
 	struct gs101_csis *c = vb2_get_drv_priv(q);
 
 	/*
-	 * Gecachte CPU-Abbildung, vb2 pflegt den Cache bei QBUF/DQBUF: Die
-	 * Software-ISP von libcamera liest das Rohbild mit der CPU, aus
-	 * ungecachtem Speicher brauchte ihre Statistik 116 ms je Bild (r140,
-	 * GPU-Debayer nur ~20 fps). Ohne IOMMU bleibt der Puffer ein Block
-	 * (dma_alloc_noncontiguous). CREATE_BUFS ohne NON_COHERENT-Flag zu
-	 * vorhandenen Puffern lehnt vb2 damit ab (libcamera nutzt REQBUFS).
+	 * Cached CPU mapping, vb2 maintains the cache on QBUF/DQBUF: libcamera's
+	 * software ISP reads the raw frame with the CPU; from uncached memory
+	 * its statistics needed 116 ms per frame (r140, GPU debayer only
+	 * ~20 fps). Without an IOMMU the buffer stays one block
+	 * (dma_alloc_noncontiguous). vb2 thus rejects CREATE_BUFS without the
+	 * NON_COHERENT flag on top of existing buffers (libcamera uses REQBUFS).
 	 */
 	if (q->memory == VB2_MEMORY_MMAP)
 		q->non_coherent_mem = 1;
 
-	/* Schutzzone: kleine Überläufe bleiben im eigenen Puffer (Review K.3 I1) */
+	/* Guard zone: small overflows stay in the own buffer (review K.3 I1) */
 	if (*nplanes) {
-		/* CREATE_BUFS mit sizeimage aus G_FMT: Schutzzone selbst zugeben (M5) */
+		/* CREATE_BUFS with sizeimage from G_FMT: add the guard zone ourselves (M5) */
 		if (*nplanes != 1 || sizes[0] < c->vfmt.sizeimage)
 			return -EINVAL;
 		sizes[0] = max(sizes[0], gs101_csis_buf_size(&c->vfmt));
@@ -210,7 +210,7 @@ static int gs101_csis_buf_prepare(struct vb2_buffer *vb)
 {
 	struct gs101_csis *c = vb2_get_drv_priv(vb->vb2_queue);
 
-	/* Auch DMABUF/CREATE_BUFS nur mit Schutzzone (Sicherheits-Review K.4) */
+	/* DMABUF/CREATE_BUFS also only with guard zone (security review K.4) */
 	if (vb2_plane_size(vb, 0) < gs101_csis_buf_size(&c->vfmt))
 		return -EINVAL;
 	/* Die WDMA adressiert 32 Bit (SysMMU im Durchlass) */
@@ -230,7 +230,7 @@ static void gs101_csis_buf_queue(struct vb2_buffer *vb)
 	spin_unlock_irqrestore(&c->buf_lock, flags);
 }
 
-/* Alle Puffer an vb2 zurück (DMA steht) */
+/* Return all buffers to vb2 (DMA stopped) */
 static void gs101_csis_return_buffers(struct gs101_csis *c, enum vb2_buffer_state state)
 {
 	struct gs101_csis_buffer *buf, *tmp;
@@ -292,7 +292,7 @@ static void gs101_csis_stop_streaming(struct vb2_queue *q)
 {
 	struct gs101_csis *c = vb2_get_drv_priv(q);
 
-	gs101_csis_stream_video(c, NULL);		/* DMA steht danach */
+	gs101_csis_stream_video(c, NULL);		/* DMA stopped afterwards */
 	gs101_csis_return_buffers(c, VB2_BUF_STATE_ERROR);
 	video_device_pipeline_stop(&c->vdev);
 }
@@ -306,11 +306,11 @@ static const struct vb2_ops gs101_csis_vb2_ops = {
 };
 
 /*
- * Aus dem Link-IRQ bei FRAME_START, ts = Zeitstempel des FS. Die WDMA
- * übernimmt die geladene Adresse zum Bildende: Beim FRAME_END geladen kam
- * sie in 10–25 % zu spät, ein ganzes Bild ging in den schon abgegebenen
- * Puffer (r139, scripts/v4l2-luecke.py). Beim Bildanfang ist das Bildende
- * eine ganze Bildzeit entfernt, das vorige Bild steht vollständig im Puffer.
+ * From the link IRQ at FRAME_START, ts = timestamp of the FS. The WDMA
+ * takes over the loaded address at frame end: loaded at FRAME_END it came
+ * too late in 10-25 % of cases, a whole frame went into the already returned
+ * buffer (r139, scripts/v4l2-luecke.py). At frame start the frame end is
+ * a full frame time away, the previous frame is complete in the buffer.
  */
 void gs101_csis_video_frame_start(struct gs101_csis *c, u64 ts)
 {
@@ -344,8 +344,8 @@ void gs101_csis_video_frame_start(struct gs101_csis *c, u64 ts)
 }
 
 /*
- * Startadresse für stream_on (c->lock gehalten, ring.next gesetzt). Nach dem
- * Suspend ist das Bild in ring.active unvollständig: zurück in die Liste.
+ * Start address for stream_on (c->lock held, ring.next set). After
+ * suspend the frame in ring.active is incomplete: back into the list.
  */
 dma_addr_t gs101_csis_video_arm_addr(struct gs101_csis *c)
 {
@@ -465,7 +465,7 @@ static const struct v4l2_file_operations gs101_csis_fops = {
 	.mmap = vb2_fop_mmap,
 };
 
-/* Quelle des Subdevs muss zum Format des Videoknotens passen (sonst -EPIPE) */
+/* The subdev's source must match the video node's format (else -EPIPE) */
 static int gs101_csis_video_link_validate(struct media_link *link)
 {
 	struct video_device *vdev = media_entity_to_video_device(link->sink->entity);
@@ -491,7 +491,7 @@ static const struct media_entity_operations gs101_csis_video_entity_ops = {
 	.link_validate = gs101_csis_video_link_validate,
 };
 
-/* Videoknoten anlegen und mit der Quelle des Subdevs verbinden */
+/* Create the video node and link it to the subdev's source */
 int gs101_csis_video_register(struct gs101_csis *c)
 {
 	struct video_device *vdev = &c->vdev;
@@ -519,7 +519,7 @@ int gs101_csis_video_register(struct gs101_csis *c)
 	q->ops = &gs101_csis_vb2_ops;
 	q->mem_ops = &vb2_dma_contig_memops;
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
-	q->min_queued_buffers = 2;		/* ein Puffer allein käme nie zurück (M4) */
+	q->min_queued_buffers = 2;		/* a single buffer would never come back (M4) */
 	q->lock = &c->vlock;
 	q->dev = c->dev;
 	ret = vb2_queue_init(q);
@@ -559,7 +559,7 @@ err_entity:
 
 void gs101_csis_video_unregister(struct gs101_csis *c)
 {
-	/* stoppt einen laufenden Strom und gibt die Puffer frei */
+	/* stops a running stream and frees the buffers */
 	vb2_video_unregister_device(&c->vdev);
 	media_entity_cleanup(&c->vdev.entity);
 }

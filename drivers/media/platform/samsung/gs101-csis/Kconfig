@@ -7,9 +7,9 @@ config VIDEO_GS101_CSIS
 	select V4L2_FWNODE
 	select VIDEOBUF2_DMA_CONTIG
 	help
-	  Lokaler Treiber (Pixel 6, Kamera K.2): CSIS-Empfänger und DC-PHY
-	  des gs101. Nimmt den Bildstrom eines Sensors entgegen und zählt
-	  Bilder; Start/Stopp und Diagnose über debugfs. Nicht für upstream.
+	  Local driver (Pixel 6, camera K.2): CSIS receiver and DC-PHY
+	  of the gs101. Receives a sensor's image stream and counts
+	  frames; start/stop and diagnosis via debugfs. Not for upstream.
 
 config VIDEO_GS101_CSIS_KUNIT_TEST
 	bool "KUnit-Tests der gs101-CSIS-Registerlogik" if !KUNIT_ALL_TESTS

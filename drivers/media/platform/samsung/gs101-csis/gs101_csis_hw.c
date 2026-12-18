@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Reine Registerlogik des gs101-CSIS (Kamera K.2): Werte für CSIS-Register
- * (Bitfelder nach Samsungs CSIS v5.2) und der DC-PHY-Ablauf nach Googles
- * __set_phy_cfg_0504_0000_dcphy (phy-exynos-mipi.c) als Daten.
+ * Pure register logic of the gs101 CSIS (camera K.2): values for CSIS registers
+ * (bit fields per Samsung's CSIS v5.2) and the DC-PHY sequence after Google's
+ * __set_phy_cfg_0504_0000_dcphy (phy-exynos-mipi.c) as data.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 
 #include <linux/align.h>
@@ -18,7 +18,7 @@
 #include "gs101_csis_hw.h"
 #include "gs101_csis_regs.h"
 
-/* Samsung fimc-is-hw-settle-8nm-lpp.h (GPL): Settle je 10 Mbit/s von 80 bis 6500 */
+/* Samsung fimc-is-hw-settle-8nm-lpp.h (GPL): settle per 10 Mbit/s from 80 to 6500 */
 #define GS101_CSIS_SETTLE_MIN_MBPS	80
 #define GS101_CSIS_SETTLE_MAX_MBPS	6500
 static const u8 gs101_csis_settle_tab[] = {
@@ -65,7 +65,7 @@ static const u8 gs101_csis_settle_tab[] = {
 	37, 37, 37,
 };
 
-/* settle_override != 0 gewinnt; sonst Tabelle, Bitrate auf 10 Mbit/s aufgerundet */
+/* settle_override != 0 wins; else table, bit rate rounded up to 10 Mbit/s */
 u32 gs101_csis_settle(u32 mbps, u32 settle_override)
 {
 	u32 idx;
@@ -79,8 +79,8 @@ u32 gs101_csis_settle(u32 mbps, u32 settle_override)
 }
 
 /*
- * Werte wie Googles HAL (REA K.3): Interleave 3 (VC und DT), Deskew 2; bei
- * C-PHY PHY_SEL und Trios - 1 als Lane-Zahl (REA K.6b).
+ * Values as in Google's HAL (REA K.3): interleave 3 (VC and DT), deskew 2; for
+ * C-PHY PHY_SEL and trios - 1 as lane count (REA K.6b).
  */
 u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool cphy, bool enable)
 {
@@ -98,7 +98,7 @@ u32 gs101_csis_cmn_ctrl(u32 old, unsigned int lanes, bool cphy, bool enable)
 	return v;
 }
 
-/* Aufsteigend; Android wählt die kleinste Stufe >= Anforderung (PM-QoS CAM) */
+/* Ascending; Android picks the smallest level >= request (PM QoS CAM) */
 static const struct gs101_csis_bus_level gs101_csis_bus_levels[] = {
 	{  67000, GS101_CSIS_BUS_SHARED2_DIV2, 5 },
 	{ 134000, GS101_CSIS_BUS_SHARED2_DIV2, 2 },
@@ -120,14 +120,14 @@ const struct gs101_csis_bus_level *gs101_csis_bus_level(u64 need_hz)
 }
 
 /*
- * Anforderung an den Bustakt bei 4 Pixeln je Takt (Quad). Android (HAL
- * dpm_bandwidth_controller_v1, PPC fest 4): (Breite + HBlank) x (Höhe +
- * VBlank) x fps / 4 = Pixelrate / 4; die PD-Zeilen der HAL-Formel fehlen
- * hier (kein PD-Kanal). Abweichung: Die CAM-Domäne hat unter Android
- * weitere Stimmen (PDP/ISP), daher zusätzlich die Zeilen-Burst-Rate am
- * Link als Untergrenze (Ausgangsrate / 4, 0,5 % Spiel für den Link-FIFO;
- * Gerätetest K.6c: IMX386 läuft bei 134 MHz über, GN1 mit 0,13 % Defizit
- * bei 465 MHz fehlerfrei).
+ * Bus clock request at 4 pixels per clock (quad). Android (HAL
+ * dpm_bandwidth_controller_v1, PPC fixed 4): (width + HBlank) x (height +
+ * VBlank) x fps / 4 = pixel rate / 4; the PD lines of the HAL formula are
+ * missing here (no PD channel). Deviation: on Android the CAM domain has
+ * further votes (PDP/ISP), so additionally the line burst rate at the
+ * link as lower bound (output rate / 4, 0.5 % margin for the link FIFO;
+ * device test K.6c: IMX386 overflows at 134 MHz, GN1 with 0.13 % deficit
+ * error-free at 465 MHz).
  */
 u64 gs101_csis_bus_need(u64 pixel_rate, u64 link_freq, unsigned int lanes, bool cphy, u32 bpp)
 {
@@ -158,7 +158,7 @@ u32 gs101_csis_isp_resol(u32 width, u32 height)
 	       FIELD_PREP(CSIS_ISP_RESOL_HRESOL, width);
 }
 
-/* EBUF chid0_size: Breite in Quad-Pixeln | Höhe << 16 (HAL) */
+/* EBUF chid0_size: width in quad pixels | height << 16 (HAL) */
 u32 gs101_csis_ebuf_size(u32 width, u32 height)
 {
 	return (width / 4) | (height << 16);
@@ -187,19 +187,19 @@ u32 gs101_csis_phy_cmn_ctrl(unsigned int lanes, bool on)
 	       CSIS_PHY_CMN_ENABLE_CLK;
 }
 
-/* User-Mux auf CLKCMU_CSIS_BUS (CMU_TOP) statt OSCCLK; BUSY ist nur lesbar */
+/* User mux to CLKCMU_CSIS_BUS (CMU_TOP) instead of OSCCLK; BUSY is read-only */
 u32 gs101_csis_cmu_user_mux(u32 old)
 {
 	return (old & ~CMU_CSIS_BUS_USER_BUSY) | CMU_CSIS_BUS_USER_MUX_SEL;
 }
 
-/* Zurück auf OSCCLK vor dem Abschalten (Review K.3 I2) */
+/* Back to OSCCLK before power-off (review K.3 I2) */
 u32 gs101_csis_cmu_user_mux_osc(u32 old)
 {
 	return old & ~(CMU_CSIS_BUS_USER_MUX_SEL | CMU_CSIS_BUS_USER_BUSY);
 }
 
-/* APB-Takt BUSP = BUSD / 2 wie Android (cal-if blk_csis), vor dem Mux setzen */
+/* APB clock BUSP = BUSD / 2 as on Android (cal-if blk_csis), set before the mux */
 u32 gs101_csis_cmu_busp_div(u32 old)
 {
 	return (old & ~(CMU_CSIS_DIV_BUSP_RATIO | CMU_CSIS_DIV_BUSP_BUSY)) |
@@ -217,7 +217,7 @@ static const struct {
 	{ MEDIA_BUS_FMT_SBGGR10_1X10, V4L2_PIX_FMT_SBGGR10P },
 };
 
-/* 0 bei unterstütztem Code (pixfmt darf NULL sein), sonst -EINVAL */
+/* 0 for a supported code (pixfmt may be NULL), else -EINVAL */
 int gs101_csis_fmt_info(u32 mbus_code, u32 *pixfmt)
 {
 	unsigned int i;
@@ -232,7 +232,7 @@ int gs101_csis_fmt_info(u32 mbus_code, u32 *pixfmt)
 	return -EINVAL;
 }
 
-/* Bus-Code zum Pixelformat, 0 wenn nicht unterstützt */
+/* Pixel format for the bus code, 0 if not supported */
 u32 gs101_csis_fmt_code(u32 pixfmt)
 {
 	unsigned int i;
@@ -243,15 +243,15 @@ u32 gs101_csis_fmt_code(u32 pixfmt)
 	return 0;
 }
 
-/* Bus-Code Nummer index, 0 nach dem letzten */
+/* Bus code number index, 0 after the last */
 u32 gs101_csis_fmt_enum(unsigned int index)
 {
 	return index < ARRAY_SIZE(gs101_csis_fmts) ? gs101_csis_fmts[index].code : 0;
 }
 
 /*
- * Format auf das Unterstützte bringen: RAW10-Bayer (sonst RGGB), Breite
- * Vielfaches von 4 (EBUF zählt Breite/4), beide Maße 64…8192.
+ * Adjust the format to what is supported: RAW10 Bayer (else RGGB), width
+ * a multiple of 4 (EBUF counts width/4), both dimensions 64...8192.
  */
 void gs101_csis_fmt_adjust(u32 *code, u32 *width, u32 *height)
 {
@@ -262,11 +262,11 @@ void gs101_csis_fmt_adjust(u32 *code, u32 *width, u32 *height)
 }
 
 /*
- * Bildanfang: Das vorige Bild steht vollständig in r->active, es sei denn,
- * die DMA schreibt dort weiter (kein freier Puffer beim letzten FS). Ein
- * freier Puffer wird für das übernächste Bild geladen. Nach dem
- * Scharfschalten bleibt der erste Puffer ein Bild länger: Wann die WDMA die
- * Startadresse übernimmt, ist unbekannt (kostet ein Bild).
+ * Frame start: the previous frame is complete in r->active unless the
+ * DMA keeps writing there (no free buffer at the last FS). A free
+ * buffer is loaded for the frame after next. After arming, the first
+ * buffer stays one frame longer: when the WDMA takes over the start
+ * address is unknown (costs one frame).
  */
 struct gs101_csis_ring_step gs101_csis_ring_fs(struct gs101_csis_ring *r, void *free)
 {
@@ -285,15 +285,15 @@ struct gs101_csis_ring_step gs101_csis_ring_fs(struct gs101_csis_ring *r, void *
 	return s;
 }
 
-/* Mindestgröße jedes Videopuffers: Bild plus Schutzzone */
+/* Minimum size of every video buffer: frame plus guard zone */
 u32 gs101_csis_buf_size(const struct v4l2_pix_format *pix)
 {
 	return pix->sizeimage + GS101_CSIS_GUARD_LINES * pix->bytesperline;
 }
 
 /*
- * PD-Zeilen (K.6e) hinter dem Bild im selben Puffer: dicht gepacktes RAW10
- * wie die HAL (ch1_stride 5080 bei 4064 Pixeln), Beginn auf 256 Byte.
+ * PD lines (K.6e) after the frame in the same buffer: densely packed RAW10
+ * as in the HAL (ch1_stride 5080 at 4064 pixels), start aligned to 256 bytes.
  */
 u32 gs101_csis_pd_stride(u32 pd_width)
 {
@@ -305,7 +305,7 @@ u32 gs101_csis_pd_offset(const struct v4l2_pix_format *pix)
 	return ALIGN(pix->bytesperline * pix->height, 256);
 }
 
-/* sizeimage mit PD-Bereich; ohne PD (pd_width 0) nur das Bild */
+/* sizeimage with PD area; without PD (pd_width 0) only the frame */
 u32 gs101_csis_pd_sizeimage(const struct v4l2_pix_format *pix, u32 pd_width, u32 pd_height)
 {
 	if (!pd_width || !pd_height)
@@ -314,8 +314,8 @@ u32 gs101_csis_pd_sizeimage(const struct v4l2_pix_format *pix, u32 pd_width, u32
 }
 
 /*
- * Passt das Busformat, mit dem die DMA programmiert wird, zum Videoformat,
- * gegen das die Puffer bemessen sind? 0 oder -EPIPE.
+ * Does the bus format the DMA is programmed with match the video format
+ * the buffers are sized for? 0 or -EPIPE.
  */
 int gs101_csis_video_fmt_check(const struct v4l2_mbus_framefmt *mf,
 			       const struct v4l2_pix_format *pix)
@@ -329,7 +329,7 @@ int gs101_csis_video_fmt_check(const struct v4l2_mbus_framefmt *mf,
 	return 0;
 }
 
-/* Gleiche Bildmaße und gleicher Bus-Code (Sensor gegen gespeichertes Format) */
+/* Same frame dimensions and same bus code (sensor vs. stored format) */
 bool gs101_csis_mbus_same(const struct v4l2_mbus_framefmt *a,
 			  const struct v4l2_mbus_framefmt *b)
 {
@@ -349,11 +349,11 @@ static void wr(struct gs101_csis_wr_list *l, u8 region, u16 off, u32 mask, u32 v
 }
 
 /*
- * DC-PHY im D-PHY-Modus, Takt-Lane am Fensteranfang, Daten-Lanes bei
- * +0x100 * i (Googles 0504_0000, ergänzt um die Werte der Kamera-HAL,
- * csi_context.cc FUN_01035a10, REA K.3). Für 4 Lanes auf den Links 2/4/6 ist das
- * Fenster das Paar ab der geraden Hälfte. Rückgabe: Anzahl Schritte oder
- * -ENOSPC, wenn max zu klein ist.
+ * DC-PHY in D-PHY mode, clock lane at the window start, data lanes at
+ * +0x100 * i (Google's 0504_0000, extended by the values of the camera HAL,
+ * csi_context.cc FUN_01035a10, REA K.3). For 4 lanes on links 2/4/6 the
+ * window is the pair starting at the even half. Returns: number of steps or
+ * -ENOSPC if max is too small.
  */
 int gs101_csis_dcphy_seq(struct gs101_csis_wr *out, int max, unsigned int lanes,
 			 u32 mbps, u32 settle)
@@ -373,7 +373,7 @@ int gs101_csis_dcphy_seq(struct gs101_csis_wr *out, int max, unsigned int lanes,
 	else
 		skew_delay_sel = 0;
 
-	/* PHY für den Analog-Reset abschalten */
+	/* Turn off the PHY for the analog reset */
 	wr(&l, GS101_CSIS_RG_PHY, 0x0000, 0, 0);			/* SC_GNR_CON0 */
 	for (i = 1; i <= lanes; i++)
 		wr(&l, GS101_CSIS_RG_PHY, i * 0x100, 0, 0);		/* SD_GNR_CON0 */
@@ -424,7 +424,7 @@ int gs101_csis_dcphy_seq(struct gs101_csis_wr *out, int max, unsigned int lanes,
 	return l.n <= max ? l.n : -ENOSPC;
 }
 
-/* C-PHY-Settle wie die Kamera-HAL: 7 ab 1000 Msps, sonst 9 */
+/* C-PHY settle as in the camera HAL: 7 from 1000 Msps, else 9 */
 u32 gs101_csis_cphy_settle(u32 msps, u32 settle_override)
 {
 	if (settle_override)
@@ -433,10 +433,10 @@ u32 gs101_csis_cphy_settle(u32 msps, u32 settle_override)
 }
 
 /*
- * DC-PHY im C-PHY-Modus (Kamera-HAL csi_context.cc FUN_01035a10, Zweig
- * use_cphy, REA K.6b): Bias mit I_MUX 530 mV, je Trio t das Fenster
- * +0x100 * t (wie die Daten-Lanes bei D-PHY), keine Takt-Lane, kein
- * Deskew. Die HAL schaltet vorab nichts ab und das Trio zuerst ein.
+ * DC-PHY in C-PHY mode (camera HAL csi_context.cc FUN_01035a10, branch
+ * use_cphy, REA K.6b): bias with I_MUX 530 mV, per trio t the window
+ * +0x100 * t (like the data lanes in D-PHY), no clock lane, no
+ * deskew. The HAL turns nothing off beforehand and enables the trio first.
  */
 int gs101_csis_cphy_seq(struct gs101_csis_wr *out, int max, unsigned int trios,
 			u32 msps, u32 settle)
@@ -474,10 +474,10 @@ int gs101_csis_cphy_seq(struct gs101_csis_wr *out, int max, unsigned int trios,
 }
 
 /*
- * Datenweg Link -> EBUF-Kanal -> CSIS-WDMA in SYSREG_CSIS (REA K.3,
- * csi_context.cc: Start schreibt 0x430 + 4 * EBUF-Kanal = Link, die
- * Kontext-Einrichtung 0x414 + 4 * WDMA = EBUF-Kanal). Rückgabe: Anzahl
- * Schritte, -EINVAL bei ungültiger Nummer, -ENOSPC bei zu kleinem max.
+ * Data path link -> EBUF channel -> CSIS WDMA in SYSREG_CSIS (REA K.3,
+ * csi_context.cc: start writes 0x430 + 4 * EBUF channel = link, the
+ * context setup 0x414 + 4 * WDMA = EBUF channel). Returns: number of
+ * steps, -EINVAL for an invalid number, -ENOSPC if max is too small.
  */
 int gs101_csis_route(struct gs101_csis_wr *out, int max, unsigned int link,
 		     unsigned int ebuf_ch, unsigned int wdma)

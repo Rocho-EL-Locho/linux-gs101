@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * KUnit-Tests der gs101-CSIS-Registerlogik (Kamera K.2 Task 2).
- * Erwartungswerte aus Samsungs CSIS v5.2 (fimc-is-hw-csi-v5_2.[ch]),
- * der Settle-Tabelle fimc-is-hw-settle-8nm-lpp.h und Googles DC-PHY-Ablauf
- * __set_phy_cfg_0504_0000_dcphy (phy-exynos-mipi.c), von Hand abgeschrieben.
+ * KUnit tests of the gs101 CSIS register logic (camera K.2 task 2).
+ * Expected values from Samsung's CSIS v5.2 (fimc-is-hw-csi-v5_2.[ch]),
+ * the settle table fimc-is-hw-settle-8nm-lpp.h and Google's DC-PHY sequence
+ * __set_phy_cfg_0504_0000_dcphy (phy-exynos-mipi.c), copied by hand.
  *
- * Lokal für das Pixel 6, nicht für upstream.
+ * Local for the Pixel 6, not for upstream.
  */
 
 #include <kunit/test.h>
@@ -30,14 +30,14 @@ static void cmn_ctrl_vier_lanes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_csis_cphy_settle(990, 0), 9);
 }
 
-/* v5.4: VC in [20:16], Pixel-Modus quad (2) wie die HAL */
+/* v5.4: VC in [20:16], pixel mode quad (2) as in the HAL */
 static void isp_config_raw10(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, gs101_csis_isp_config(0, 0, 0x2B), 0x000020AC);
 	KUNIT_EXPECT_EQ(test, gs101_csis_isp_config(0, 1, 0x3F), 0x000120FC);
 }
 
-/* EBUF chid0_size: Breite/4 (quad) | Höhe << 16 */
+/* EBUF chid0_size: width/4 (quad) | height << 16 */
 static void ebuf_size(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, gs101_csis_ebuf_size(3280, 2464), 0x09A00334);
@@ -107,9 +107,9 @@ static void dcphy_0504_vier_lanes(struct kunit *test)
 }
 
 /*
- * DMA (REA K.3): Stride = RAW10-Bytes je Zeile, auf 16 Byte; CTRL wie die HAL
- * für einen Puffer (csi_wdma.cc): ENABLE|UPDT_PTR_EN, UPDT_FRAMEPTR [6:2] = 0,
- * UPDT_SKIPPTR [11:7] = 0x1f.
+ * DMA (REA K.3): stride = RAW10 bytes per line, aligned to 16 bytes; CTRL as
+ * in the HAL for one buffer (csi_wdma.cc): ENABLE|UPDT_PTR_EN, UPDT_FRAMEPTR
+ * [6:2] = 0, UPDT_SKIPPTR [11:7] = 0x1f.
  */
 static void dma_werte(struct kunit *test)
 {
@@ -154,7 +154,7 @@ static void cmu_user_mux(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_csis_cmu_user_mux(0x20000004), 0x20000014);
 }
 
-/* Review K.3 I2: vor dem Abschalten zurück auf OSCCLK (MUX_SEL 0), BUSY nie schreiben */
+/* Review K.3 I2: back to OSCCLK (MUX_SEL 0) before power-off, never write BUSY */
 static void cmu_user_mux_osc(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, gs101_csis_cmu_user_mux_osc(0x10), 0x0);
@@ -188,7 +188,7 @@ static void fmt_info_raw10(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_info(MEDIA_BUS_FMT_SRGGB10_1X10, NULL), 0);
 }
 
-/* K.4: Pixelformat -> Bus-Code (Gegenrichtung für den Videoknoten) */
+/* K.4: pixel format -> bus code (reverse direction for the video node) */
 static void fmt_code_raw10(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_code(V4L2_PIX_FMT_SGBRG10P), MEDIA_BUS_FMT_SGBRG10_1X10);
@@ -196,7 +196,7 @@ static void fmt_code_raw10(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_code(V4L2_PIX_FMT_SRGGB10), 0);
 }
 
-/* K.4: Aufzählung für enum_mbus_code/enum_fmt, 0 nach dem letzten Eintrag */
+/* K.4: enumeration for enum_mbus_code/enum_fmt, 0 after the last entry */
 static void fmt_enum_raw10(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, gs101_csis_fmt_enum(0), MEDIA_BUS_FMT_SRGGB10_1X10);
@@ -228,9 +228,9 @@ static void fmt_adjust(struct kunit *test)
 }
 
 /*
- * K.4 Pufferring: Die WDMA übernimmt die Adresse zum Bildende (r139: beim
- * FRAME_END geladen, kam sie in 10–25 % zu spät, ein ganzes Bild ging in den
- * schon abgegebenen Puffer). Daher beim Bildanfang weiterschalten.
+ * K.4 buffer ring: the WDMA takes over the address at frame end (r139: loaded
+ * at FRAME_END it came too late in 10-25 % of cases, a whole frame went into
+ * the already returned buffer). Hence advance at frame start.
  */
 static void ring_start_behaelt_ersten(struct kunit *test)
 {
@@ -242,7 +242,7 @@ static void ring_start_behaelt_ersten(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, s.take);
 	KUNIT_EXPECT_FALSE(test, s.dropped);
 	KUNIT_EXPECT_PTR_EQ(test, r.active, (void *)&a);
-	KUNIT_EXPECT_PTR_EQ(test, r.next, (void *)&a);	/* erste Übernahme ungewiss */
+	KUNIT_EXPECT_PTR_EQ(test, r.next, (void *)&a);	/* first takeover uncertain */
 	KUNIT_EXPECT_FALSE(test, r.first);
 }
 
@@ -272,7 +272,7 @@ static void ring_gibt_vorigen_ab(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, r.next, (void *)&c);
 }
 
-/* Ohne freien Puffer schreibt das nächste Bild in den aktiven: dieses Bild verwerfen */
+/* Without a free buffer the next frame writes into the active one: drop this frame */
 static void ring_ohne_freien_puffer(struct kunit *test)
 {
 	int a, b, c;
@@ -291,7 +291,7 @@ static void ring_ohne_freien_puffer(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, s.done, (void *)&b);
 }
 
-/* Nie den Puffer abgeben, in den die DMA gerade oder als Nächstes schreibt */
+/* Never return the buffer the DMA is writing to now or next */
 static void ring_gibt_nie_dma_ziel_ab(struct kunit *test)
 {
 	int bufs[4];
@@ -308,7 +308,7 @@ static void ring_gibt_nie_dma_ziel_ab(struct kunit *test)
 		if (s.done) {
 			KUNIT_ASSERT_PTR_NE(test, s.done, r.active);
 			KUNIT_ASSERT_PTR_NE(test, s.done, r.next);
-			frei[n++] = s.done;		/* App gibt ihn sofort zurück */
+			frei[n++] = s.done;		/* app returns it immediately */
 			abgaben++;
 		}
 		KUNIT_ASSERT_LE(test, n, 3U);
@@ -317,9 +317,9 @@ static void ring_gibt_nie_dma_ziel_ab(struct kunit *test)
 }
 
 /*
- * Sicherheits-Review K.4: Die WDMA hat keine Hardware-Grenze (SysMMU im
- * Durchlass). Jeder Puffer braucht die Schutzzone, und die DMA-Maße müssen
- * zum Videoformat passen, gegen das die Puffer bemessen sind.
+ * Security review K.4: the WDMA has no hardware limit (SysMMU in
+ * bypass). Every buffer needs the guard zone, and the DMA dimensions must
+ * match the video format the buffers are sized for.
  */
 static void buf_size_mit_schutzzone(struct kunit *test)
 {
@@ -329,7 +329,7 @@ static void buf_size_mit_schutzzone(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, GS101_CSIS_GUARD_LINES, 64);
 }
 
-/* K.6e: PD der GN1 hinter dem Bild, dicht gepackt wie die HAL (5080 bei 4064) */
+/* K.6e: PD of the GN1 after the frame, densely packed as in the HAL (5080 at 4064) */
 static void pd_bereich(struct kunit *test)
 {
 	struct v4l2_pix_format voll = { .width = 4080, .height = 3072, .bytesperline = 5104 };
@@ -365,7 +365,7 @@ static void video_fmt_passt(struct kunit *test)
 	mf.width = 1936;
 	mf.code = MEDIA_BUS_FMT_SBGGR10_1X10;
 	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), -EPIPE);
-	mf.code = MEDIA_BUS_FMT_SRGGB8_1X8;		/* nicht unterstützt */
+	mf.code = MEDIA_BUS_FMT_SRGGB8_1X8;		/* not supported */
 	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), -EPIPE);
 	mf.code = MEDIA_BUS_FMT_SRGGB10_1X10;
 	pix.sizeimage--;				/* Videoformat zu klein */
@@ -382,7 +382,7 @@ static void mbus_gleich(struct kunit *test)
 	};
 	struct v4l2_mbus_framefmt b = a;
 
-	b.field = V4L2_FIELD_NONE;			/* Nebenfelder zählen nicht */
+	b.field = V4L2_FIELD_NONE;			/* side fields do not count */
 	KUNIT_EXPECT_TRUE(test, gs101_csis_mbus_same(&a, &b));
 	b.height = 2464;
 	KUNIT_EXPECT_FALSE(test, gs101_csis_mbus_same(&a, &b));
@@ -395,8 +395,8 @@ static void mbus_gleich(struct kunit *test)
 }
 
 /*
- * CSIS-Bustakt (K.6c): ECT-Stufen der Domäne CAM, Bedarf = max(Pixelrate/4,
- * 99,5 % Link-Burst/4). Gerätewerte: GN1 465, IMX386 233, IMX355 134 MHz.
+ * CSIS bus clock (K.6c): ECT levels of the CAM domain, demand = max(pixel
+ * rate/4, 99.5 % link burst/4). Device values: GN1 465, IMX386 233, IMX355 134 MHz.
  */
 static void bus_stufen(struct kunit *test)
 {

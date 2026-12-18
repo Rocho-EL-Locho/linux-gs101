@@ -40,15 +40,15 @@ static inline struct regmap *exynos_get_pmu_regmap_by_phandle(struct device_node
 #endif
 
 /*
- * Lokal (Pixel 6): idle-ip wie Androids exynos-cpupm (soc/gs,
- * drivers/soc/google/exynos-cpupm.c). Ein Gerät, das den Systemleerlauf SICD
- * verhindern muss, meldet sich einmal an (Anfangszustand beschäftigt) und
- * meldet danach „beschäftigt“ (0) bzw. „ruhend“ (1). Die SICD-Sperre
- * entspricht disable_power_mode()/enable_power_mode() für den Systemmodus.
+ * Local (Pixel 6): idle-ip like Android's exynos-cpupm (soc/gs,
+ * drivers/soc/google/exynos-cpupm.c). A device that has to prevent the
+ * system idle state SICD registers once (initial state busy) and
+ * then reports "busy" (0) or "idle" (1). The SICD block
+ * corresponds to disable_power_mode()/enable_power_mode() for the system mode.
  */
 #define EXYNOS_IDLE_IP_BESCHAEFTIGT	0
 #define EXYNOS_IDLE_IP_RUHEND		1
-/* Ereignisse der SICD-Notifier-Kette (Werte wie Androids SICD_ENTER/SICD_EXIT) */
+/* Events of the SICD notifier chain (values like Android's SICD_ENTER/SICD_EXIT) */
 #define EXYNOS_SICD_ENTER		2
 #define EXYNOS_SICD_EXIT		3
 struct notifier_block;
@@ -81,8 +81,8 @@ static inline void exynos_cpupm_sicd_freigeben(void) { }
 #endif
 
 /*
- * drivers/pinctrl/samsung/pinctrl-exynos.c (lokal): EINT-Weckmaske i wie
- * Androids exynos_eint_wake_mask_array (Bit = 1: maskiert), für SICD.
+ * drivers/pinctrl/samsung/pinctrl-exynos.c (local): EINT wakeup mask i like
+ * Android's exynos_eint_wake_mask_array (bit = 1: masked), for SICD.
  */
 #ifdef CONFIG_PINCTRL_EXYNOS
 u32 gs101_eint_weckmaske(unsigned int i);

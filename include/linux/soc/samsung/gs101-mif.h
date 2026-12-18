@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* gs101: Speichertakt (MIF) nach Bedarf – lokal für das Pixel 6 */
+/* gs101: memory clock (MIF) on demand - local for the Pixel 6 */
 #ifndef __LINUX_SOC_SAMSUNG_GS101_MIF_H
 #define __LINUX_SOC_SAMSUNG_GS101_MIF_H
 
@@ -10,7 +10,7 @@ enum gs101_mif_quelle {
 };
 
 #if IS_ENABLED(CONFIG_EXYNOS_PMU)
-/* Mindest-Speichertakt einer Quelle in kHz (0 = keine Anforderung); darf schlafen nicht */
+/* minimum memory clock of a source in kHz (0 = no request); must not sleep */
 void gs101_mif_anfordern(enum gs101_mif_quelle quelle, unsigned long khz);
 #else
 static inline void gs101_mif_anfordern(enum gs101_mif_quelle quelle, unsigned long khz) { }

@@ -43,24 +43,24 @@
 #include "exynos-pmu.h"
 
 /*
- * Lokal (Pixel 6): CPD im Betrieb, ein Modus je Cluster wie Androids
- * struct power_mode (exynos-cpupm.c) samt Zählern für die debugfs-Anzeige.
+ * Local (Pixel 6): CPD at runtime, one mode per cluster like Android's
+ * struct power_mode (exynos-cpupm.c) including counters for the debugfs view.
  */
 struct gs101_cpd_modus {
 	bool ruht;		/* Modus betreten (Android: CPUPM_STATE_IDLE) */
-	u64 seit_ns;		/* Zeitpunkt des Eintritts */
+	u64 seit_ns;		/* time of entry */
 	u64 eintritte;		/* Android: entry_count */
 	u64 zeit_ns;		/* Android: residency_time */
-	u64 hinweise;		/* Eintritte, bei denen der CPD-Hinweis geschrieben wurde */
-	u64 kurz;		/* Eintritte, die kürzer als die Zielzeit dauerten */
-	u64 versuche;		/* C2-Eintritte eines Kerns, für die geprüft wurde */
-	u64 wach;		/* abgelehnt: ein Kern des Clusters ruht nicht */
-	u64 knapp;		/* abgelehnt: nächster Timer näher als die Zielzeit */
+	u64 hinweise;		/* entries for which the CPD hint was written */
+	u64 kurz;		/* entries shorter than the target residency */
+	u64 versuche;		/* C2 entries of a core that were checked */
+	u64 wach;		/* rejected: a core of the cluster is not idle */
+	u64 knapp;		/* rejected: next timer closer than the target time */
 	u64 letzter;		/* abgelehnt: anderer Kern meldet gerade CPD/SICD */
 	/* nur Systemmodus (SICD) */
 	u64 gesperrt;		/* abgelehnt: Modus gesperrt (Android: mode->disable) */
 	u64 cluster;		/* abgelehnt: Cluster 1/2 nicht betreten (cluster_busy) */
-	u64 ip;			/* abgelehnt: idle-ip beschäftigt (ip_busy) */
+	u64 ip;			/* rejected: idle-ip busy (ip_busy) */
 	u64 ungeleert;		/* abgelehnt: ACPM-Kanal 0 nicht geleert */
 	u64 abbrueche;		/* Austritte mit Abbruch-Merker (Android: cancel_count) */
 	u64 notifier;		/* abgelehnt: SICD-Notifier lehnte ab */
@@ -82,23 +82,23 @@ struct exynos_pmu_context {
 	bool sys_inreboot;
 	int cpuhp_prepare_state;
 	int cpuhp_online_state;
-	/* Lokal (Pixel 6, S.2.2): CPD/SICD im s2idle, geschützt durch cpupm_lock */
+	/* Local (Pixel 6, S.2.2): CPD/SICD in s2idle, protected by cpupm_lock */
 	bool in_s2idle;
-	unsigned long tief_idle;	/* CPUs im C2 (über CPU_PM_ENTER) */
-	int tief_cpd[3];		/* CPU, die für Cluster 1/2 CPD gemeldet hat, sonst -1 */
+	unsigned long tief_idle;	/* CPUs in C2 (via CPU_PM_ENTER) */
+	int tief_cpd[3];		/* CPU that reported CPD for cluster 1/2, else -1 */
 	bool tief_sicd;
-	/* Lokal (Pixel 6): CPD im Betrieb und Trockenlauf, geschützt durch cpupm_lock */
-	bool betr_aktiv;		/* Buchführung läuft (Schalter oder Zählung an) */
-	bool betr_zaehlen;		/* Trockenlauf: entscheiden und zählen */
+	/* Local (Pixel 6): CPD at runtime and dry run, protected by cpupm_lock */
+	bool betr_aktiv;		/* accounting active (switch or counting on) */
+	bool betr_zaehlen;		/* dry run: decide and count */
 	unsigned int betr_maske;	/* Bit je Cluster: CPD-Hinweis wirklich schreiben */
 	unsigned long betr_idle;	/* CPUs im C2 (Android: CPUPM_STATE_IDLE je Kern) */
-	ktime_t betr_timer[8];		/* nächster Timer je CPU beim C2-Eintritt */
+	ktime_t betr_timer[8];		/* next timer per CPU at C2 entry */
 	struct gs101_cpd_modus betr[3];	/* Index = Cluster; Cluster 0 bleibt unbenutzt */
 	bool betr_sys_zaehlen;		/* SICD-Trockenlauf */
 	bool betr_sys_echt;		/* SICD im Betrieb wirklich betreten */
 	bool betr_sys_hinweis;		/* SICD-Hinweis und Weckmasken geschrieben */
 	struct gs101_cpd_modus betr_sys;	/* Systemmodus SICD */
-	u64 betr_start_ns, betr_stop_ns;	/* Beginn/Ende der laufenden Zählung */
+	u64 betr_start_ns, betr_stop_ns;	/* start/end of the running count */
 };
 
 void __iomem *pmu_base_addr;
@@ -289,13 +289,13 @@ EXPORT_SYMBOL_GPL(exynos_get_pmu_regmap_by_phandle);
 #define CPU_INFORM_C2		1
 
 /*
- * Lokal (Pixel 6, S.2.2): tiefere Leerlaufstufen im s2idle wie Androids
- * exynos-cpupm (soc/gs, flexpmu_cal_*_gs101.h). Der letzte ruhende Kern eines
- * Clusters meldet CPD (Cluster 1 = CPU 4–5, Cluster 2 = CPU 6–7; Cluster 0 nie),
- * der letzte ruhende Kern überhaupt SICD (System Idle Clock Down) mit
- * Androids Weckkonfiguration. Den Rest erledigt die ACPM-Firmware.
- * gs101_tief: 0 = nur C2 (Mainline), 1 = + CPD, 2 = + SICD. Nur im s2idle
- * und nur, wenn C2 im Schlaf erlaubt ist (Hook: C2_IM_SCHLAF=an).
+ * Local (Pixel 6, S.2.2): deeper idle states in s2idle like Android's
+ * exynos-cpupm (soc/gs, flexpmu_cal_*_gs101.h). The last idle core of a
+ * cluster reports CPD (cluster 1 = CPU 4-5, cluster 2 = CPU 6-7; never cluster 0),
+ * the last idle core overall reports SICD (System Idle Clock Down) with
+ * Android's wakeup configuration. The ACPM firmware does the rest.
+ * gs101_tief: 0 = C2 only (mainline), 1 = + CPD, 2 = + SICD. Only in s2idle
+ * and only if C2 is allowed during sleep (hook: C2_IM_SCHLAF=an).
  */
 #define CPU_INFORM_CPD		2
 #define CPU_INFORM_SICD		3
@@ -318,7 +318,7 @@ MODULE_PARM_DESC(gs101_tief, "gs101 im s2idle: 0 = C2, 1 = + CPD (Cluster 1/2), 
 static unsigned int gs101_cpd_zahl, gs101_sicd_zahl;
 module_param(gs101_cpd_zahl, uint, 0444);
 module_param(gs101_sicd_zahl, uint, 0444);
-/* Diagnose (S.2.2): s2idle-Durchläufe, CPU_PM_ENTER im s2idle, je CPU gesehen (Bitmaske) */
+/* Diagnostics (S.2.2): s2idle passes, CPU_PM_ENTER in s2idle, CPUs seen (bitmask) */
 static unsigned int gs101_s2idle_zahl, gs101_eintritt_zahl, gs101_eintritt_maske;
 static unsigned int gs101_online_maske, gs101_max_idle;
 module_param(gs101_s2idle_zahl, uint, 0444);
@@ -346,7 +346,7 @@ static void gs101_ausstehend_loeschen(unsigned int upend, unsigned int clear, u3
 		regmap_write(pmu_context->pmuintrgen, clear, reg & maske);
 }
 
-/* CPU_PM_ENTER im s2idle, nach dem C2-Hinweis; IRQs aus, cpupm_lock gehalten */
+/* CPU_PM_ENTER in s2idle, after the C2 hint; IRQs off, cpupm_lock held */
 static void gs101_tief_enter(unsigned int cpu)
 	__must_hold(&pmu_context->cpupm_lock)
 {
@@ -361,7 +361,7 @@ static void gs101_tief_enter(unsigned int cpu)
 	if (hweight_long(c->tief_idle) > gs101_max_idle)
 		gs101_max_idle = hweight_long(c->tief_idle);
 
-	/* CPD: alle Online-Kerne des Clusters ruhen, noch niemand hat gemeldet */
+	/* CPD: all online cores of the cluster are idle, nobody has reported yet */
 	if (cl && c->tief_cpd[cl] < 0 &&
 	    !(online & gs101_cluster_maske(cl) & ~c->tief_idle)) {
 		c->tief_cpd[cl] = cpu;
@@ -369,7 +369,7 @@ static void gs101_tief_enter(unsigned int cpu)
 		gs101_cpd_zahl++;
 	}
 
-	/* SICD: alle Online-Kerne ruhen, Cluster 1/2 aus (gemeldet oder ohne Online-Kerne) */
+	/* SICD: all online cores idle, cluster 1/2 off (reported or without online cores) */
 	for (i = 1; i <= 2; i++)
 		if ((online & gs101_cluster_maske(i)) && c->tief_cpd[i] < 0)
 			cluster_ruhig = false;
@@ -388,10 +388,10 @@ static void gs101_tief_enter(unsigned int cpu)
 }
 
 /*
- * CPU_PM_EXIT, vor dem Löschen des Hinweises; IRQs aus, cpupm_lock gehalten.
- * Der erste aufwachende Kern räumt SICD auf – immer wie Androids
- * earlywkup_sicd (Obermenge von exit_sicd), so bleibt der Abbruch-Merker der
- * EL3-Seite 0xBFFFF000 ungelesen.
+ * CPU_PM_EXIT, before clearing the hint; IRQs off, cpupm_lock held.
+ * The first core to wake up cleans up SICD - always like Android's
+ * earlywkup_sicd (superset of exit_sicd), so the cancel flag of the
+ * EL3 page 0xBFFFF000 stays unread.
  */
 static void gs101_tief_exit(unsigned int cpu)
 	__must_hold(&pmu_context->cpupm_lock)
@@ -410,7 +410,7 @@ static void gs101_tief_exit(unsigned int cpu)
 		gs101_ausstehend_loeschen(GS101_GRP4_INTR_BID_UPEND, GS101_GRP4_INTR_BID_CLEAR, BIT(0));
 		c->tief_sicd = false;
 	}
-	/* Meldung nur durch den meldenden Kern selbst zurücknehmen (kein Doppel-CPD) */
+	/* Only the reporting core itself withdraws its report (no double CPD) */
 	if (cl && c->tief_cpd[cl] == cpu)
 		c->tief_cpd[cl] = -1;
 }
@@ -430,14 +430,14 @@ static void gs101_tief_reset(void)
 }
 
 /*
- * Lokal (Pixel 6): idle-ip wie Androids exynos-cpupm (exynos-cpupm.c, Abschnitt
- * IDLE_IP). Geräte melden sich mit exynos_get_idle_ip_index() an (Anfangszustand
- * beschäftigt) und melden danach beschäftigt/ruhend. Dazu kommt wie bei Android
- * (gs101-cpu.dtsi: idle-ip { extern-idle-ip = "dbg_core"; }) ein externes
- * idle-ip: PMU IDLE_IP(0), beschäftigt, solange es 0 ist. Ist eines
- * beschäftigt, ist SICD gesperrt. Ein festes Feld statt Androids Liste; der
- * Index ist die Position, Abmelden gibt es wie bei Android nicht; ein schon
- * bekannter Name bekommt seinen Eintrag zurück.
+ * Local (Pixel 6): idle-ip like Android's exynos-cpupm (exynos-cpupm.c, section
+ * IDLE_IP). Devices register with exynos_get_idle_ip_index() (initial state
+ * busy) and then report busy/idle. In addition, as on Android
+ * (gs101-cpu.dtsi: idle-ip { extern-idle-ip = "dbg_core"; }), there is an external
+ * idle-ip: PMU IDLE_IP(0), busy while it is 0. If any of them is
+ * busy, SICD is blocked. A fixed array instead of Android's list; the
+ * index is the position, there is no unregistering, as on Android; an already
+ * known name gets its entry back.
  */
 #define GS101_IDLE_IP_MAX	64
 
@@ -465,10 +465,10 @@ static int gs101_idle_ip_anlegen(const char *name, bool extern_ip, unsigned int 
 
 	raw_spin_lock_irqsave(&gs101_idle_ip_lock, flags);
 	/*
-	 * Abweichung von Android: Ein Name, der schon angemeldet ist (erneuter
-	 * Probe nach -EPROBE_DEFER, Modul neu geladen), bekommt seinen alten
-	 * Eintrag zurück, wieder als beschäftigt – sonst bliebe der alte
-	 * Eintrag verwaist und das Feld liefe voll.
+	 * Deviation from Android: a name that is already registered (repeated
+	 * probe after -EPROBE_DEFER, module reloaded) gets its old
+	 * entry back, again as busy - otherwise the old entry
+	 * would be orphaned and the array would fill up.
 	 */
 	for (index = 0; index < gs101_idle_ip_zahl; index++) {
 		if (gs101_idle_ip[index].extern_ip == extern_ip &&
@@ -499,14 +499,14 @@ static int gs101_idle_ip_anlegen(const char *name, bool extern_ip, unsigned int 
 	return index;
 }
 
-/* Android exynos_get_idle_ip_index(): neues idle-ip, Anfangszustand beschäftigt */
+/* Android exynos_get_idle_ip_index(): new idle-ip, initial state busy */
 int exynos_get_idle_ip_index(const char *name)
 {
 	return gs101_idle_ip_anlegen(name, false, 0);
 }
 EXPORT_SYMBOL_GPL(exynos_get_idle_ip_index);
 
-/* Android exynos_update_ip_idle_status(): idle 0 = beschäftigt, 1 = ruhend */
+/* Android exynos_update_ip_idle_status(): idle 0 = busy, 1 = idle */
 void exynos_update_ip_idle_status(int index, int idle)
 {
 	unsigned long flags;
@@ -534,7 +534,7 @@ static bool gs101_idle_ip_ist_beschaeftigt(struct gs101_idle_ip *ip)
 	return !wert;
 }
 
-/* Android ip_busy() mit cpupm_profile_idle_ip(); IRQs aus */
+/* Android ip_busy() with cpupm_profile_idle_ip(); IRQs off */
 static bool gs101_idle_ip_beschaeftigt(void)
 {
 	bool beschaeftigt = false;
@@ -554,10 +554,10 @@ static bool gs101_idle_ip_beschaeftigt(void)
 }
 
 /*
- * Android disable_power_mode()/enable_power_mode() für POWERMODE_TYPE_SYSTEM
- * (der AoC-Treiber sperrt SICD 2 s beim Firmware-Start). Beim Sperren werden
- * wie in __disable_power_mode() die ruhenden Kerne geweckt, damit ein
- * betretener Modus verlassen ist.
+ * Android disable_power_mode()/enable_power_mode() for POWERMODE_TYPE_SYSTEM
+ * (the AoC driver blocks SICD for 2 s during firmware start). When blocking,
+ * the idle cores are woken as in __disable_power_mode(), so that an
+ * entered mode has been left.
  */
 static atomic_t gs101_sicd_sperre = ATOMIC_INIT(0);
 
@@ -575,10 +575,10 @@ void exynos_cpupm_sicd_freigeben(void)
 EXPORT_SYMBOL_GPL(exynos_cpupm_sicd_freigeben);
 
 /*
- * SICD-Notifier wie Androids exynos-cpupm (Abschnitt Notifier): Teilnehmer
- * (UART mit RTS-Steuerung) werden vor dem SICD-Eintritt und nach dem
- * Austritt gerufen, im Leerlaufpfad mit IRQs aus. Lehnt einer den Eintritt
- * ab, bleibt es bei C2/CPD.
+ * SICD notifier like Android's exynos-cpupm (section Notifier): participants
+ * (UART with RTS control) are called before SICD entry and after
+ * exit, in the idle path with IRQs off. If one rejects the entry,
+ * it stays at C2/CPD.
  */
 static DEFINE_RWLOCK(gs101_sicd_notifier_lock);
 static RAW_NOTIFIER_HEAD(gs101_sicd_notifier_kette);
@@ -596,7 +596,7 @@ int exynos_sicd_notifier_register(struct notifier_block *nb)
 }
 EXPORT_SYMBOL_GPL(exynos_sicd_notifier_register);
 
-/* Abmelden wartet über die Schreibsperre, bis kein Leerlaufpfad mehr ruft */
+/* Unregistering waits via the write lock until no idle path is calling anymore */
 int exynos_sicd_notifier_unregister(struct notifier_block *nb)
 {
 	unsigned long flags;
@@ -622,40 +622,40 @@ static int gs101_sicd_notify(int ereignis, int v)
 }
 
 /*
- * Lokal (Pixel 6): CPD im Betrieb wie Androids exynos-cpupm
- * (quellen/soc/gs/drivers/soc/google/exynos-cpupm.c, Modi cpd_cl1/cpd_cl2 aus
- * gs101-cpu.dtsi). Geht ein Kern in C2, prüft er wie entry_allow(), ob sein
- * Cluster stromlos werden darf: jeder Online-Kern des Clusters ruht, der
- * nächste Timer jedes dieser Kerne liegt mindestens die Zielzeit entfernt und
- * kein anderer Kern des Clusters meldet gerade selbst CPD/SICD, während er
- * noch versorgt ist. Dann schreibt er in sein CPU_INFORM den Hinweis CPD
- * statt C2 (cal_cluster_disable); den Rest erledigt die ACPM-Firmware. Der
- * erste aufwachende Kern des Clusters beendet den Modus; sein Hinweis wird in
- * __gs101_cpu_pmu_online() gelöscht (cal_cluster_enable/cal_cpu_enable).
+ * Local (Pixel 6): CPD at runtime like Android's exynos-cpupm
+ * (quellen/soc/gs/drivers/soc/google/exynos-cpupm.c, modes cpd_cl1/cpd_cl2 from
+ * gs101-cpu.dtsi). When a core enters C2, it checks like entry_allow() whether its
+ * cluster may be powered down: every online core of the cluster is idle, the
+ * next timer of each of these cores is at least the target residency away and
+ * no other core of the cluster is itself reporting CPD/SICD while it is
+ * still powered. Then it writes the hint CPD instead of C2 into its CPU_INFORM
+ * (cal_cluster_disable); the ACPM firmware does the rest. The
+ * first core of the cluster to wake up ends the mode; its hint is cleared in
+ * __gs101_cpu_pmu_online() (cal_cluster_enable/cal_cpu_enable).
  *
- * gs101_cpd_betrieb: Bit 1 = Cluster 1 (CPU 4–5), Bit 2 = Cluster 2
- * (CPU 6–7); Cluster 0 nie (bei Android fehlt entry-allowed). Vorgabe 0.
- * gs101_cpd_zaehlen: Trockenlauf – dieselbe Entscheidung, aber ohne Hinweis;
- * Zähler und Zeiten in debugfs gs101-cpupm/time_in_state.
+ * gs101_cpd_betrieb: bit 1 = cluster 1 (CPU 4-5), bit 2 = cluster 2
+ * (CPU 6-7); never cluster 0 (Android lacks entry-allowed). Default 0.
+ * gs101_cpd_zaehlen: dry run - the same decision, but without the hint;
+ * counters and times in debugfs gs101-cpupm/time_in_state.
  *
- * Ist beides aus, bleibt der Leerlaufpfad bis auf einen statischen Zweig wie
- * zuvor. Im Systemschlaf wird nichts entschieden (Android: system_suspended);
- * in der s2idle-Schleife gilt allein gs101_tief (oben).
+ * If both are off, the idle path stays as before except for a static branch.
+ * Nothing is decided during system sleep (Android: system_suspended);
+ * in the s2idle loop only gs101_tief (above) applies.
  *
- * gs101_sicd_zaehlen: Trockenlauf des Systemmodus SICD (Android: Modus „sicd“,
- * alle Kerne, Zielzeit 10 ms) – entry_allow() samt cluster_busy() und
- * ip_busy() und die ACPM-Flush-Prüfung, aber ohne Hinweis und ohne
- * Weckmasken. Schaltet die CPD-Zählung mit ein (cluster_busy() braucht sie).
+ * gs101_sicd_zaehlen: dry run of the system mode SICD (Android: mode "sicd",
+ * all cores, target residency 10 ms) - entry_allow() including cluster_busy() and
+ * ip_busy() and the ACPM flush check, but without the hint and without
+ * wakeup masks. Also enables CPD counting (cluster_busy() needs it).
  *
- * Abweichungen von Android: Der Abbruch-Merker der EL3-Seite wird nicht
- * gelesen, cancel_count bleibt 0 und abgebrochene Eintritte zählen mit ihrer
- * Dauer; der Scheduler-Rückruf set_cluster_enabled_cb hat kein Gegenstück.
+ * Deviations from Android: the cancel flag of the EL3 page is not
+ * read, cancel_count stays 0 and cancelled entries count with their
+ * duration; the scheduler callback set_cluster_enabled_cb has no counterpart.
  */
 #define GS101_CPD_ZIELZEIT_US	10000			/* Android: target-residency */
 #define GS101_CPD_ERLAUBT	(BIT(1) | BIT(2))	/* Android: entry-allowed */
 
 static DEFINE_STATIC_KEY_FALSE(gs101_betrieb_key);
-static DEFINE_MUTEX(gs101_betrieb_mutex);	/* Schalter, Zählung, statischer Zweig */
+static DEFINE_MUTEX(gs101_betrieb_mutex);	/* switch, counting, static branch */
 static bool gs101_betrieb_bereit;
 static unsigned int gs101_cpd_betrieb;
 static bool gs101_cpd_zaehlen;
@@ -663,12 +663,12 @@ static bool gs101_sicd_zaehlen;
 static bool gs101_sicd_betrieb;
 
 /*
- * Schritt 4 des Plans: Abbruch-Merker der EL3-Seite wie Androids nscode_base
- * (exynos-cpupm.c: ioremap(0xBFFFF000), Kernzustand +0x2C + 4 * cpu, Bit 5 =
- * CANCEL_FLAG). Wie Android im PMU-Probe abgebildet (gs101_betrieb_init, ab
- * r272), nur wenn die Seite nicht im Linux-RAM liegt. Ohne Merker gilt jeder
- * Austritt als Abbruch und läuft über earlywkup_sicd (Obermenge von exit_sicd,
- * wie im s2idle).
+ * Step 4 of the plan: cancel flag of the EL3 page like Android's nscode_base
+ * (exynos-cpupm.c: ioremap(0xBFFFF000), core state +0x2C + 4 * cpu, bit 5 =
+ * CANCEL_FLAG). Mapped in the PMU probe like Android (gs101_betrieb_init, from
+ * r272), only if the page is not in Linux RAM. Without the flag every
+ * exit counts as a cancel and goes through earlywkup_sicd (superset of exit_sicd,
+ * as in s2idle).
  */
 #define GS101_NSCODE_BASE		0xBFFFF000
 #define GS101_NSCODE_CPU_STATE(cpu)	(0x2C + 4 * (cpu))
@@ -679,7 +679,7 @@ module_param(gs101_cpd_zielzeit_us, uint, 0644);
 MODULE_PARM_DESC(gs101_cpd_zielzeit_us,
 		 "gs101 CPD im Betrieb: Zielzeit in µs (Android: target-residency, 10000)");
 
-/* Android pmucal_is_lastcore_detecting(): Hinweis CPD/SICD und Kern noch versorgt */
+/* Android pmucal_is_lastcore_detecting(): hint CPD/SICD and core still powered */
 static bool gs101_letzter_kern_meldet(unsigned int cpu)
 {
 	static const unsigned int basis[] = {
@@ -710,7 +710,7 @@ static void gs101_betrieb_modus_ende(struct gs101_cpd_modus *m)
 		m->kurz++;
 }
 
-/* Android cpus_busy(): ein Kern aus kerne ruht nicht bzw. sein Timer ist zu nah */
+/* Android cpus_busy(): a core from kerne is not idle or its timer is too close */
 static bool gs101_kerne_wach(unsigned long kerne, struct gs101_cpd_modus *m)
 	__must_hold(&pmu_context->cpupm_lock)
 {
@@ -755,8 +755,8 @@ static void gs101_betrieb_modus_beginn(struct gs101_cpd_modus *m)
 	__must_hold(&pmu_context->cpupm_lock)
 {
 	/*
-	 * Schon betreten heißt: ein Kern kam per Hotplug dazu, ohne dass einer
-	 * aufgewacht ist. Android zählt dann neu; hier vorher die Dauer buchen.
+	 * Already entered means: a core was added via hotplug without any
+	 * core having woken up. Android then counts anew; here book the duration first.
 	 */
 	if (m->ruht)
 		gs101_betrieb_modus_ende(m);
@@ -796,10 +796,10 @@ static void gs101_betrieb_cluster(unsigned int cpu)
 }
 
 /*
- * Systemmodus SICD als Trockenlauf: entry_allow() für „sicd“ (siblings und
- * entry-allowed = alle Kerne, Zielzeit wie die Cluster) und
- * enter_power_mode() bis vor cal_pm_enter(SYS_SICD). Kein Hinweis, keine
- * Weckmasken; der SICD-Notifier hat im Port noch keine Teilnehmer.
+ * System mode SICD as dry run: entry_allow() for "sicd" (siblings and
+ * entry-allowed = all cores, target residency as for the clusters) and
+ * enter_power_mode() up to just before cal_pm_enter(SYS_SICD). No hint, no
+ * wakeup masks; the SICD notifier has no participants in the port yet.
  */
 static void gs101_betrieb_system(unsigned int cpu)
 	__must_hold(&pmu_context->cpupm_lock)
@@ -818,14 +818,14 @@ static void gs101_betrieb_system(unsigned int cpu)
 		return;
 	if (gs101_anderer_meldet(cpu, kerne, m))
 		return;
-	/* system_busy(): cluster_busy() – jeder Cluster-Modus außer dem des Boot-Kerns betreten */
+	/* system_busy(): cluster_busy() - every cluster mode except the boot core's entered */
 	for (cl = 1; cl < ARRAY_SIZE(c->betr); cl++) {
 		if ((kerne & gs101_cluster_maske(cl)) && !c->betr[cl].ruht) {
 			m->cluster++;
 			return;
 		}
 	}
-	/* ... und ip_busy() */
+	/* ... and ip_busy() */
 	if (gs101_idle_ip_beschaeftigt()) {
 		m->ip++;
 		return;
@@ -838,9 +838,9 @@ static void gs101_betrieb_system(unsigned int cpu)
 		return;
 	}
 	/*
-	 * exynos_sicd_notify(SICD_ENTER) (Teilnehmer: BT-UART mit RTS-Steuerung),
-	 * dann cal_pm_enter(SYS_SICD): Hinweis 3 im eigenen CPU_INFORM (save_sicd
-	 * und enter_sicd sind leer); danach set_wakeup_mask() samt EINT-Masken.
+	 * exynos_sicd_notify(SICD_ENTER) (participant: BT UART with RTS control),
+	 * then cal_pm_enter(SYS_SICD): hint 3 in the own CPU_INFORM (save_sicd
+	 * and enter_sicd are empty); then set_wakeup_mask() including EINT masks.
 	 */
 	if (c->betr_sys_echt) {
 		unsigned int i;
@@ -864,10 +864,10 @@ static void gs101_betrieb_system(unsigned int cpu)
 }
 
 /*
- * exit_power_mode(SYSTEM) für den ersten aufwachenden Kern: mit Abbruch-Merker
- * cal_pm_earlywakeup(SYS_SICD) = earlywkup_sicd, sonst cal_pm_exit(SYS_SICD) =
- * exit_sicd (flexpmu_cal_system_gs101.h); danach exynos_sicd_notify(SICD_EXIT).
- * Den CPU_INFORM des Kerns löscht __gs101_cpu_pmu_online() gleich danach.
+ * exit_power_mode(SYSTEM) for the first core to wake up: with cancel flag
+ * cal_pm_earlywakeup(SYS_SICD) = earlywkup_sicd, else cal_pm_exit(SYS_SICD) =
+ * exit_sicd (flexpmu_cal_system_gs101.h); then exynos_sicd_notify(SICD_EXIT).
+ * __gs101_cpu_pmu_online() clears the core's CPU_INFORM right afterwards.
  */
 static void gs101_sicd_verlassen(unsigned int cpu)
 	__must_hold(&pmu_context->cpupm_lock)
@@ -894,9 +894,9 @@ static void gs101_sicd_verlassen(unsigned int cpu)
 }
 
 /*
- * debugfs gs101-cpupm/sicd_notify (Schritt 7, Abnahme ohne SICD): „1“ ruft
- * die Teilnehmer wie vor einem SICD-Eintritt, „0“ wie nach dem Austritt –
- * mit IRQs aus wie im Leerlaufpfad.
+ * debugfs gs101-cpupm/sicd_notify (step 7, acceptance test without SICD): "1" calls
+ * the participants as before a SICD entry, "0" as after the exit -
+ * with IRQs off as in the idle path.
  */
 static ssize_t gs101_sicd_notify_write(struct file *f, const char __user *buf,
 				       size_t len, loff_t *pos)
@@ -909,7 +909,7 @@ static ssize_t gs101_sicd_notify_write(struct file *f, const char __user *buf,
 	if (ret)
 		return ret;
 
-	/* wie im Leerlaufpfad: IRQs aus, cpupm_lock gehalten (kein Wettlauf mit SICD) */
+	/* as in the idle path: IRQs off, cpupm_lock held (no race with SICD) */
 	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
 	ret = gs101_sicd_notify(an ? EXYNOS_SICD_ENTER : EXYNOS_SICD_EXIT, 0);
 	raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
@@ -923,9 +923,9 @@ static const struct file_operations gs101_sicd_notify_fops = {
 };
 
 /*
- * CPU_PM_ENTER außerhalb des Systemschlafs, nach dem C2-Hinweis; IRQs aus,
- * cpupm_lock gehalten. Entspricht exynos_cpupm_enter() ab set_state_idle():
- * erst der Cluster-, dann der Systemmodus.
+ * CPU_PM_ENTER outside system sleep, after the C2 hint; IRQs off,
+ * cpupm_lock held. Corresponds to exynos_cpupm_enter() from set_state_idle():
+ * first the cluster mode, then the system mode.
  */
 static void gs101_betrieb_enter(unsigned int cpu)
 	__must_hold(&pmu_context->cpupm_lock)
@@ -933,14 +933,14 @@ static void gs101_betrieb_enter(unsigned int cpu)
 	struct exynos_pmu_context *c = pmu_context;
 	struct cpuidle_device *dev = cpuidle_get_device();
 
-	/* Der statische Zweig kann dem Abschalten kurz nachlaufen */
+	/* The static branch may briefly lag behind switching off */
 	if (!c->betr_aktiv)
 		return;
 
 	/*
-	 * Android kopiert dev->next_hrtimer im Vendor-Hook beim Leerlaufeintritt;
-	 * cpuidle_enter() setzt das Feld vor dem Eintritt und danach auf 0. Ohne
-	 * cpuidle-Gerät gilt 0 = Timer sofort fällig = kein CPD.
+	 * Android copies dev->next_hrtimer in the vendor hook at idle entry;
+	 * cpuidle_enter() sets the field before entry and to 0 afterwards. Without
+	 * a cpuidle device, 0 = timer due immediately = no CPD.
 	 */
 	c->betr_timer[cpu] = dev ? READ_ONCE(dev->next_hrtimer) : 0;
 	__set_bit(cpu, &c->betr_idle);
@@ -951,8 +951,8 @@ static void gs101_betrieb_enter(unsigned int cpu)
 }
 
 /*
- * CPU_PM_EXIT, vor dem Löschen des Hinweises; IRQs aus, cpupm_lock gehalten.
- * Entspricht exynos_cpupm_exit(): der erste aufwachende Kern beendet den Modus.
+ * CPU_PM_EXIT, before clearing the hint; IRQs off, cpupm_lock held.
+ * Corresponds to exynos_cpupm_exit(): the first core to wake up ends the mode.
  */
 static void gs101_betrieb_exit(unsigned int cpu)
 	__must_hold(&pmu_context->cpupm_lock)
@@ -975,11 +975,11 @@ static void gs101_betrieb_nichts(void *unbenutzt)
 }
 
 /*
- * Schalter und Zählung übernehmen. Die Buchführung beginnt bei jedem
- * Einschalten leer: Kerne, die gerade ruhen, gelten bis zu ihrem nächsten
- * C2-Eintritt als wach. Danach wie Androids __disable_power_mode() und
- * __enable_power_mode() die Kerne der Cluster 1/2 wecken, damit ein
- * betretener Modus verlassen ist, wenn der Aufruf zurückkehrt.
+ * Apply switch and counting. Accounting starts empty on every
+ * enable: cores that are currently idle count as awake until their next
+ * C2 entry. Then, like Android's __disable_power_mode() and
+ * __enable_power_mode(), wake the cores of clusters 1/2 so that an
+ * entered mode has been left when the call returns.
  */
 static void gs101_betrieb_anwenden(void)
 {
@@ -1003,7 +1003,7 @@ static void gs101_betrieb_anwenden(void)
 
 			memset(c->betr, 0, sizeof(c->betr));
 			memset(&c->betr_sys, 0, sizeof(c->betr_sys));
-			/* idle-ip-Zähler mit neu beginnen (Android: profile start) */
+			/* restart the idle-ip counters as well (Android: profile start) */
 			raw_spin_lock(&gs101_idle_ip_lock);
 			gs101_idle_ip_pruefungen = 0;
 			for (i = 0; i < gs101_idle_ip_zahl; i++)
@@ -1017,7 +1017,7 @@ static void gs101_betrieb_anwenden(void)
 			c->betr_stop_ns = ktime_get_mono_fast_ns();
 		}
 	}
-	/* ein laufender Kern hat einen betretenen Systemmodus schon verlassen (Austritt) */
+	/* a running core has already left an entered system mode (exit) */
 	WARN_ON_ONCE(c->betr_sys_hinweis);
 	if (c->betr_sys.ruht && !sys)
 		gs101_betrieb_modus_ende(&c->betr_sys);
@@ -1049,7 +1049,7 @@ static int gs101_cpd_betrieb_set(const char *val, const struct kernel_param *kp)
 		return -EINVAL;
 
 	mutex_lock(&gs101_betrieb_mutex);
-	/* SICD im Betrieb setzt wie bei Android voraus, dass beide Cluster wirklich aus sind */
+	/* SICD at runtime requires, as on Android, that both clusters are really off */
 	if (gs101_sicd_betrieb && maske != GS101_CPD_ERLAUBT) {
 		mutex_unlock(&gs101_betrieb_mutex);
 		return -EBUSY;
@@ -1120,8 +1120,8 @@ MODULE_PARM_DESC(gs101_sicd_zaehlen,
 		 "gs101 SICD im Betrieb: Trockenlauf wie Android (idle-ip, ACPM-Flush), nur zählen");
 
 /*
- * Schritt 9: SICD im Betrieb wirklich betreten (Hinweis, Weckmasken, Austritt
- * wie Android). Nur mit gs101_cpd_betrieb = 6 (beide Cluster), Vorgabe aus.
+ * Step 9: really enter SICD at runtime (hint, wakeup masks, exit
+ * as on Android). Only with gs101_cpd_betrieb = 6 (both clusters), default off.
  */
 static int gs101_sicd_betrieb_set(const char *val, const struct kernel_param *kp)
 {
@@ -1153,9 +1153,9 @@ MODULE_PARM_DESC(gs101_sicd_betrieb,
 		 "gs101 SICD im Betrieb wirklich betreten wie Android (nur mit gs101_cpd_betrieb=6)");
 
 /*
- * Seite des Abbruch-Merkers abbilden wie Androids exynos_cpupm_probe
- * (ioremap(NSCODE_BASE, SZ_4K)). Seit r272 im PMU-Probe (gs101_betrieb_init);
- * am Gerät belegt lesbar (r271: alle Kernzustände 0x0). Unter
+ * Map the page of the cancel flag like Android's exynos_cpupm_probe
+ * (ioremap(NSCODE_BASE, SZ_4K)). Since r272 in the PMU probe (gs101_betrieb_init);
+ * shown to be readable on the device (r271: all core states 0x0). Under
  * gs101_betrieb_mutex.
  */
 static int gs101_nscode_abbilden(bool melden)
@@ -1187,7 +1187,7 @@ static int gs101_nscode_abbilden(bool melden)
 	return ret;
 }
 
-/* Schreiben 1: abbilden (falls noch nicht) und die Kernzustände melden */
+/* write 1: map (if not yet done) and report the core states */
 static int gs101_nscode_probe_set(const char *val, const struct kernel_param *kp)
 {
 	bool an;
@@ -1305,9 +1305,9 @@ static void gs101_betrieb_init(void)
 		debugfs_create_file("sicd_notify", 0200, d, NULL, &gs101_sicd_notify_fops);
 	}
 
-	/* Schalter von der Kernel-Zeile übernehmen */
+	/* take over the switches from the kernel command line */
 	mutex_lock(&gs101_betrieb_mutex);
-	/* Abbruch-Merker wie Android im Probe abbilden (vor dem ersten SICD) */
+	/* map the cancel flag in the probe like Android (before the first SICD) */
 	if (gs101_nscode_abbilden(false))
 		pr_warn("exynos-pmu: Abbruch-Merker nicht abgebildet – SICD-Austritt immer über earlywkup_sicd\n");
 	gs101_betrieb_bereit = true;
@@ -1374,7 +1374,7 @@ static int gs101_cpuhp_pmu_online(unsigned int cpu)
 	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
 
 	__gs101_cpu_pmu_online(cpu);
-	/* Lokal (S.2.3): Hinweis des Kerns selbst löschen (Android: cal_cluster_enable/cal_cpu_enable) */
+	/* Local (S.2.3): clear the core's own hint (Android: cal_cluster_enable/cal_cpu_enable) */
 	regmap_write(pmu_context->pmureg, GS101_CPU_INFORM(cpu), CPU_INFORM_CLEAR);
 	/*
 	 * Mark this CPU as having finished the hotplug.
@@ -1438,19 +1438,19 @@ static int gs101_cpu_pmu_offline(void)
 		gs101_eintritt_maske |= BIT(cpu);
 	}
 	/*
-	 * CPD/SICD nur in der s2idle-Schleife selbst (s2idle_state == ENTER).
-	 * in_s2idle steht von unserem suspend_noirq bis zu unserem
-	 * resume_noirq; davor und danach laufen die noirq-Rückrufe anderer
-	 * Geräte. Ruhten dabei kurz alle Kerne, ging die Firmware noch einmal
-	 * in SICD, nachdem z. B. USI schon wieder eingerichtet war. Android
-	 * sperrt SICD dort über idle-ip (exynos-cpupm).
+	 * CPD/SICD only in the s2idle loop itself (s2idle_state == ENTER).
+	 * in_s2idle is set from our suspend_noirq until our
+	 * resume_noirq; before and after that, the noirq callbacks of other
+	 * devices run. If all cores were briefly idle then, the firmware entered
+	 * SICD once more after e.g. USI had already been set up again. Android
+	 * blocks SICD there via idle-ip (exynos-cpupm).
 	 */
 	if (pmu_context->in_s2idle && gs101_tief && idle_should_enter_s2idle())
 		gs101_tief_enter(cpu);
 	/*
-	 * CPD im Betrieb bzw. Trockenlauf wie Androids exynos-cpupm. Nicht von
-	 * unserem suspend_noirq bis zu unserem resume_noirq (Android:
-	 * system_suspended); dort gilt allein der Weg oben.
+	 * CPD at runtime or dry run like Android's exynos-cpupm. Not from
+	 * our suspend_noirq until our resume_noirq (Android:
+	 * system_suspended); there only the path above applies.
 	 */
 	if (static_branch_unlikely(&gs101_betrieb_key) && !pmu_context->in_s2idle)
 		gs101_betrieb_enter(cpu);
@@ -1472,10 +1472,10 @@ static int gs101_cpuhp_pmu_offline(unsigned int cpu)
 	set_bit(cpu, pmu_context->in_cpuhp);
 	__gs101_cpu_pmu_offline(cpu);
 	/*
-	 * Lokal (Pixel 6, S.2.3): wie Androids cpuhp_cpupm_offline() →
-	 * cal_cluster_disable(): Geht der letzte Kern eines Clusters aus, meldet
-	 * er der Firmware „Cluster aus“ (CPD) statt nur C2. Ohne das wartet der
-	 * SLEEP-Ablauf der Firmware beim Suspend-to-RAM auf die Cluster.
+	 * Local (Pixel 6, S.2.3): like Android's cpuhp_cpupm_offline() ->
+	 * cal_cluster_disable(): when the last core of a cluster goes offline, it
+	 * reports "cluster off" (CPD) to the firmware instead of just C2. Without this,
+	 * the firmware's SLEEP sequence waits for the clusters during suspend-to-RAM.
 	 */
 	if (hweight_long(cpumask_bits(cpu_online_mask)[0] &
 			 gs101_cluster_maske(gs101_cluster(cpu))) == 1)
@@ -1498,12 +1498,12 @@ static int gs101_cpu_pm_notify_callback(struct notifier_block *self,
 
 	case CPU_PM_ENTER_FAILED:
 		/*
-		 * Lokal (Pixel 6): Ein späterer Notifier hat den Eintritt
-		 * abgelehnt, der Kern bleibt wach. Mit CPD im Betrieb bzw.
-		 * Trockenlauf darf er nicht als ruhend gebucht bleiben (ein
-		 * Geschwisterkern meldete sonst CPD neben einem laufenden
-		 * Kern) – dann Buchführung und Hinweis wie beim Aufwachen
-		 * zurücknehmen. Ohne den Schalter bleibt es beim alten Stand.
+		 * Local (Pixel 6): a later notifier has rejected the
+		 * entry, the core stays awake. With CPD at runtime or
+		 * dry run it must not remain booked as idle (a
+		 * sibling core would otherwise report CPD next to a running
+		 * core) - so withdraw accounting and hint as on wakeup.
+		 * Without the switch the old behaviour remains.
 		 */
 		if (static_branch_unlikely(&gs101_betrieb_key))
 			return gs101_cpu_pmu_online();
@@ -1740,11 +1740,11 @@ static int exynos_pmu_probe(struct platform_device *pdev)
 static int exynos_cpupm_suspend_noirq(struct device *dev)
 {
 	/*
-	 * Pixel 6 (S.1): Bei s2idle schlafen die CPUs per cpuidle in C2 und
-	 * brauchen dafür weiter CPU_INFORM und die Weck-Freigabe im
-	 * PMU-Interrupt-Generator – sonst weckt kein Interrupt die CPU mehr
-	 * (zufälliger Hänger, ~1 von 5 Schläfen). Nur Plattform-Suspend
-	 * (deep, CPUs per Hotplug aus) übergibt an ACPM.
+	 * Pixel 6 (S.1): during s2idle the CPUs sleep in C2 via cpuidle and
+	 * still need CPU_INFORM and the wakeup enable in the
+	 * PMU interrupt generator - otherwise no interrupt wakes the CPU anymore
+	 * (random hang, ~1 in 5 sleeps). Only platform suspend
+	 * (deep, CPUs offlined via hotplug) hands over to ACPM.
 	 */
 	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
 		raw_spin_lock(&pmu_context->cpupm_lock);

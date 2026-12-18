@@ -352,12 +352,12 @@ static struct platform_driver exynos_usi_driver = {
 module_platform_driver(exynos_usi_driver);
 
 /**
- * exynos_usi_reconfigure - USI-Block eines Protokollgeräts neu einrichten
- * @dev: USI-Gerät (Elter des SPI-/I2C-/UART-Knotens)
+ * exynos_usi_reconfigure - set up the USI block of a protocol device again
+ * @dev: USI device (parent of the SPI/I2C/UART node)
  *
- * Androids Protokolltreiber setzen SW_CONF und lösen den USI-Reset bei jedem
- * Runtime-Resume (spi-s3c64xx: exynos_usi_init), nicht nur nach dem
- * Systemschlaf. Rückgabe -ENODEV, wenn @dev kein gebundenes USI-Gerät ist.
+ * Android's protocol drivers set SW_CONF and trigger the USI reset on every
+ * runtime resume (spi-s3c64xx: exynos_usi_init), not only after
+ * system sleep. Returns -ENODEV if @dev is not a bound USI device.
  */
 int exynos_usi_reconfigure(struct device *dev)
 {

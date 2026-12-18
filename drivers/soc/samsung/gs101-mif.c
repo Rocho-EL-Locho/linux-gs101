@@ -1,36 +1,36 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * gs101: Speichertakt (MIF) nach Bedarf – lokal für das Pixel 6, nicht für
+ * gs101: memory clock (MIF) on demand - local for the Pixel 6, not for
  * upstream.
  *
- * Der Bootloader lässt den DRAM-Takt auf der kleinsten Stufe (421 MHz). Unter
- * Android hebt ihn ein devfreq-Regler nach der gemessenen Buslast an (bis
- * 3172 MHz); in Mainline fordert niemand mehr an, speicherlastige Arbeit läuft
- * dann 4- bis 5-mal langsamer. Dieser Baustein führt die Anforderungen
- * zusammen (größte gewinnt) und setzt den Takt über die ACPM-Firmware
+ * The bootloader leaves the DRAM clock at the lowest level (421 MHz). On
+ * Android a devfreq governor raises it according to the measured bus load (up to
+ * 3172 MHz); in mainline nobody requests anything anymore, memory-bound work then
+ * runs 4 to 5 times slower. This module combines the requests
+ * (the largest wins) and sets the clock via the ACPM firmware
  * (clk-acpm, GS101_CLK_ACPM_DVFS_MIF):
  *
- *  - GPU: panfrost_devfreq meldet den zur GPU-Stufe passenden Takt,
- *  - CPU: Abtastung der Auslastung. Ist ein Kern in einem Abtastfenster stark
- *    ausgelastet, wird sofort angehoben; abgesenkt wird erst, wenn mehrere
- *    Fenster hintereinander weniger verlangen. Angestoßen wird die Abtastung
- *    von einem Frequenzanstieg eines CPU-Clusters (cpufreq-Übergang) – ein
- *    aufschiebbarer Zeitgeber taugt dafür nicht, er feuert auf einem
- *    schlafenden Kern nicht, während ein anderer rechnet. Im Leerlauf läuft
- *    nur ein langsamer Rückfall-Zeitgeber.
+ *  - GPU: panfrost_devfreq reports the clock matching the GPU level,
+ *  - CPU: sampling of the load. If a core is heavily loaded in a sampling
+ *    window, the clock is raised immediately; it is lowered only when several
+ *    consecutive windows request less. Sampling is triggered
+ *    by a frequency increase of a CPU cluster (cpufreq transition) - a
+ *    deferrable timer is no good for this, it does not fire on a
+ *    sleeping core while another one is computing. When idle only
+ *    a slow fallback timer runs.
  *
- * Der Bustakt INT wird wie unter Android mitgeführt (Tabelle mif_int_map aus
- * Androids gs101.dtsi, devfreq_mif): Ein hoher Speichertakt bei INT auf der
- * Bootloader-Stufe 200 MHz setzt das Gerät beim Kamerastart hart zurück
- * (r189, 2026-11-12). Beim Anheben kommt INT zuerst, beim Absenken MIF zuerst.
- * Unter 200 MHz geht INT hier nicht (Androids Leerlaufstufe 100 MHz ist bei uns
- * ungeprüft).
+ * The bus clock INT is carried along as on Android (table mif_int_map from
+ * Android's gs101.dtsi, devfreq_mif): a high memory clock with INT at the
+ * bootloader level of 200 MHz hard-resets the device at camera start
+ * (r189, 2026-11-12). When raising, INT goes first, when lowering, MIF first.
+ * INT does not go below 200 MHz here (Android's idle level of 100 MHz is
+ * untested here).
  *
- * Vor dem Schlaf (Suspend) gilt die kleinste Stufe wie unter Android.
+ * Before sleep (suspend) the lowest level applies as on Android.
  *
- * Schalter (/sys/module/gs101_mif/parameters): cpu (0 = CPU-Kopplung aus),
- * hoch/mittel/niedrig (Schwellen in Prozent), halten (Fenster bis zum
- * Absenken); nur lesen: stand, zahl_*.
+ * Switches (/sys/module/gs101_mif/parameters): cpu (0 = CPU coupling off),
+ * hoch/mittel/niedrig (thresholds in percent), halten (windows until
+ * lowering); read only: stand, zahl_*.
  */
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
@@ -56,8 +56,8 @@
 #define MIF_MAX_KHZ	3172000
 #define INT_BASIS_KHZ	200000		/* Bootloader-Stufe, darunter nicht */
 #define FENSTER_AKTIV_MS	40
-#define FENSTER_ERST_MS		20	/* erstes Fenster nach einem Anstoß */
-#define FENSTER_RUHE_MS		250	/* Rückfall ohne Anstoß */
+#define FENSTER_ERST_MS		20	/* first window after a trigger */
+#define FENSTER_RUHE_MS		250	/* fallback without trigger */
 #define VERSUCHE_TAKT		60	/* auf clk-acpm warten, je 1 s */
 
 static bool cpu = true;
@@ -93,23 +93,23 @@ static bool mif_schlaf;					/* unter mif_lock */
 static struct work_struct mif_setz_work;
 static struct delayed_work mif_aktiv_work, mif_takt_work;
 /*
- * Ruhefenster (CPU-Anforderung 0, Speichertakt auf der Mindeststufe) mit
- * aufschiebbarem Zeitgeber: weckt keinen ruhenden Kern, läuft beim nächsten
- * ohnehin fälligen Aufwachen. Wie Androids memlat (CONFIG_TICK_DRIVEN_LATGOV,
- * tastet nur im Scheduler-Tick laufender Kerne ab); steigende Last meldet der
- * cpufreq-Benachrichtiger sofort. Solange angehoben ist, bleibt der normale
- * Zeitgeber, damit der Takt auch im Leerlauf zurückfällt.
+ * Idle window (CPU request 0, memory clock at the minimum level) with a
+ * deferrable timer: wakes no idle core, runs at the next wakeup that is
+ * due anyway. Like Android's memlat (CONFIG_TICK_DRIVEN_LATGOV,
+ * samples only in the scheduler tick of running cores); rising load is reported
+ * immediately by the cpufreq notifier. While raised, the normal
+ * timer stays so that the clock also falls back when idle.
  */
 static struct delayed_work mif_ruhe_work;
 static unsigned int mif_tiefer, mif_versuche;
-static bool mif_frisch;	/* Anstoß: erst die Zähler neu setzen, dann messen */
+static bool mif_frisch;	/* trigger: first reset the counters, then measure */
 
 struct mif_cpu {
 	u64 wall, idle;
 };
 static DEFINE_PER_CPU(struct mif_cpu, mif_cpu);
 
-/* wie Androids mif_to_int_freq(): die kleinste Tabellenstufe ab dem Speichertakt */
+/* like Android's mif_to_int_freq(): the lowest table level from the memory clock on */
 static unsigned long mif_int_zu(unsigned long mif)
 {
 	unsigned int i;
@@ -134,7 +134,7 @@ static void mif_setzen(struct work_struct *work)
 			ziel = max(ziel, mif_anf[i]);
 	spin_unlock_irqrestore(&mif_lock, flags);
 
-	/* ohne INT-Takt nur so hoch, wie die Bootloader-Stufe von INT trägt */
+	/* without the INT clock only as high as the bootloader level of INT supports */
 	if (!int_clk)
 		ziel = min_t(unsigned long, ziel, MIF_STUFE1_KHZ);
 	if (ziel == mif_ist)
@@ -177,7 +177,7 @@ void gs101_mif_anfordern(enum gs101_mif_quelle quelle, unsigned long khz)
 }
 EXPORT_SYMBOL_GPL(gs101_mif_anfordern);
 
-/* höchste Auslastung eines Kerns seit der letzten Abtastung, in Prozent */
+/* highest load of a core since the last sample, in percent */
 static unsigned int mif_auslastung(void)
 {
 	unsigned int cpunr, last = 0;
@@ -201,7 +201,7 @@ static unsigned int mif_auslastung(void)
 	return last;
 }
 
-/* genau eine Abtastkette: ruhe = aufschiebbar, sonst der normale Zeitgeber */
+/* exactly one sampling chain: idle = deferrable, otherwise the normal timer */
 static void mif_naechste(unsigned int ms, bool ruhe)
 {
 	if (ruhe) {
@@ -226,7 +226,7 @@ static void mif_abtasten(struct work_struct *work)
 
 	last = mif_auslastung();
 	if (READ_ONCE(mif_frisch)) {
-		/* nach einem Anstoß: Zähler stehen jetzt neu, kurz messen */
+		/* after a trigger: counters are fresh now, measure briefly */
 		WRITE_ONCE(mif_frisch, false);
 		mif_naechste(FENSTER_ERST_MS, false);
 		return;
@@ -257,11 +257,11 @@ static void mif_abtasten(struct work_struct *work)
 		ziel = jetzt;
 	}
 
-	/* solange angehoben ist, dicht weiter abtasten; sonst nur der Rückfall */
+	/* while raised, keep sampling densely; otherwise only the fallback */
 	mif_naechste(ziel ? FENSTER_AKTIV_MS : FENSTER_RUHE_MS, !ziel);
 }
 
-/* Ein CPU-Cluster wird schneller: Last kommt auf, sofort neu messen */
+/* A CPU cluster gets faster: load is coming, measure again immediately */
 static int mif_cpufreq(struct notifier_block *nb, unsigned long was, void *daten)
 {
 	struct cpufreq_freqs *f = daten;
@@ -333,7 +333,7 @@ static int mif_stand_get(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops mif_stand_ops = { .get = mif_stand_get };
 module_param_cb(stand, &mif_stand_ops, NULL, 0444);
 
-/* clk-acpm kommt als Modul oder spät: Takt holen, bis er da ist */
+/* clk-acpm comes as a module or late: get the clock until it is there */
 static void mif_takt_holen(struct work_struct *work)
 {
 	struct device_node *np = of_find_node_by_path("/firmware/power-management");
@@ -393,7 +393,7 @@ static void __exit gs101_mif_exit(void)
 		unregister_pm_notifier(&mif_pm_nb);
 	}
 	spin_lock_irqsave(&mif_lock, flags);
-	mif_schlaf = true;	/* zurück auf die kleinste Stufe, kein neuer Anstoß */
+	mif_schlaf = true;	/* back to the lowest level, no new trigger */
 	spin_unlock_irqrestore(&mif_lock, flags);
 	cancel_delayed_work_sync(&mif_aktiv_work);
 	cancel_delayed_work_sync(&mif_ruhe_work);

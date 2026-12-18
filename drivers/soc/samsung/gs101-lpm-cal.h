@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Androids pmucal_lpm_init (cal-if/gs101/flexpmu_cal_system_gs101.h), nur die
- * Einträge in immer eingeschalteten Blöcken – übernommen aus
- * tools/mifinit/lpm-cal.h (dort mit Gruppen für die Diagnose).
- * Basis, Offset, Maske, Wert, Bedingung (Register, Maske, Wert).
+ * Android's pmucal_lpm_init (cal-if/gs101/flexpmu_cal_system_gs101.h), only the
+ * entries in always-on blocks - taken from
+ * tools/mifinit/lpm-cal.h (there with groups for diagnostics).
+ * Base, offset, mask, value, condition (register, mask, value).
  */
 static const struct gs101_lpm_op {
 	u32 base, off, mask, val, cbase, coff, cmask, cval;

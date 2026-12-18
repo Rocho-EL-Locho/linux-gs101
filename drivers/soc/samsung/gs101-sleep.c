@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * gs101: Suspend-to-RAM („deep“, Androids SYS_SLEEP) – lokal für das Pixel 6
- * (Phase S.2.3), nicht für upstream.
+ * gs101: suspend-to-RAM ("deep", Android's SYS_SLEEP) - local for the Pixel 6
+ * (phase S.2.3), not for upstream.
  *
- * Wie Android (exynos-pm.c, pmucal_system.c): Der Kernel schaltet den SoC nicht
- * selbst ab. Er stellt im syscore-Suspend die Weckquellen ein, setzt den
- * Modus-Hinweis CPU_INFORM = SLEEP, sichert die Takt-/Steuerregister der
- * Tabelle save_sleep und führt enter_sleep aus; danach ruft der generische
- * Suspend-Code PSCI SYSTEM_SUSPEND, den Rest erledigt die Firmware (ACPM).
- * Beim Aufwachen exit_sleep und die gesicherten Register zurück. Die Tabellen
- * stammen aus Androids flexpmu_cal_system_gs101.h (gs101-sleep-cal.h, erzeugt
- * mit scripts/gen-gs101-sleep-cal.py).
+ * As on Android (exynos-pm.c, pmucal_system.c): the kernel does not power down
+ * the SoC itself. In syscore suspend it configures the wakeup sources, sets the
+ * mode hint CPU_INFORM = SLEEP, saves the clock/control registers of the
+ * table save_sleep and executes enter_sleep; then the generic
+ * suspend code calls PSCI SYSTEM_SUSPEND, the firmware (ACPM) does the rest.
+ * On wakeup exit_sleep runs and the saved registers are restored. The tables
+ * come from Android's flexpmu_cal_system_gs101.h (gs101-sleep-cal.h, generated
+ * with scripts/gen-gs101-sleep-cal.py).
  *
- * Vorzeitiges Aufwachen wie Android (exynos_pm_syscore_resume): Hat sich der
- * ACPM-Zähler „apsocdn“ im Puffer FLEXPMU_DBG über den Schlaf nicht erhöht,
- * war der SoC nie aus – dann earlywkup_sleep statt exit_sleep.
+ * Early wakeup as on Android (exynos_pm_syscore_resume): if the
+ * ACPM counter "apsocdn" in the FLEXPMU_DBG buffer did not increase across sleep,
+ * the SoC was never off - then earlywkup_sleep instead of exit_sleep.
  */
 #include <linux/bitmap.h>
 #include <linux/delay.h>
@@ -60,13 +60,13 @@ struct gs101_slp_op {
 #define GS101_SLP_WARTEN_US	5000
 
 /*
- * 0 (Vorgabe): „deep“ wird abgelehnt (Suspend scheitert sauber mit -EPERM),
- * s2idle ist nicht betroffen. 1: Androids SYS_SLEEP-Vorbereitung ausführen.
+ * 0 (default): "deep" is rejected (suspend fails cleanly with -EPERM),
+ * s2idle is not affected. 1: run Android's SYS_SLEEP preparation.
  */
 static bool gs101_deep;
 module_param(gs101_deep, bool, 0644);
 MODULE_PARM_DESC(gs101_deep, "gs101: Suspend-to-RAM (deep, SYS_SLEEP) zulassen");
-/* Diagnose: Durchläufe, zuletzt gelesene Weckgründe, gescheiterte Zugriffe/Wartezeiten */
+/* Diagnostics: passes, last read wakeup reasons, failed accesses/timeouts */
 static unsigned int gs101_deep_zahl, gs101_deep_wakeup_stat, gs101_deep_wakeup2_stat;
 static unsigned int gs101_deep_gesichert, gs101_deep_fehler;
 module_param(gs101_deep_zahl, uint, 0444);
@@ -76,27 +76,27 @@ module_param(gs101_deep_gesichert, uint, 0444);
 module_param(gs101_deep_fehler, uint, 0444);
 
 /*
- * Lokal, bewusste Abweichung von Androids save_sleep: Beim Aufwachen aus
- * SYS_SLEEP läuft der BL2 als Warmstart und richtet die CMUs neu ein, der ABL
- * nicht (quellen/abl-rea/bl2-dekomp.c FUN_000034ec, :1495-1690). Dabei stehen
- * danach (gemessen 2026-11-25):
- *  - die Teiler der USI-/I3C-Takte in CMU_PERIC0/1 auf 0 (bl2-dekomp.c
- *    :1627-1637, :1660 ff.) – Linux hatte sie per clk_set_rate verstellt
- *    (Touch-SPI 40 MHz, Verstärker-SPI 12,288 MHz);
- *  - CLKCMU_HSI2_UFS_EMBD auf 2 = ÷3 (bl2-dekomp.c:1504), beim Kaltstart setzt
- *    der ABL 3 = ÷4 (abl-dekomp.c:57690-57691) – UniPro-Takt 177,7 statt
- *    133,2 MHz.
- * Android schreibt sie nicht zurück, liest aber jeden vclk über cal-if aus der
- * Hardware (CLK_GET_RATE_NOCACHE, clk/gs/composite.c:1627), setzt die
- * SPI-Rate neu, sobald sie abweicht (spi-s3c64xx.c:847), und rechnet die
- * UFS-Zeitwerte bei jedem Host-Reset aus der echten Rate (ufs-exynos.c
- * config_host). Der Mainline-Taktbaum hält die Raten im Cache: clk_set_rate()
- * bricht ab, ohne zu schreiben (Touch-SPI hing mit 399 statt 40 MHz bis zum
- * Neustart – Touch-Störung 23.11.), und ufs-exynos rechnet seine Zeitwerte
- * einmal beim Probe (nach deep 25 % zu kurz). Darum hier den Stand vor dem
- * Schlaf zurückschreiben wie die Mainline-CMU-Sicherung
- * (samsung_clk_save/restore, auf gs101 abgeschaltet); für UFS ist das Androids
- * Kaltstart-Zustand. Register wie *_clk_regs in clk-gs101.c.
+ * Local, deliberate deviation from Android's save_sleep: on wakeup from
+ * SYS_SLEEP the BL2 runs as a warm boot and sets up the CMUs again, the ABL
+ * does not (quellen/abl-rea/bl2-dekomp.c FUN_000034ec, :1495-1690). Afterwards
+ * (measured 2026-11-25):
+ *  - the dividers of the USI/I3C clocks in CMU_PERIC0/1 are 0 (bl2-dekomp.c
+ *    :1627-1637, :1660 ff.) - Linux had changed them via clk_set_rate
+ *    (touch SPI 40 MHz, amplifier SPI 12.288 MHz);
+ *  - CLKCMU_HSI2_UFS_EMBD is 2 = /3 (bl2-dekomp.c:1504), on cold boot the
+ *    ABL sets 3 = /4 (abl-dekomp.c:57690-57691) - UniPro clock 177.7 instead of
+ *    133.2 MHz.
+ * Android does not restore them, but reads every vclk from the hardware via cal-if
+ * (CLK_GET_RATE_NOCACHE, clk/gs/composite.c:1627), sets the
+ * SPI rate again as soon as it differs (spi-s3c64xx.c:847), and computes the
+ * UFS timing values from the real rate on every host reset (ufs-exynos.c
+ * config_host). The mainline clock tree keeps the rates cached: clk_set_rate()
+ * returns without writing (touch SPI hung at 399 instead of 40 MHz until
+ * reboot - touch fault of 23.11.), and ufs-exynos computes its timing values
+ * once at probe (25 % too short after deep). Hence restore the pre-sleep state
+ * here like the mainline CMU save/restore
+ * (samsung_clk_save/restore, disabled on gs101); for UFS this is Android's
+ * cold-boot state. Registers as in *_clk_regs in clk-gs101.c.
  */
 static const struct {
 	u32 base;
@@ -164,7 +164,7 @@ static bool gs101_slp_bedingung(const struct gs101_slp_op *op)
 	return (gs101_slp_rd(op->cbase, op->coff) & op->cmask) == op->cval;
 }
 
-/* wie pmucal_rae_handle_seq() für die hier vorkommenden Arten */
+/* like pmucal_rae_handle_seq() for the kinds that occur here */
 static void gs101_slp_folge(const struct gs101_slp_op *op, unsigned int n)
 {
 	bool auslassen = false;
@@ -202,7 +202,7 @@ static void gs101_slp_folge(const struct gs101_slp_op *op, unsigned int n)
 				     gs101_slp_rd(op->cbase, op->coff) & op->cmask & op->mask);
 			break;
 		case GS101_SLP_SET_BIT_ATOMIC:
-			/* Android: Offset | 0xc000, Wert = Bitnummer; hier über die Regmap */
+			/* Android: offset | 0xc000, value = bit number; here via the regmap */
 			if (op->base == GS101_SLP_PMU && op->off <= 0x3fff)
 				gs101_slp_wr(op->base, op->off, BIT(op->val), BIT(op->val));
 			break;
@@ -256,9 +256,9 @@ static void gs101_slp_zurueckschreiben(void)
 }
 
 /*
- * Diagnose: echo 1 > /sys/module/exynos_pmu/parameters/gs101_deep_probe liest
- * im Wachzustand alle Register der Tabelle save_sleep (nur lesen) und zählt
- * sie in gs101_deep_gesichert bzw. gs101_deep_fehler.
+ * Diagnostics: echo 1 > /sys/module/exynos_pmu/parameters/gs101_deep_probe reads
+ * all registers of the save_sleep table while awake (read only) and counts
+ * them in gs101_deep_gesichert or gs101_deep_fehler.
  */
 static int gs101_slp_probe_set(const char *val, const struct kernel_param *kp)
 {
@@ -274,10 +274,10 @@ static const struct kernel_param_ops gs101_slp_probe_ops = { .set = gs101_slp_pr
 module_param_cb(gs101_deep_probe, &gs101_slp_probe_ops, NULL, 0200);
 
 /*
- * ACPM-Puffer FLEXPMU_DBG im APM-SRAM, nur lesend (wie Androids
- * acpm_flexpmu_dbg.c / scripts/acpm-flexpmu.py). Der Anfang des SRAM ist
- * geschützt – dort hängt jeder Lesezugriff das Gerät auf; darum wird jede
- * Adresse geprüft, bevor ihr gefolgt wird.
+ * ACPM buffer FLEXPMU_DBG in the APM SRAM, read only (like Android's
+ * acpm_flexpmu_dbg.c / scripts/acpm-flexpmu.py). The beginning of the SRAM is
+ * protected - any read there hangs the device; hence every
+ * address is checked before it is followed.
  */
 #define GS101_SRAM_BASIS	0x02039000
 #define GS101_SRAM_LAENGE	0x40000
@@ -286,7 +286,7 @@ module_param_cb(gs101_deep_probe, &gs101_slp_probe_ops, NULL, 0200);
 #define GS101_FLEXPMU_APSOCDN	(16 * 22 + 8 + 4)	/* DID_AP_COUNT_SLEEP, Wort 1 */
 
 static void __iomem *gs101_sram;
-static u32 gs101_flexpmu;	/* Offset des Puffers, 0 = nicht gefunden */
+static u32 gs101_flexpmu;	/* offset of the buffer, 0 = not found */
 static u32 gs101_apsocdn_vor;
 static unsigned int gs101_deep_frueh;
 module_param(gs101_deep_frueh, uint, 0444);
@@ -318,7 +318,7 @@ static void gs101_flexpmu_suchen(struct device *dev)
 			continue;
 		if (!gs101_sram_ok(ops))
 			return;
-		/* ops + 60: Byte 3 = „stream“, ops + 64: Byte 0 = major */
+		/* ops + 60: byte 3 = "stream", ops + 64: byte 0 = major */
 		if ((readl(gs101_sram + ops + 60) >> 24) ||
 		    !(readl(gs101_sram + ops + 64) & 0xff))
 			continue;
@@ -329,7 +329,7 @@ static void gs101_flexpmu_suchen(struct device *dev)
 			if (!gs101_sram_ok(nxt))
 				return;
 			adr = readl(gs101_sram + nxt + 4);
-			/* Name „FLEXPMU_DBG“ ab nxt + 12 */
+			/* name "FLEXPMU_DBG" from nxt + 12 */
 			if (readl(gs101_sram + nxt + 12) == 0x58454c46 &&
 			    readl(gs101_sram + nxt + 16) == 0x5f554d50 &&
 			    (readl(gs101_sram + nxt + 20) & 0xffffff) == 0x474244) {
@@ -383,14 +383,14 @@ static void gs101_slp_resume(void *data)
 		gs101_deep_wakeup2_stat = v;
 
 	/*
-	 * Erst die Pin-Register, dann exit_sleep (hebt die Pad-Haltung auf) –
-	 * Reihenfolge wie Android (Pin-Treiber-syscore vor exynos_pm).
+	 * First the pin registers, then exit_sleep (releases the pad retention) -
+	 * order as on Android (pin driver syscore before exynos_pm).
 	 */
 	samsung_pinctrl_frueh_zurueck();
 
 	/*
-	 * pmucal_system_exit(SYS_SLEEP) bzw. pmucal_system_earlywakeup(),
-	 * wenn der SoC laut ACPM-Zähler nie aus war.
+	 * pmucal_system_exit(SYS_SLEEP) or pmucal_system_earlywakeup()
+	 * if, according to the ACPM counter, the SoC was never off.
 	 */
 	frueh = gs101_flexpmu && gs101_apsocdn() == gs101_apsocdn_vor;
 	if (frueh) {
@@ -417,10 +417,10 @@ static struct syscore gs101_slp_syscore = {
 };
 
 /*
- * Androids pmucal_lpm_init (cal_if_init): einmalige Grundeinstellung der
- * Energieverwaltung – TCXO_DURATION, DRCG/MEMCLK der Buskomponenten,
- * HCHGEN/SHORTSTOP/CLKDIVSTEP der CMUs, Schlafmodus der Speicher-Controller.
- * Abschalten: exynos_pmu.gs101_lpm_init=0 auf der Kernel-Zeile.
+ * Android's pmucal_lpm_init (cal_if_init): one-time basic setup of the
+ * power management - TCXO_DURATION, DRCG/MEMCLK of the bus components,
+ * HCHGEN/SHORTSTOP/CLKDIVSTEP of the CMUs, sleep mode of the memory controllers.
+ * Disable: exynos_pmu.gs101_lpm_init=0 on the kernel command line.
  */
 #include "gs101-lpm-cal.h"
 

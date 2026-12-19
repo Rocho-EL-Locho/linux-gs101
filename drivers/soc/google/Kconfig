@@ -18,7 +18,8 @@ config GSA_AOC
 	depends on TRUSTY_VIRTIO_IPC
 	help
 	  Slim GSA replacement: provides gsa_load_aoc_fw_image()/gsa_send_aoc_cmd()
-	  via the GSA mailbox and Trusty IPC to hwmgr.aoc.
+	  via the GSA mailbox and Trusty IPC to hwmgr.aoc, and /dev/gsc0 for
+	  the Titan M2 security chip (GSC NOS calls through the GSA mailbox).
 
 config AOC_DRIVER
 	tristate "Google Whitechapel AoC"

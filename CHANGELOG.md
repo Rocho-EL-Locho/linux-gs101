@@ -1,5 +1,16 @@
 # Changelog
 
+## 7.3.9-r327 (2026-12-19)
+
+- GSA: `/dev/gsc0` for the Titan M2 security chip, like Google's `gsa_gsc` driver: NOS calls go through the GSA
+  mailbox (command 65) with a DMA bounce buffer, same ioctl as Android's `libnos_datagram_citadel`. Only the Nugget
+  version/device id and the Weaver app pass; reset, TPM datagrams, firmware update, AVB/oemlock and KeyMint are
+  refused unless `gsa_aoc.gsc_unrestricted=1`. GSA mailbox commands are serialised now.
+- Groundwork for disk encryption with the UFS inline crypto engine (FMP); the kernel options are set in the package
+  config of pmaports-oriole.
+- Checked on a Pixel 6 (RAM boot): Weaver read/write/wrong key, FMP and dm-crypt give identical data in both
+  directions and after 5 deep sleep cycles, all services as before.
+
 ## 7.3.9-r326 (2026-12-18)
 
 - UFS: `boot_lun_enabled` is writable (1 = boot LU A, 2 = boot LU B), like Google's ufs-pixel driver, so the A/B

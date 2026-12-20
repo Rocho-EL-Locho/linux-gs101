@@ -1,5 +1,11 @@
 # Changelog
 
+## 7.3.9-r329 (2026-12-20)
+
+- Memory frequency (gs101-mif): keep looking for the ACPM clock after the first minute, every 10 s without a limit.
+  With an encrypted root, clk-acpm only loads after the PIN; the driver gave up after 60 s and left the DRAM at its
+  boot frequency for the whole uptime, which cost about 47 mW in deep sleep.
+
 ## 7.3.9-r327 (2026-12-19)
 
 - GSA: `/dev/gsc0` for the Titan M2 security chip, like Google's `gsa_gsc` driver: NOS calls go through the GSA

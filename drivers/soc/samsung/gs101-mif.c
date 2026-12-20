@@ -59,6 +59,12 @@
 #define FENSTER_ERST_MS		20	/* first window after a trigger */
 #define FENSTER_RUHE_MS		250	/* fallback without trigger */
 #define VERSUCHE_TAKT		60	/* auf clk-acpm warten, je 1 s */
+/*
+ * clk-acpm is a module on the root file system. With an encrypted root it only loads after the PIN, which can take
+ * minutes; giving up then left the memory at its boot frequency for the whole uptime (DRAM on VDD2H, +47 mW in deep
+ * sleep). After the first minute keep looking every 10 s, without a limit.
+ */
+#define TAKT_SPAETER_S		10
 
 static bool cpu = true;
 module_param(cpu, bool, 0644);
@@ -347,10 +353,11 @@ static void mif_takt_holen(struct work_struct *work)
 	iclk = IS_ERR(clk) ? ERR_PTR(-ENOENT) : of_clk_get_from_provider(&spec);
 	of_node_put(np);
 	if (IS_ERR(clk)) {
-		if (++mif_versuche < VERSUCHE_TAKT)
-			queue_delayed_work(system_dfl_wq, &mif_takt_work, HZ);
-		else
-			pr_warn("gs101-mif: ACPM-Takt MIF nicht gefunden (%ld)\n", PTR_ERR(clk));
+		if (++mif_versuche == VERSUCHE_TAKT)
+			pr_warn("gs101-mif: ACPM-Takt MIF nach %u s nicht gefunden (%ld), suche alle %u s weiter\n",
+				VERSUCHE_TAKT, PTR_ERR(clk), TAKT_SPAETER_S);
+		queue_delayed_work(system_dfl_wq, &mif_takt_work,
+				   mif_versuche < VERSUCHE_TAKT ? HZ : TAKT_SPAETER_S * HZ);
 		return;
 	}
 	mif_ist = clk_get_rate(clk) / 1000;
@@ -362,8 +369,8 @@ static void mif_takt_holen(struct work_struct *work)
 		int_clk = iclk;
 	}
 	mif_clk = clk;
-	pr_info("gs101-mif: Speichertakt %lu kHz, Bustakt INT %lu kHz, CPU-Kopplung %s\n",
-		mif_ist, int_ist, cpu ? "an" : "aus");
+	pr_info("gs101-mif: Speichertakt %lu kHz, Bustakt INT %lu kHz, CPU-Kopplung %s (nach %u Versuchen)\n",
+		mif_ist, int_ist, cpu ? "an" : "aus", mif_versuche + 1);
 	register_pm_notifier(&mif_pm_nb);
 	cpufreq_register_notifier(&mif_cpufreq_nb, CPUFREQ_TRANSITION_NOTIFIER);
 	queue_work(system_dfl_wq, &mif_setz_work);

@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_GS101_MFC
+	tristate "Google gs101 MFC v14 video codec"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on VIDEO_DEV && OF && COMMON_CLK
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on IOMMU_API
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	help
+	  Driver for the Samsung MFC v14 multi format codec of the Google
+	  Tensor gs101 (Pixel 6). It decodes H.264, HEVC, VP9, VP8, MPEG-2,
+	  MPEG-4 and H.263 streams in hardware through the stateful V4L2
+	  memory-to-memory decoder interface.
+
+	  The firmware (mfc/gs101-mfc.bin) is not redistributable; it is part
+	  of the vendor partition of the stock Android image.

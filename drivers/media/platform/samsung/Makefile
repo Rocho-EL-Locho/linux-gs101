@@ -2,6 +2,7 @@
 obj-y += exynos-gsc/
 obj-y += exynos4-is/
 obj-y += gs101-csis/
+obj-y += gs101-mfc/
 obj-y += s3c-camif/
 obj-y += s5p-g2d/
 obj-y += s5p-jpeg/

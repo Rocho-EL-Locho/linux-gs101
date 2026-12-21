@@ -286,12 +286,16 @@ config LEDS_LM3642
 	  white LED.
 
 config LEDS_LM3644
-	tristate "TI LM3644 Taschenlampe (lokal, Pixel 6)"
-	depends on LEDS_CLASS && I2C
+	tristate "TI LM3644 Taschenlampe und Blitz (lokal, Pixel 6)"
+	depends on LEDS_CLASS && I2C && VIDEO_DEV
 	select REGMAP_I2C
+	select LEDS_CLASS_FLASH
+	select V4L2_FLASH_LED_CLASS
 	help
-	  Steady light (torch) of the dual-channel LED flash driver LM3644 or
-	  LM3644TT as LED class. Flash mode is not implemented.
+	  Steady light (torch) and flash of the dual-channel LED flash driver
+	  LM3644 or LM3644TT as LED flash class device and V4L2 sub-device.
+	  Selects the V4L2 part because the main camera refers to the flash:
+	  without the sub-device the camera would not show up.
 
 config LEDS_LM3692X
 	tristate "LED support for LM3692x Chips"

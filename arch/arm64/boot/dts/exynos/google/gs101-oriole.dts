@@ -209,6 +209,18 @@
 	status = "okay";
 };
 
+&sysmmu_mfc0 {
+	status = "okay";
+};
+
+&sysmmu_mfc1 {
+	status = "okay";
+};
+
+&mfc {
+	status = "okay";
+};
+
 &dsim0 {
 	status = "okay";
 	/* TE from the panel: EINT with display on, input with display off (Android hw_te_on/off) */

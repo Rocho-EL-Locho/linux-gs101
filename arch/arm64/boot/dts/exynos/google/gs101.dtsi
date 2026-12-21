@@ -982,6 +982,16 @@
 			no-map;
 		};
 
+		/*
+		 * Addresses the video codec's buffers must not get, no memory:
+		 * the firmware is mapped at 0x10000000, below all buffers, and
+		 * Android's dma-window ends at 0xd0000000.
+		 */
+		mfc_iova_reserved: mfc-iova {
+			iommu-addresses = <&mfc 0x0 0x10100000>,
+					  <&mfc 0xd0000000 0x30000000>;
+		};
+
 		gsa_reserved_protected: gsa@90200000 {
 			reg = <0x0 0x90200000 0x400000>;
 			no-map;
@@ -2993,6 +3003,44 @@
 			 * bypass (samsung_iommu.durchlass=1).
 			 */
 			iommus = <&sysmmu_dpu0>, <&sysmmu_dpu1>, <&sysmmu_dpu2>;
+			status = "disabled";
+		};
+
+		sysmmu_mfc0: sysmmu@1c870000 {
+			compatible = "samsung,sysmmu-v8";
+			reg = <0x1c870000 0x10000>;
+			interrupts = <GIC_SPI 571 IRQ_TYPE_LEVEL_HIGH 0>;
+			port-name = "MFC0";
+			qos = <15>;
+			#iommu-cells = <0>;
+			sysmmu,async-fault;
+			sysmmu,default_tlb = <TLB_CFG(BL8, PREFETCH_NONE)>;
+			power-domains = <&pd_mfc>;
+			status = "disabled";
+		};
+
+		sysmmu_mfc1: sysmmu@1c8a0000 {
+			compatible = "samsung,sysmmu-v8";
+			reg = <0x1c8a0000 0x10000>;
+			interrupts = <GIC_SPI 574 IRQ_TYPE_LEVEL_HIGH 0>;
+			port-name = "MFC1";
+			qos = <15>;
+			#iommu-cells = <0>;
+			sysmmu,async-fault;
+			sysmmu,default_tlb = <TLB_CFG(BL8, PREFETCH_NONE)>;
+			power-domains = <&pd_mfc>;
+			status = "disabled";
+		};
+
+		/* Video codec: decoder and encoder (MFC v14.2.1) */
+		mfc: video-codec@1c8d0000 {
+			compatible = "google,gs101-mfc";
+			reg = <0x1c8d0000 0x10000>;
+			interrupts = <GIC_SPI 568 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&acpm_ipc GS101_CLK_ACPM_DVFS_MFC>;
+			iommus = <&sysmmu_mfc0>, <&sysmmu_mfc1>;
+			memory-region = <&mfc_iova_reserved>;
+			power-domains = <&pd_mfc>;
 			status = "disabled";
 		};
 

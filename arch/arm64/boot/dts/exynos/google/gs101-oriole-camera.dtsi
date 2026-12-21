@@ -120,23 +120,28 @@
 	};
 
 	/*
-	 * Flashlight: LM3644TT, HWEN gpp23-6 (STROBE gpp27-0 unused).
-	 * Both outputs are populated (measured individually). Limit per
-	 * output = chip reset default (code 0x3f, 178 mA); Android's
-	 * levels have not been determined.
+	 * Flashlight and flash: LM3644TT, HWEN gpp23-6. STROBE gpp27-0 is
+	 * unused, Android starts the flash by I2C as well.
+	 * Both outputs are populated (measured individually), limits are
+	 * per output.
 	 */
 	flash-led@63 {
 		compatible = "ti,lm3644";
 		reg = <0x63>;
 		enable-gpios = <&gpp23 6 GPIO_ACTIVE_HIGH>;
 
-		led {
+		flash_led: led {
 			function = LED_FUNCTION_TORCH;
 			color = <LED_COLOR_ID_WHITE>;
 			/* Androids HAL (FlashDeviceSpec): Taschenlampe bis 125 mA je
 			 * LED, Raster 1,954 mA + n × 2,8 mA → Code 44, 45 Stufen;
 			 * Androids Vorgabe beim Einschalten: 57,5 mA (Stufe 21) */
 			led-max-microamp = <125160>;
+			/* Our own limits, per LED. The camera asks for the
+			 * current it needs. The chip could do 1.5 A and
+			 * 1.6 s. */
+			flash-max-microamp = <750000>;
+			flash-max-timeout-us = <200000>;
 		};
 	};
 };
@@ -316,6 +321,15 @@
 		ldo3-supply = <&slg51000_ldo3>;
 	};
 
+	/* Optical stabilizer, boots from its own flash. Same supplies. */
+	ois: stabilizer@24 {
+		compatible = "onnn,lc898128";
+		reg = <0x24>;
+		ldo1-supply = <&slg51000_ldo1>;
+		ldo2-supply = <&slg51000_ldo2>;
+		ldo3-supply = <&slg51000_ldo3>;
+	};
+
 	gn1: sensor@3d {
 		compatible = "samsung,s5kgn1";
 		reg = <0x3d>;
@@ -328,7 +342,10 @@
 		vdd3-supply = <&slg51000_ldo3>;
 		orientation = <1>;	/* rear camera */
 		rotation = <270>;	/* Snapshot: 90 was upside down */
-		lens-focus = <&ak7377>;
+		/* The stabilizer shifts the same lens; listed here so that the
+		 * V4L2 core adds it to the camera graph with the sensor */
+		lens-focus = <&ak7377>, <&ois>;
+		flash-leds = <&flash_led>;
 
 		port {
 			/* C-PHY, 3 Trios, ~2716 Msps (HAL), CSIS-Link 0 */

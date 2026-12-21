@@ -687,6 +687,27 @@ config CHARGER_MAX77759_KUNIT_TEST
 	  for its register writes, against a register mock.
 	  Only for developer builds.
 
+config CHARGER_P9412
+	tristate "Renesas P9412 wireless power receiver (Pixel 6, local)"
+	depends on I2C && OF && GPIOLIB && REGULATOR
+	depends on CHARGER_MAX77759 || COMPILE_TEST
+	select REGMAP_I2C
+	help
+	  Qi receiver of the Pixel 6 (BPP and EPP), following Google's
+	  p9221_charger.c. The current flows through the MAX77759 charger,
+	  which chooses between USB and this receiver.
+
+	  If built as a module, it will be called p9412_charger.
+
+config CHARGER_P9412_KUNIT_TEST
+	bool "KUnit for the P9412 receiver" if !KUNIT_ALL_TESTS
+	depends on CHARGER_P9412 && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests for the P9412 driver: state machine, current limits,
+	  thermal steps, faults and bus errors against a mock of the chip.
+	  Only for developer builds.
+
 config CHARGER_MAX77976
 	tristate "Maxim MAX77976 battery charger driver"
 	depends on I2C

@@ -10,8 +10,9 @@ config VIDEO_GS101_MFC
 	help
 	  Driver for the Samsung MFC v14 multi format codec of the Google
 	  Tensor gs101 (Pixel 6). It decodes H.264, HEVC, VP9, VP8, MPEG-2,
-	  MPEG-4 and H.263 streams in hardware through the stateful V4L2
-	  memory-to-memory decoder interface.
+	  MPEG-4 and H.263 streams and encodes H.264, HEVC, VP8 and VP9 in
+	  hardware. Each direction is a V4L2 memory-to-memory device with the
+	  stateful interface.
 
 	  The firmware (mfc/gs101-mfc.bin) is not redistributable; it is part
 	  of the vendor partition of the stock Android image.

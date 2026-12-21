@@ -41,6 +41,7 @@ struct mfc_dev {
 
 	struct v4l2_device v4l2_dev;
 	struct video_device vdev_dec;
+	struct video_device vdev_enc;
 	struct v4l2_m2m_dev *m2m;
 	struct mutex vlock;		/* ioctls outside of the buffer queues */
 	struct workqueue_struct *wq;
@@ -77,15 +78,26 @@ struct mfc_codec {
 	u32 fourcc;
 	u32 id;			/* MFC_CODEC_* */
 	u32 ctx_size;
+	u32 min_size;		/* of a picture, encoder only */
 	unsigned int load;	/* throughput compared with H.264/HEVC, percent */
 	bool mv;		/* needs motion vector buffers */
 	bool not_coded;		/* pictures may be marked as not coded */
 	bool ten_bit;
 };
 
+struct mfc_ops {
+	const char *name;
+	bool encoder;
+	bool (*ready)(struct mfc_ctx *ctx);	/* under the job lock of mem2mem */
+	int (*run)(struct mfc_ctx *ctx);	/* one step, under hw_lock */
+	/* throughput compared with 8 bit H.264, percent */
+	unsigned int (*load)(struct mfc_ctx *ctx);
+};
+
 struct mfc_ctx {
 	struct v4l2_fh fh;
 	struct mfc_dev *mdev;
+	const struct mfc_ops *ops;
 	struct list_head list;		/* mdev->ctxs */
 	/*
 	 * Buffer queues, and changes of what they are set up for. Taken after
@@ -182,9 +194,34 @@ void mfc_clocks_update(struct mfc_dev *mdev);
 int mfc_inst_open(struct mfc_ctx *ctx);
 void mfc_inst_close(struct mfc_ctx *ctx);
 
+static inline struct vb2_queue *mfc_src_vq(struct mfc_ctx *ctx)
+{
+	return v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx);
+}
+
+static inline struct vb2_queue *mfc_dst_vq(struct mfc_ctx *ctx)
+{
+	return v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
+}
+
+struct vb2_v4l2_buffer *mfc_src_take(struct mfc_ctx *ctx);
+void mfc_send_last(struct mfc_ctx *ctx);
+void mfc_drain_start(struct mfc_ctx *ctx);
+void mfc_drain_cancel(struct mfc_ctx *ctx);
+void mfc_drained(struct mfc_ctx *ctx);
+void mfc_restart(struct mfc_ctx *ctx);
+void mfc_measure_rate(struct mfc_ctx *ctx, u64 ts);
+void mfc_ctx_activate(struct mfc_ctx *ctx, bool active);
+int mfc_ctx_init(struct mfc_ctx *ctx, struct mfc_dev *mdev, struct file *file,
+		 const struct mfc_ops *ops,
+		 int (*init_ctrls)(struct mfc_ctx *ctx),
+		 int (*init_queues)(void *priv, struct vb2_queue *src, struct vb2_queue *dst));
+void mfc_ctx_release(struct mfc_ctx *ctx, struct file *file);
+int mfc_video_register(struct mfc_dev *mdev, struct video_device *vdev, const char *name,
+		       const struct v4l2_file_operations *fops,
+		       const struct v4l2_ioctl_ops *ioctl_ops);
+
 int mfc_dec_register(struct mfc_dev *mdev);
-void mfc_dec_unregister(struct mfc_dev *mdev);
-bool mfc_dec_ready(struct mfc_ctx *ctx);
-int mfc_dec_run(struct mfc_ctx *ctx);
+int mfc_enc_register(struct mfc_dev *mdev);
 
 #endif

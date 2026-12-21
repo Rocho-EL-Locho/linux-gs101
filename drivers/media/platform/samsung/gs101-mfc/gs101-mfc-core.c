@@ -22,6 +22,8 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/soc/samsung/gs101-mif.h>
+#include <media/v4l2-event.h>
+#include <media/v4l2-ioctl.h>
 #include <media/videobuf2-dma-contig.h>
 
 #include "gs101-mfc.h"
@@ -44,19 +46,31 @@ module_param(rate_khz, uint, 0644);
 MODULE_PARM_DESC(rate_khz, "fixed codec clock in kHz (0 = from the load)");
 
 /*
- * Android's table (mfc_default_qos_table): codec and memory clock for a load in
- * macroblocks per second.
+ * Android's tables: codec and memory clock for a load in macroblocks per
+ * second. The second one is for encoding without a decoder beside it.
  */
-static const struct {
+struct mfc_level {
 	u32 load;
 	u32 mfc, mif;		/* kHz */
-} mfc_levels[] = {
+};
+
+static const struct mfc_level mfc_levels[] = {
 	{ 0,       134000, 421000 },
 	{ 265147,  267000, 421000 },
 	{ 551811,  267000, 676000 },
 	{ 1202239, 356000, 1014000 },
 	{ 1887335, 465000, 1014000 },
 	{ 2088750, 664000, 1014000 },
+};
+
+static const struct mfc_level mfc_enc_levels[] = {
+	{ 0,       134000, 421000 },
+	{ 265147,  267000, 421000 },
+	{ 551811,  267000, 676000 },
+	{ 1202239, 356000, 1014000 },
+	{ 1887335, 465000, 1014000 },
+	{ 2088750, 533000, 1539000 },
+	{ 2625764, 664000, 1539000 },
 };
 
 /* ---- memory ---- */
@@ -170,10 +184,12 @@ static int mfc_wait(struct mfc_dev *mdev)
 int mfc_cmd(struct mfc_dev *mdev, u32 cmd)
 {
 	u32 val;
-	int ret;
+	int ret = 0;
 
-	ret = readl_poll_timeout(mdev->regs + MFC_FW_STATUS_INFO, val,
-				 val & MFC_FW_STATUS_READY, 10, MFC_READY_US);
+	/* A picture that waits for its abort keeps the firmware busy */
+	if (cmd != MFC_H2R_NAL_ABORT)
+		ret = readl_poll_timeout(mdev->regs + MFC_FW_STATUS_INFO, val,
+					 val & MFC_FW_STATUS_READY, 10, MFC_READY_US);
 	if (ret) {
 		mfc_hw_lost(mdev, "firmware is not ready");
 		return ret;
@@ -445,9 +461,10 @@ static const struct dev_pm_ops mfc_pm_ops = {
 
 void mfc_clocks_update(struct mfc_dev *mdev)
 {
-	unsigned long rate;
+	const struct mfc_level *levels = mfc_enc_levels;
+	unsigned int i, num = ARRAY_SIZE(mfc_enc_levels);
 	struct mfc_ctx *ctx;
-	unsigned int i;
+	unsigned long rate;
 	u64 load = 0;
 
 	lockdep_assert_held(&mdev->hw_lock);
@@ -459,24 +476,24 @@ void mfc_clocks_update(struct mfc_dev *mdev)
 		if (!ctx->active)
 			continue;
 		one = div_u64((u64)mbs * USEC_PER_SEC, ctx->frame_us ?: MFC_FRAME_US);
-		if (ctx->codec->load != 100)
-			one = div_u64(one * 100, ctx->codec->load);
-		if (ctx->ten_bit)
-			one = div_u64(one * 100, 75);
-		load += one;
+		load += div_u64(one * 100, ctx->ops->load(ctx));
+		if (!ctx->ops->encoder) {
+			levels = mfc_levels;
+			num = ARRAY_SIZE(mfc_levels);
+		}
 	}
 
-	for (i = ARRAY_SIZE(mfc_levels) - 1; i; i--)
-		if (load >= mfc_levels[i].load)
+	for (i = num - 1; i; i--)
+		if (load >= levels[i].load)
 			break;
-	rate = (rate_khz ?: mfc_levels[i].mfc) * 1000UL;
-	if (rate == mdev->rate && mfc_levels[i].mif == mdev->mif)
+	rate = (rate_khz ?: levels[i].mfc) * 1000UL;
+	if (rate == mdev->rate && levels[i].mif == mdev->mif)
 		return;
 
 	dev_dbg(mdev->dev, "load %llu MB/s: codec %lu Hz, memory %u kHz\n", load, rate,
-		mfc_levels[i].mif);
+		levels[i].mif);
 	mdev->rate = rate;
-	mdev->mif = mfc_levels[i].mif;
+	mdev->mif = levels[i].mif;
 	if (pm_runtime_get_if_active(mdev->dev) > 0) {
 		clk_set_rate(mdev->clk, rate);
 		gs101_mif_anfordern(GS101_MIF_MFC, mdev->mif);
@@ -503,7 +520,6 @@ int mfc_inst_open(struct mfc_ctx *ctx)
 	mfc_write(mdev, MFC_CODEC_TYPE, codec->id | MFC_CODEC_TYPE_CLEAR_CTX);
 	mfc_write(mdev, MFC_CONTEXT_MEM_ADDR, ctx->inst_mem.daddr);
 	mfc_write(mdev, MFC_CONTEXT_MEM_SIZE, codec->ctx_size);
-	mfc_write(mdev, MFC_D_CRC_CTRL, 0);
 
 	ret = mfc_cmd(mdev, MFC_H2R_OPEN_INSTANCE);
 	if (ret)
@@ -548,7 +564,163 @@ void mfc_inst_close(struct mfc_ctx *ctx)
 	mfc_mem_free(mdev, &ctx->inst_mem);
 }
 
+/* ---- queues ---- */
+
+/* Take the next OUTPUT buffer; the last one before STOP starts the drain */
+struct vb2_v4l2_buffer *mfc_src_take(struct mfc_ctx *ctx)
+{
+	struct vb2_v4l2_buffer *src;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->drain_lock, flags);
+	src = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+	if (src && ctx->drain && src == ctx->last_src) {
+		ctx->last_src = NULL;
+		ctx->drain_now = true;
+	}
+	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+	return src;
+}
+
+/* Hand an empty buffer with the LAST flag to the client */
+void mfc_send_last(struct mfc_ctx *ctx)
+{
+	struct vb2_v4l2_buffer *dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+
+	if (!dst) {
+		ctx->last_pending = true;
+		return;
+	}
+	ctx->last_pending = false;
+	vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+	dst->field = V4L2_FIELD_NONE;
+	dst->flags = V4L2_BUF_FLAG_LAST;
+	dst->sequence = ctx->sequence;
+	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
+}
+
+void mfc_drain_start(struct mfc_ctx *ctx)
+{
+	unsigned long flags;
+
+	/* Without streaming there is nothing to drain */
+	if (!vb2_is_streaming(mfc_src_vq(ctx)))
+		return;
+
+	spin_lock_irqsave(&ctx->drain_lock, flags);
+	if (!ctx->drain && !ctx->stopped) {
+		ctx->drain = true;
+		ctx->last_src = v4l2_m2m_last_src_buf(ctx->fh.m2m_ctx);
+		ctx->drain_now = !ctx->last_src;
+	}
+	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+}
+
+void mfc_drain_cancel(struct mfc_ctx *ctx)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->drain_lock, flags);
+	ctx->drain = false;
+	ctx->drain_now = false;
+	ctx->last_src = NULL;
+	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+}
+
+/* Everything is out: report the end, and wait for START */
+void mfc_drained(struct mfc_ctx *ctx)
+{
+	static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->drain_lock, flags);
+	ctx->drain = false;
+	ctx->drain_now = false;
+	ctx->last_src = NULL;
+	ctx->stopped = true;
+	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+
+	v4l2_event_queue_fh(&ctx->fh, &eos);
+	mfc_send_last(ctx);
+}
+
+/* Go on after a drain */
+void mfc_restart(struct mfc_ctx *ctx)
+{
+	unsigned long flags;
+	bool stopped;
+
+	spin_lock_irqsave(&ctx->drain_lock, flags);
+	stopped = ctx->stopped;
+	ctx->stopped = false;
+	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+	if (stopped)
+		vb2_clear_last_buffer_dequeued(mfc_dst_vq(ctx));
+}
+
+/* Pictures per second, for the choice of the clocks */
+void mfc_measure_rate(struct mfc_ctx *ctx, u64 ts)
+{
+	u64 diff = ts > ctx->last_ts ? ts - ctx->last_ts : ctx->last_ts - ts;
+	u32 us = div_u64(diff, NSEC_PER_USEC);
+
+	/* Time stamps come in decoding order: the smallest distance counts */
+	if (ctx->last_ts && us >= USEC_PER_SEC / 240 && us <= USEC_PER_SEC / 10) {
+		if (!ctx->frame_us || us < ctx->frame_us)
+			ctx->frame_us = us;
+		else
+			ctx->frame_us += (us - ctx->frame_us) / 64;
+	}
+	ctx->last_ts = ts;
+}
+
+/* Count the context for the clocks, or no longer */
+void mfc_ctx_activate(struct mfc_ctx *ctx, bool active)
+{
+	struct mfc_dev *mdev = ctx->mdev;
+
+	mutex_lock(&mdev->hw_lock);
+	ctx->active = active;
+	if (!active) {
+		ctx->last_ts = 0;
+		ctx->frame_us = 0;
+		mfc_clocks_update(mdev);
+	}
+	mutex_unlock(&mdev->hw_lock);
+}
+
 /* ---- mem2mem ---- */
+
+static void mfc_work(struct work_struct *work)
+{
+	struct mfc_ctx *ctx = container_of(work, struct mfc_ctx, work);
+	struct mfc_dev *mdev = ctx->mdev;
+	int ret;
+
+	mutex_lock(&mdev->hw_lock);
+	ret = mfc_hw_get(mdev);
+	if (!ret) {
+		mfc_clocks_update(mdev);
+		if (ctx->inst_open && ctx->epoch != mdev->epoch) {
+			ctx->inst_open = false;
+			ret = -EIO;
+		} else {
+			ret = ctx->ops->run(ctx);
+		}
+		mfc_hw_put(mdev);
+	}
+	/* Do not go on with this instance */
+	if (ret)
+		ctx->inst_codec = NULL;
+	mutex_unlock(&mdev->hw_lock);
+
+	if (ret) {
+		dev_err(mdev->dev, "%s stopped: %d\n", ctx->ops->name, ret);
+		vb2_queue_error(mfc_src_vq(ctx));
+		vb2_queue_error(mfc_dst_vq(ctx));
+	}
+	v4l2_m2m_job_finish(mdev->m2m, ctx->fh.m2m_ctx);
+}
 
 static void mfc_device_run(void *priv)
 {
@@ -559,13 +731,94 @@ static void mfc_device_run(void *priv)
 
 static int mfc_job_ready(void *priv)
 {
-	return mfc_dec_ready(priv);
+	struct mfc_ctx *ctx = priv;
+
+	return ctx->ops->ready(ctx);
 }
 
 static const struct v4l2_m2m_ops mfc_m2m_ops = {
 	.device_run = mfc_device_run,
 	.job_ready = mfc_job_ready,
 };
+
+/* ---- open files ---- */
+
+int mfc_ctx_init(struct mfc_ctx *ctx, struct mfc_dev *mdev, struct file *file,
+		 const struct mfc_ops *ops,
+		 int (*init_ctrls)(struct mfc_ctx *ctx),
+		 int (*init_queues)(void *priv, struct vb2_queue *src, struct vb2_queue *dst))
+{
+	int ret;
+
+	ctx->mdev = mdev;
+	ctx->ops = ops;
+	mutex_init(&ctx->lock);
+	spin_lock_init(&ctx->drain_lock);
+	INIT_WORK(&ctx->work, mfc_work);
+
+	v4l2_fh_init(&ctx->fh, video_devdata(file));
+	ret = init_ctrls(ctx);
+	if (ret)
+		goto err;
+	ctx->fh.ctrl_handler = &ctx->hdl;
+	ret = v4l2_ctrl_handler_setup(&ctx->hdl);
+	if (ret)
+		goto err;
+
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(mdev->m2m, ctx, init_queues);
+	if (IS_ERR(ctx->fh.m2m_ctx)) {
+		ret = PTR_ERR(ctx->fh.m2m_ctx);
+		goto err;
+	}
+	/* ops->ready() looks at the queues itself */
+	v4l2_m2m_set_src_buffered(ctx->fh.m2m_ctx, true);
+	v4l2_m2m_set_dst_buffered(ctx->fh.m2m_ctx, true);
+
+	mutex_lock(&mdev->hw_lock);
+	list_add_tail(&ctx->list, &mdev->ctxs);
+	mutex_unlock(&mdev->hw_lock);
+	v4l2_fh_add(&ctx->fh, file);
+	return 0;
+
+err:
+	v4l2_ctrl_handler_free(&ctx->hdl);
+	v4l2_fh_exit(&ctx->fh);
+	mutex_destroy(&ctx->lock);
+	return ret;
+}
+
+void mfc_ctx_release(struct mfc_ctx *ctx, struct file *file)
+{
+	struct mfc_dev *mdev = ctx->mdev;
+
+	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
+
+	mutex_lock(&mdev->hw_lock);
+	list_del(&ctx->list);
+	mfc_inst_close(ctx);
+	mutex_unlock(&mdev->hw_lock);
+
+	v4l2_fh_del(&ctx->fh, file);
+	v4l2_ctrl_handler_free(&ctx->hdl);
+	v4l2_fh_exit(&ctx->fh);
+	mutex_destroy(&ctx->lock);
+}
+
+int mfc_video_register(struct mfc_dev *mdev, struct video_device *vdev, const char *name,
+		       const struct v4l2_file_operations *fops,
+		       const struct v4l2_ioctl_ops *ioctl_ops)
+{
+	strscpy(vdev->name, name, sizeof(vdev->name));
+	vdev->fops = fops;
+	vdev->ioctl_ops = ioctl_ops;
+	vdev->release = video_device_release_empty;
+	vdev->v4l2_dev = &mdev->v4l2_dev;
+	vdev->vfl_dir = VFL_DIR_M2M;
+	vdev->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
+	vdev->lock = &mdev->vlock;
+	video_set_drvdata(vdev, mdev);
+	return video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+}
 
 /* ---- device ---- */
 
@@ -635,8 +888,13 @@ static int mfc_probe(struct platform_device *pdev)
 	ret = mfc_dec_register(mdev);
 	if (ret)
 		goto err_m2m;
+	ret = mfc_enc_register(mdev);
+	if (ret)
+		goto err_dec;
 	return 0;
 
+err_dec:
+	video_unregister_device(&mdev->vdev_dec);
 err_m2m:
 	v4l2_m2m_release(mdev->m2m);
 err_v4l2:
@@ -652,7 +910,8 @@ static void mfc_remove(struct platform_device *pdev)
 {
 	struct mfc_dev *mdev = platform_get_drvdata(pdev);
 
-	mfc_dec_unregister(mdev);
+	video_unregister_device(&mdev->vdev_enc);
+	video_unregister_device(&mdev->vdev_dec);
 	v4l2_m2m_release(mdev->m2m);
 	v4l2_device_unregister(&mdev->v4l2_dev);
 	pm_runtime_dont_use_autosuspend(&pdev->dev);

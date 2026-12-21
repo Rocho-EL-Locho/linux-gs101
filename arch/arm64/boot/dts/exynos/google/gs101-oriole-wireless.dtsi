@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Pixel 6 (oriole): wireless charging, Qi receiver Renesas P9412.
+ *
+ * Wiring and values from Google's GPL device tree (kernel/google-modules/
+ * raviole-device, gs101-whitefin2-wcharger.dtsi, gs101-raviole-wcharger.dtsi and
+ * gs101-oriole-wcharger.dtsi, branch android-gs-raviole-6.1-android16). The stock
+ * dtbo of Android 17 has the same ones.
+ *
+ * Local for the Pixel 6, not for upstream.
+ */
+
+&hsi2c_8 {
+	wireless: wireless-power@3c {
+		compatible = "google,gs101-p9412";
+		reg = <0x3c>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&wlc_irq &wlc_en &wlc_ref>;
+		interrupts-extended = <&gpa9 7 IRQ_TYPE_LEVEL_LOW>;	/* QI_INT_R */
+		wakeup-source;
+
+		enable-gpios = <&gpp27 3 GPIO_ACTIVE_LOW>;		/* QI_EN_L */
+		/* supply path of the receiver, off while USB is in use (b/202526678) */
+		vbus-gpios = <&s2mpg10_gpio 2 GPIO_ACTIVE_HIGH>;
+		/* only for the high power mode */
+		dc-switch-gpios = <&s2mpg10_gpio 0 GPIO_ACTIVE_HIGH>;
+
+		/* no wireless charging while the phone outputs 5 V */
+		usb-otg-supply = <&usb_otg_vbus>;
+
+		google,fuel-gauge = <&fuel_gauge>;
+		google,q-factor = <67>;
+		/* foreign object detection: gain and offset pairs of the received power */
+		google,fod-bpp = [97 36 91 2e 97 10 9b 05 9f f3 9f ee 19 06 01 3c];
+		google,fod-epp = [8a 6d 86 56 8e 3b 8b 3e 8c 33 91 0b 20 13 01 50];
+		/* wlc-thermal-mitigation */
+		google,thermal-limits-microamp = <1100000 500000 250000 100000>;
+	};
+};
+
+/*
+ * GPP1_3 is an output for reverse charging here (WC_REF), low otherwise. The
+ * debug UART would drive it high as its TXD.
+ */
+&uart0_bus {
+	samsung,pins = "gpp1-2";
+};
+
+&pinctrl_gpio_alive {
+	wlc_irq: wlc-irq-pins {
+		samsung,pins = "gpa9-7";
+		samsung,pin-function = <GS101_PIN_FUNC_EINT>;
+		samsung,pin-pud = <GS101_PIN_PULL_UP>;
+		samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
+	};
+};
+
+&pinctrl_peric0 {
+	wlc_ref: wlc-ref-pins {
+		samsung,pins = "gpp1-3";
+		samsung,pin-function = <GS101_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <GS101_PIN_PULL_DOWN>;
+		samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
+		samsung,pin-val = <0>;
+	};
+};
+
+/* its state in sleep is set by pdn_wc_en */
+&pinctrl_peric1 {
+	wlc_en: wlc-en-pins {
+		samsung,pins = "gpp27-3";
+		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+	};
+};

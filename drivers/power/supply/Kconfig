@@ -678,6 +678,15 @@ config CHARGER_MAX77759
 
 	  If built as a module, it will be called max77759_charger.
 
+config CHARGER_MAX77759_KUNIT_TEST
+	bool "KUnit for the input selection of the MAX77759 (Pixel 6, local)" if !KUNIT_ALL_TESTS
+	depends on CHARGER_MAX77759 && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests for the choice between USB and the wireless receiver and
+	  for its register writes, against a register mock.
+	  Only for developer builds.
+
 config CHARGER_MAX77976
 	tristate "Maxim MAX77976 battery charger driver"
 	depends on I2C

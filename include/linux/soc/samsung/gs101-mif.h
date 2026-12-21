@@ -6,6 +6,7 @@
 enum gs101_mif_quelle {
 	GS101_MIF_CPU,
 	GS101_MIF_GPU,
+	GS101_MIF_MFC,
 	GS101_MIF_QUELLEN,
 };
 

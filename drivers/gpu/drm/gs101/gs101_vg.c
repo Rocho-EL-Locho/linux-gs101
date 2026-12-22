@@ -12,11 +12,13 @@
 #include <linux/build_bug.h>
 #include <linux/errno.h>
 #include <linux/math.h>
+#include <linux/minmax.h>
 #include <linux/wordpart.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_colorop.h>
 #include <drm/drm_fourcc.h>
+#include <drm/drm_rect.h>
 
 #include "gs101_decon_seq.h"
 #include "gs101_hw.h"
@@ -200,6 +202,27 @@ u8 gs101_vg_rot(unsigned int drm_rotation)
 		return rot ^ (GS101_VG_XFLIP | GS101_VG_YFLIP);
 	return (rot & GS101_VG_XFLIP ? GS101_VG_YFLIP : 0) |
 	       (rot & GS101_VG_YFLIP ? GS101_VG_XFLIP : 0);
+}
+
+/*
+ * Source @src (16.16, not rotated) in whole pixels. Fractions are normal: a
+ * picture that reaches one pixel beyond the screen is clipped by the DRM core,
+ * and its source with it. NV12 also needs even values. Rounded as Android's HWC
+ * does it with the crop it gets from SurfaceFlinger, clipped in the same way
+ * (ExynosLayer::doPreProcess): the start cut off and then up to an even pixel,
+ * the end plus 0.9 and cut off, the size down to an even one. So no pixel is
+ * read that the source does not touch, and less than three are lost. The scaler
+ * makes up for it.
+ */
+struct drm_rect gs101_vg_src(const struct drm_rect *src)
+{
+	const int end = 65536 * 9 / 10;
+	int x = round_up(src->x1 >> 16, 2);
+	int y = round_up(src->y1 >> 16, 2);
+	int w = round_down(max(((src->x2 + end) >> 16) - x, 0), 2);
+	int h = round_down(max(((src->y2 + end) >> 16) - y, 0), 2);
+
+	return DRM_RECT_INIT(x, y, w, h);
 }
 
 /* Source size as the scaler sees it: behind the rotator */

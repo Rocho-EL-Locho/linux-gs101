@@ -15,6 +15,7 @@
 #include "gs101_seq.h"
 
 struct drm_color_lut32;
+struct drm_rect;
 
 /* DPP channel numbers (Android: DPP_CHANNEL, L0-L5) */
 #define GS101_CH_UI		0	/* L0: RGB only, the surface */
@@ -46,7 +47,7 @@ struct gs101_vg_frame {
 	u32 pitch_y;		/* bytes */
 	u32 pitch_c;
 	u32 buf_h;		/* lines of the luma plane */
-	u32 src_x;		/* whole pixels, not rotated */
+	u32 src_x;		/* whole pixels, not rotated (gs101_vg_src) */
 	u32 src_y;
 	u32 src_w;
 	u32 src_h;
@@ -96,6 +97,7 @@ int gs101_vg_lut(const struct drm_color_lut32 *lut, u16 *eotf);
 void gs101_vg_lut_reg(unsigned int i, const u16 *eotf, u16 *off, u32 *val);
 u8 gs101_vg_rot_android(unsigned int drm_rotation);
 u8 gs101_vg_rot(unsigned int drm_rotation);
+struct drm_rect gs101_vg_src(const struct drm_rect *src);
 bool gs101_vg_is_scaled(const struct gs101_vg_frame *f);
 int gs101_vg_check(const struct gs101_vg_frame *f, u32 mode_w, u32 mode_h,
 		   const char **why);

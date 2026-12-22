@@ -116,14 +116,11 @@ int gs101_plane_vg_frame(const struct drm_plane_state *ps, u32 csc, struct gs101
 	struct drm_framebuffer *fb = ps->fb;
 	struct drm_gem_dma_object *y = drm_fb_dma_get_gem_obj(fb, 0);
 	struct drm_gem_dma_object *c = drm_fb_dma_get_gem_obj(fb, 1);
+	const struct drm_rect src = gs101_vg_src(&ps->src);
 
 	memset(f, 0, sizeof(*f));
 	*why = "video buffer";
 	if (!y || !c)
-		return -EINVAL;
-	*why = "fractional source";
-	if ((ps->src.x1 | ps->src.y1 | drm_rect_width(&ps->src) |
-	     drm_rect_height(&ps->src)) & 0xffff)
 		return -EINVAL;
 	*f = (struct gs101_vg_frame) {
 		.fmt = gs101_vg_format(fb->format->format),
@@ -132,10 +129,10 @@ int gs101_plane_vg_frame(const struct drm_plane_state *ps, u32 csc, struct gs101
 		.pitch_y = fb->pitches[0],
 		.pitch_c = fb->pitches[1],
 		.buf_h = fb->height,
-		.src_x = ps->src.x1 >> 16,
-		.src_y = ps->src.y1 >> 16,
-		.src_w = drm_rect_width(&ps->src) >> 16,
-		.src_h = drm_rect_height(&ps->src) >> 16,
+		.src_x = src.x1,
+		.src_y = src.y1,
+		.src_w = drm_rect_width(&src),
+		.src_h = drm_rect_height(&src),
 		.dst_x = ps->dst.x1,
 		.dst_y = ps->dst.y1,
 		.dst_w = drm_rect_width(&ps->dst),
@@ -292,6 +289,7 @@ int gs101_planes_plan(struct drm_crtc_state *cs, struct gs101_plan *plan,
 	drm_atomic_crtc_state_for_each_plane_state(plane, ps, cs) {
 		const struct gs101_vg_fmt *fmt;
 		unsigned int i = drm_plane_index(plane);
+		struct drm_rect src;
 
 		if (WARN_ON_ONCE(i >= GS101_PLANES) || !ps->visible || !ps->fb)
 			continue;
@@ -308,12 +306,16 @@ int gs101_planes_plan(struct drm_crtc_state *cs, struct gs101_plan *plan,
 			.h = drm_rect_height(&ps->dst),
 		};
 		fmt = gs101_vg_format(ps->fb->format->format);
+		if (fmt)	/* as in gs101_plane_vg_frame() */
+			src = gs101_vg_src(&ps->src);
+		else
+			drm_rect_fp_to_int(&src, &ps->src);
 		l[n++] = (struct gs101_bts_layer) {
 			.ch = fmt ? GS101_CH_VG : GS101_CH_UI,
 			.bpp = fmt ? fmt->bpp : 32,
 			.rot = gs101_vg_rot(ps->rotation) & GS101_VG_ROT,
-			.src_w = drm_rect_width(&ps->src) >> 16,
-			.src_h = drm_rect_height(&ps->src) >> 16,
+			.src_w = drm_rect_width(&src),
+			.src_h = drm_rect_height(&src),
 			.dst_y = ps->dst.y1,
 			.dst_w = drm_rect_width(&ps->dst),
 			.dst_h = drm_rect_height(&ps->dst),

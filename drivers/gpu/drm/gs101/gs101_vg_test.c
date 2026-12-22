@@ -243,6 +243,100 @@ static void gs101_test_vg_check(struct kunit *test)
 #undef VG_GOOD
 }
 
+/* 1080p at @dst as drm_atomic_helper_check_plane_state() clips it to the screen */
+static struct gs101_vg_frame vg_clipped(unsigned int rotation, struct drm_rect dst)
+{
+	const struct drm_rect screen = DRM_RECT_INIT(0, 0, GS101_MODE_W, GS101_MODE_H);
+	struct drm_rect src = DRM_RECT_INIT(0, 0, 1920 << 16, 1080 << 16);
+	struct gs101_vg_frame f = vg_1080p();
+
+	drm_rect_rotate(&src, 1920 << 16, 1080 << 16, rotation);
+	drm_rect_clip_scaled(&src, &dst, &screen);
+	drm_rect_rotate_inv(&src, 1920 << 16, 1080 << 16, rotation);
+	src = gs101_vg_src(&src);
+	f.src_x = src.x1;
+	f.src_y = src.y1;
+	f.src_w = drm_rect_width(&src);
+	f.src_h = drm_rect_height(&src);
+	f.dst_x = dst.x1;
+	f.dst_y = dst.y1;
+	f.dst_w = drm_rect_width(&dst);
+	f.dst_h = drm_rect_height(&dst);
+	f.rot = gs101_vg_rot(rotation);
+	return f;
+}
+
+/*
+ * Plasma with a scale of 2.75: the screen is 393 wide there, which makes 1081
+ * pixels again, one too many.
+ */
+static void gs101_test_vg_clip(struct kunit *test)
+{
+	static const struct {
+		unsigned int rotation;
+		struct drm_rect dst;
+		u32 x, y, w, h;		/* source */
+	} c[] = {
+		{ DRM_MODE_ROTATE_0, DRM_RECT_INIT(0, 896, 1080, 608), 0, 0, 1920, 1080 },
+		{ DRM_MODE_ROTATE_0, DRM_RECT_INIT(0, 896, 1081, 608), 0, 0, 1918, 1080 },
+		{ DRM_MODE_ROTATE_0, DRM_RECT_INIT(-1, 896, 1081, 608), 2, 0, 1918, 1080 },
+		{ DRM_MODE_ROTATE_180, DRM_RECT_INIT(0, 896, 1081, 608), 2, 0, 1918, 1080 },
+		/* landscape: the short side of the picture is clipped */
+		{ DRM_MODE_ROTATE_90, DRM_RECT_INIT(0, 239, 1081, 1922), 0, 0, 1920, 1078 },
+		{ DRM_MODE_ROTATE_90, DRM_RECT_INIT(-1, 239, 1081, 1922), 0, 0, 1920, 1080 },
+		{ DRM_MODE_ROTATE_270, DRM_RECT_INIT(0, 239, 1081, 1922), 0, 0, 1920, 1080 },
+		{ DRM_MODE_ROTATE_270, DRM_RECT_INIT(-1, 239, 1081, 1922), 0, 0, 1920, 1078 },
+		/* both sides */
+		{ DRM_MODE_ROTATE_90, DRM_RECT_INIT(0, 0, 1081, 2401), 0, 0, 1920, 1078 },
+		/* only half of it on the screen */
+		{ DRM_MODE_ROTATE_0, DRM_RECT_INIT(-541, 0, 1081, 608), 960, 0, 960, 1080 },
+	};
+	static const struct {
+		int x1, x2;		/* 16.16 */
+		int x, w;
+	} r[] = {
+		{ 0, 100 << 16, 0, 100 },
+		{ 1 << 16, 101 << 16, 2, 98 },
+		{ 0xffff, 101 << 16, 0, 100 },
+		{ 0x10000 + 1, 102 << 16, 2, 100 },
+		{ 0, (99 << 16) + 6553, 0, 98 },
+		{ 0, (99 << 16) + 6554, 0, 100 },
+		{ 1 << 16, 2 << 16, 2, 0 },
+		{ 3 << 16, 3 << 16, 4, 0 },
+	};
+	struct gs101_vg_frame f;
+	struct drm_rect src;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		f = vg_clipped(c[i].rotation, c[i].dst);
+		KUNIT_EXPECT_EQ_MSG(test, f.src_x, c[i].x, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, f.src_y, c[i].y, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, f.src_w, c[i].w, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, f.src_h, c[i].h, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, vg_check(&f), 0, "case %u", i);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(r); i++) {
+		src = (struct drm_rect) { r[i].x1, r[i].x1, r[i].x2, r[i].x2 };
+		src = gs101_vg_src(&src);
+		KUNIT_EXPECT_EQ_MSG(test, src.x1, r[i].x, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, src.y1, r[i].x, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, drm_rect_width(&src), r[i].w, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, drm_rect_height(&src), r[i].w, "case %u", i);
+	}
+
+	/* the limits hold for the rounded source: 135 -> 1080 becomes 134 -> 1080 */
+	src = (struct drm_rect) { 0, 0, 135 << 16, 300 << 16 };
+	src = gs101_vg_src(&src);
+	f = vg_1080p();
+	f.src_w = drm_rect_width(&src);
+	f.src_h = drm_rect_height(&src);
+	f.dst_y = 0;
+	f.dst_h = GS101_MODE_H;
+	KUNIT_EXPECT_EQ(test, vg_check(&f), -EINVAL);
+}
+
 static void gs101_test_vg_scaler(struct kunit *test)
 {
 	struct gs101_vg_frame f = vg_1080p();
@@ -876,6 +970,7 @@ static struct kunit_case gs101_vg_cases[] = {
 	KUNIT_CASE(gs101_test_vg_format),
 	KUNIT_CASE(gs101_test_vg_rot),
 	KUNIT_CASE(gs101_test_vg_check),
+	KUNIT_CASE(gs101_test_vg_clip),
 	KUNIT_CASE(gs101_test_vg_scaler),
 	KUNIT_CASE(gs101_test_vg_commit),
 	KUNIT_CASE(gs101_test_vg_fault),

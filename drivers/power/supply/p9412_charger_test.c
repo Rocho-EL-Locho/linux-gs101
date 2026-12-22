@@ -560,6 +560,30 @@ static void test_bus(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, m->r.link.ocp_ua, 0);
 }
 
+/* unloading: the charger may still allow charging, but nothing starts any more */
+static void test_unload(struct kunit *test)
+{
+	const union power_supply_propval on = { .intval = 1 };
+	struct p9412_mock *m = mock_new(test);
+	struct power_supply_config cfg = { .drv_data = &m->r };
+	struct power_supply *psy;
+
+	INIT_DELAYED_WORK(&m->r.work, p9412_work);
+	psy = devm_power_supply_register(m->r.dev, &p9412_psy_desc, &cfg);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, psy);
+
+	mock_pad(m, P9412_MODE_BPP, 0, 0, 5000);
+	mock_run(m, 1000);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_ONLINE);
+	p9412_cleanup(&m->r);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_OFF);
+	KUNIT_EXPECT_FALSE(test, m->vbus);
+	KUNIT_EXPECT_EQ(test, power_supply_set_property(psy, POWER_SUPPLY_PROP_ONLINE, &on), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&m->r.work));
+	msleep(20);
+	KUNIT_EXPECT_FALSE(test, m->vbus);
+}
+
 /* the packet of a phone may come before the output is on */
 static void test_phone(struct kunit *test)
 {
@@ -642,6 +666,7 @@ static struct kunit_case p9412_cases[] = {
 	KUNIT_CASE(test_temperature),
 	KUNIT_CASE(test_faults),
 	KUNIT_CASE(test_bus),
+	KUNIT_CASE(test_unload),
 	KUNIT_CASE(test_phone),
 	KUNIT_CASE(test_limits),
 	KUNIT_CASE(test_soft_limit),

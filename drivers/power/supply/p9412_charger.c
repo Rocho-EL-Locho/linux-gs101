@@ -989,18 +989,32 @@ static int p9412_parse(struct p9412 *r)
 	return 0;
 }
 
+/* Runs before the interrupt is released: afterwards nothing may enable it again */
+static void p9412_irq_stop(void *data)
+{
+	struct p9412 *r = data;
+
+	disable_irq(r->irq);
+	disable_delayed_work_sync(&r->irq_work);
+}
+
+/*
+ * The interrupt and the regulator events are gone already, but the charger can
+ * still allow us to go on until the power supply is gone, too. So the work must
+ * not only be cancelled.
+ */
 static void p9412_cleanup(void *data)
 {
 	struct p9412 *r = data;
 
 	debugfs_remove_recursive(r->debugfs);
-	/* the interrupt and the regulator events are gone already */
-	cancel_delayed_work_sync(&r->irq_work);
 	scoped_guard(mutex, &r->lock) {
 		WRITE_ONCE(r->allowed, false);
 		p9412_step(r);
 	}
-	cancel_delayed_work_sync(&r->work);
+	disable_delayed_work_sync(&r->work);
+	/* the charger reads us once more because of that; let it finish */
+	msleep(P9412_SETTLE_MS);
 	if (r->fg)
 		power_supply_put(r->fg);
 }
@@ -1078,6 +1092,9 @@ static int p9412_probe(struct i2c_client *client)
 					"p9412", r);
 	if (ret)
 		return dev_err_probe(dev, ret, "interrupt\n");
+	ret = devm_add_action_or_reset(dev, p9412_irq_stop, r);
+	if (ret)
+		return ret;
 
 	/* the phone may be on a pad already */
 	p9412_kick(r);
@@ -1089,9 +1106,8 @@ static void p9412_shutdown(struct i2c_client *client)
 {
 	struct p9412 *r = i2c_get_clientdata(client);
 
-	disable_irq(r->irq);
-	cancel_delayed_work_sync(&r->irq_work);
-	cancel_delayed_work_sync(&r->work);
+	p9412_irq_stop(r);
+	disable_delayed_work_sync(&r->work);
 	guard(mutex)(&r->lock);
 	if (r->state == P9412_ONLINE && !r->watch)
 		r->ops->power(r, false);

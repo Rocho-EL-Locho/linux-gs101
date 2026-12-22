@@ -235,6 +235,71 @@ static const struct nci_ops st_nci_ops = {
 	.n_prop_ops = ARRAY_SIZE(st_nci_prop_ops),
 };
 
+/*
+ * Setting the chip up again takes some 100 ms. Do not hold up the wakeup of
+ * the system for that.
+ */
+static void st_nci_resume_work(struct work_struct *work)
+{
+	struct st_nci_info *info = container_of(work, struct st_nci_info,
+						resume_work);
+	struct nci_dev *ndev = info->ndlc->ndev;
+	struct nfc_dev *nfc = ndev->nfc_dev;
+	int r;
+
+	guard(device)(&nfc->dev);
+
+	if (!info->resume_up)
+		return;
+	info->resume_up = false;
+
+	/* switched off in the meantime */
+	if (!nfc->dev_up)
+		return;
+
+	r = nfc->ops->dev_up(nfc);
+	if (!r && nfc->polling)
+		r = nfc->ops->start_poll(nfc, ndev->poll_prots, 0);
+	if (r)
+		dev_err(info->ndlc->dev, "failed to resume: %d\n", r);
+}
+
+/* The field and the reference clock are off in system sleep. */
+void st_nci_suspend(struct nci_dev *ndev)
+{
+	struct st_nci_info *info = nci_get_drvdata(ndev);
+	struct nfc_dev *nfc = ndev->nfc_dev;
+
+	cancel_work_sync(&info->resume_work);
+
+	scoped_guard(device, &nfc->dev) {
+		if (!test_bit(NCI_UP, &ndev->flags))
+			return;
+
+		info->resume_up = true;
+		nfc->ops->dev_down(nfc);
+
+		ndev->target_active_prot = 0;
+	}
+
+	/*
+	 * A tag does not survive this, user space has to poll again. The chip
+	 * is off and user space frozen, nothing else changes the list.
+	 */
+	while (nfc->n_targets)
+		nfc_target_lost(nfc, nfc->targets[0].idx);
+}
+EXPORT_SYMBOL_GPL(st_nci_suspend);
+
+void st_nci_resume(struct nci_dev *ndev)
+{
+	struct st_nci_info *info = nci_get_drvdata(ndev);
+
+	if (info->resume_up)
+		queue_work(system_freezable_wq, &info->resume_work);
+}
+EXPORT_SYMBOL_GPL(st_nci_resume);
+
 int st_nci_probe(struct llt_ndlc *ndlc, int phy_headroom,
 		 int phy_tailroom, struct st_nci_se_status *se_status)
 {
@@ -271,6 +336,7 @@ int st_nci_probe(struct llt_ndlc *ndlc, int phy_headroom,
 	}
 	info->ndlc = ndlc;
 	init_completion(&info->mode_done);
+	INIT_WORK(&info->resume_work, st_nci_resume_work);
 
 	nci_set_drvdata(ndlc->ndev, info);
 
@@ -301,6 +367,8 @@ EXPORT_SYMBOL_GPL(st_nci_probe);
 void st_nci_remove(struct nci_dev *ndev)
 {
 	struct st_nci_info *info = nci_get_drvdata(ndev);
+
+	cancel_work_sync(&info->resume_work);
 
 	/* a raw NCI chip still has to answer when the core closes it */
 	if (!info->ndlc->raw_nci)

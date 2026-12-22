@@ -123,10 +123,15 @@ struct st_nci_info {
 
 	struct completion mode_done;	/* raw NCI: reset after mode set */
 
+	struct work_struct resume_work;
+	bool resume_up;		/* was up when the system went to sleep */
+
 	struct st_nci_se_info se_info;
 };
 
 void st_nci_remove(struct nci_dev *ndev);
+void st_nci_suspend(struct nci_dev *ndev);
+void st_nci_resume(struct nci_dev *ndev);
 int st_nci_probe(struct llt_ndlc *ndlc, int phy_headroom,
 		 int phy_tailroom, struct st_nci_se_status *se_status);
 

@@ -491,6 +491,29 @@ static void st_nci_i2c_remove(struct i2c_client *client)
 	ndlc_remove(phy->ndlc);
 }
 
+static int st_nci_i2c_suspend(struct device *dev)
+{
+	struct st_nci_i2c_phy *phy = dev_get_drvdata(dev);
+
+	if (phy->raw_nci)
+		st_nci_suspend(phy->ndlc->ndev);
+
+	return 0;
+}
+
+static int st_nci_i2c_resume(struct device *dev)
+{
+	struct st_nci_i2c_phy *phy = dev_get_drvdata(dev);
+
+	if (phy->raw_nci)
+		st_nci_resume(phy->ndlc->ndev);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(st_nci_i2c_pm_ops, st_nci_i2c_suspend,
+				st_nci_i2c_resume);
+
 static const struct i2c_device_id st_nci_i2c_id_table[] = {
 	{ .name = ST_NCI_DRIVER_NAME },
 	{ }
@@ -517,6 +540,7 @@ MODULE_DEVICE_TABLE(of, of_st_nci_i2c_match);
 static struct i2c_driver st_nci_i2c_driver = {
 	.driver = {
 		.name = ST_NCI_I2C_DRIVER_NAME,
+		.pm = pm_sleep_ptr(&st_nci_i2c_pm_ops),
 		.of_match_table = of_match_ptr(of_st_nci_i2c_match),
 		.acpi_match_table = ACPI_PTR(st_nci_i2c_acpi_match),
 	},

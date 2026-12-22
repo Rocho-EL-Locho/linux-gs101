@@ -102,13 +102,20 @@ static void llt_ndlc_send_queue(struct llt_ndlc *ndlc)
 		skb = skb_dequeue(&ndlc->send_q);
 		NDLC_DUMP_SKB("ndlc frame written", skb);
 		r = ndlc->ops->write(ndlc->phy_id, skb);
+		if (ndlc->raw_nci) {
+			/*
+			 * Without NDLC there is no retransmission. A lost
+			 * command times out in the NCI core; hard_fault would
+			 * block the chip until the driver is probed again.
+			 */
+			if (r < 0)
+				dev_err(ndlc->dev, "write failed: %d\n", r);
+			kfree_skb(skb);
+			continue;
+		}
 		if (r < 0) {
 			ndlc->hard_fault = r;
 			break;
-		}
-		if (ndlc->raw_nci) {
-			kfree_skb(skb);
-			continue;
 		}
 		time_sent = jiffies;
 		*(unsigned long *)skb->cb = time_sent;

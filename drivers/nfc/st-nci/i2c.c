@@ -12,6 +12,7 @@
 #include <linux/acpi.h>
 #include <linux/clk.h>
 #include <linux/interrupt.h>
+#include <linux/mutex.h>
 #include <linux/delay.h>
 #include <linux/nfc.h>
 #include <linux/of.h>
@@ -29,6 +30,7 @@
 
 #define ST_NCI_I2C_MIN_SIZE 4   /* PCB(1) + NCI Packet header(3) */
 #define ST_NCI_NCI_HDR_SIZE 3   /* raw NCI: MT/PBF/GID + OID + len */
+#define ST_NCI_IDLE_BYTE 0x7e   /* raw NCI: nothing to send */
 #define ST_NCI_I2C_MAX_SIZE 250 /* req 4.2.1 */
 
 enum st_nci_i2c_proto {
@@ -45,6 +47,7 @@ struct st_nci_i2c_phy {
 
 	bool irq_active;
 	bool raw_nci;
+	struct mutex raw_lock;	/* one raw frame at a time on the bus */
 
 	struct gpio_desc *gpiod_reset;
 
@@ -88,6 +91,34 @@ static void st_nci_i2c_disable(void *phy_id)
 }
 
 /*
+ * In standby the chip does not acknowledge its address until it is awake.
+ * Android's HAL tries three times, 4 ms apart, and again after 500 ms, as some
+ * chips are away for that long.
+ */
+static int st_nci_i2c_write_raw(struct st_nci_i2c_phy *phy, struct sk_buff *skb)
+{
+	int i, r;
+
+	for (i = 0; i < 6; i++) {
+		if (i == 3)
+			msleep(500);
+		else if (i)
+			usleep_range(4000, 5000);
+
+		mutex_lock(&phy->raw_lock);
+		r = i2c_master_send(phy->i2c_dev, skb->data, skb->len);
+		mutex_unlock(&phy->raw_lock);
+		if (r >= 0)
+			break;
+	}
+
+	if (r < 0)
+		return r;
+
+	return r == skb->len ? 0 : -EREMOTEIO;
+}
+
+/*
  * Writing a frame must not return the number of written bytes.
  * It must return either zero for success, or <0 for error.
  * In addition, it must not alter the skb
@@ -100,6 +131,9 @@ static int st_nci_i2c_write(void *phy_id, struct sk_buff *skb)
 
 	if (phy->ndlc->hard_fault != 0)
 		return phy->ndlc->hard_fault;
+
+	if (phy->raw_nci)
+		return st_nci_i2c_write_raw(phy, skb);
 
 	r = i2c_master_send(client, skb->data, skb->len);
 	if (r < 0) {  /* Retry, chip was in standby */
@@ -118,6 +152,69 @@ static int st_nci_i2c_write(void *phy_id, struct sk_buff *skb)
 }
 
 /*
+ * Reads a raw NCI frame and returns it in a newly allocated sk_buff.
+ *
+ * With nothing to send the chip answers a read with idle bytes (0x7e), and it
+ * may still put some of them in front of a frame. 0x7e cannot start a frame
+ * (a notification of the reserved group 0xe). Like Android's st21nfc driver
+ * and HAL, skip them and complete the header; dropping the header instead
+ * would shift all following reads.
+ *
+ * returns 0, or one of the errors of st_nci_i2c_read(), or
+ * -ENODATA : only idle bytes
+ */
+static int st_nci_i2c_read_raw(struct st_nci_i2c_phy *phy,
+			       struct sk_buff **skb)
+{
+	struct i2c_client *client = phy->i2c_dev;
+	u8 hdr[ST_NCI_NCI_HDR_SIZE];
+	int idle, len, r;
+
+	/* no command between the header and the payload */
+	guard(mutex)(&phy->raw_lock);
+
+	r = i2c_master_recv(client, hdr, sizeof(hdr));
+	if (r < 0) {  /* Retry, chip was in standby */
+		usleep_range(4000, 5000);
+		r = i2c_master_recv(client, hdr, sizeof(hdr));
+	}
+	if (r != sizeof(hdr))
+		return -EREMOTEIO;
+
+	for (idle = 0; idle < sizeof(hdr); idle++)
+		if (hdr[idle] != ST_NCI_IDLE_BYTE)
+			break;
+
+	if (idle == sizeof(hdr))
+		return -ENODATA;
+
+	if (idle) {
+		memmove(hdr, hdr + idle, sizeof(hdr) - idle);
+		r = i2c_master_recv(client, hdr + sizeof(hdr) - idle, idle);
+		if (r != idle)
+			return -EREMOTEIO;
+	}
+
+	len = hdr[2];
+	*skb = alloc_skb(sizeof(hdr) + len, GFP_KERNEL);
+	if (!*skb)
+		return -ENOMEM;
+
+	skb_put_data(*skb, hdr, sizeof(hdr));
+	if (!len)
+		return 0;
+
+	r = i2c_master_recv(client, skb_put(*skb, len), len);
+	if (r != len) {
+		kfree_skb(*skb);
+		*skb = NULL;
+		return -EREMOTEIO;
+	}
+
+	return 0;
+}
+
+/*
  * Reads an ndlc frame and returns it in a newly allocated sk_buff.
  * returns:
  * 0 : if received frame is complete
@@ -133,41 +230,8 @@ static int st_nci_i2c_read(struct st_nci_i2c_phy *phy,
 	u8 buf[ST_NCI_I2C_MAX_SIZE];
 	struct i2c_client *client = phy->i2c_dev;
 
-	if (phy->raw_nci) {
-		r = i2c_master_recv(client, buf, ST_NCI_NCI_HDR_SIZE);
-		if (r < 0) {
-			usleep_range(1000, 4000);
-			r = i2c_master_recv(client, buf, ST_NCI_NCI_HDR_SIZE);
-		}
-		if (r != ST_NCI_NCI_HDR_SIZE)
-			return -EREMOTEIO;
-
-		len = buf[2];
-		if (len > ST_NCI_I2C_MAX_SIZE) {
-			nfc_err(&client->dev, "invalid frame len\n");
-			return -EBADMSG;
-		}
-
-		*skb = alloc_skb(ST_NCI_NCI_HDR_SIZE + len, GFP_KERNEL);
-		if (!*skb)
-			return -ENOMEM;
-
-		skb_put(*skb, ST_NCI_NCI_HDR_SIZE);
-		memcpy((*skb)->data, buf, ST_NCI_NCI_HDR_SIZE);
-
-		if (!len)
-			return 0;
-
-		r = i2c_master_recv(client, buf, len);
-		if (r != len) {
-			kfree_skb(*skb);
-			return -EREMOTEIO;
-		}
-
-		skb_put(*skb, len);
-		memcpy((*skb)->data + ST_NCI_NCI_HDR_SIZE, buf, len);
-		return 0;
-	}
+	if (phy->raw_nci)
+		return st_nci_i2c_read_raw(phy, skb);
 
 	r = i2c_master_recv(client, buf, ST_NCI_I2C_MIN_SIZE);
 	if (r < 0) {  /* Retry, chip was in standby */
@@ -232,7 +296,7 @@ static irqreturn_t st_nci_irq_thread_fn(int irq, void *phy_id)
 	}
 
 	r = st_nci_i2c_read(phy, &skb);
-	if (r == -EREMOTEIO || r == -ENOMEM || r == -EBADMSG)
+	if (r == -EREMOTEIO || r == -ENOMEM || r == -EBADMSG || r == -ENODATA)
 		return IRQ_HANDLED;
 
 	ndlc_recv(phy->ndlc, skb);
@@ -271,6 +335,8 @@ static int st_nci_i2c_probe(struct i2c_client *client)
 	phy->i2c_dev = client;
 	phy->raw_nci = (uintptr_t)device_get_match_data(dev) ==
 			ST_NCI_I2C_PROTO_RAW_NCI;
+
+	mutex_init(&phy->raw_lock);
 
 	i2c_set_clientdata(client, phy);
 

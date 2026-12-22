@@ -95,6 +95,14 @@ config EXYNOS_CLKOUT
 	  status of the certains clocks from SoC, but it could also be tied to
 	  other devices as an input clock.
 
+config GS101_CLKOUT
+	tristate "Google GS101 clock output driver"
+	depends on COMMON_CLK_SAMSUNG && EXYNOS_PMU
+	select MFD_SYSCON
+	help
+	  Support for the CLKOUT0 pad of Google GS101. On the Pixel 6 it is the
+	  reference clock of the NFC controller.
+
 config EXYNOS_ACPM_CLK
 	tristate "Clock driver controlled via ACPM interface"
 	depends on EXYNOS_ACPM_PROTOCOL

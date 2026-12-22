@@ -1,5 +1,13 @@
 # Changelog
 
+## 7.3.9-r332 (2026-12-22)
+
+- Video codec (`gs101-mfc`): videos played in a loop no longer freeze. The firmware wants the picture buffers numbered
+  without gaps after each flush; the driver passed the V4L2 indices, and the firmware dropped every picture (error
+  0x21) if the client still held some at the flush, as Firefox does.
+- Video codec: choose the clocks like Android, from the median picture rate of the last 15 time stamps, the bit rate
+  and the time the firmware needs per picture. Streams with a high bit rate got too low a clock, above all after a seek.
+
 ## 7.3.9-r331 (2026-12-22)
 
 - Video codec (`gs101-mfc`): new driver for the Samsung MFC v14 of the Tensor gs101, as two stateful V4L2 mem2mem

@@ -867,6 +867,7 @@ static void mfc_dec_reset(struct mfc_ctx *ctx)
 	ctx->epoch = ctx->mdev->epoch;
 	ctx->state = MFC_ST_FREE;
 	mfc_dec_dpb_reset(ctx);
+	mfc_rate_reset(ctx);
 	ctx->wait_capture = false;
 }
 
@@ -918,8 +919,10 @@ static void mfc_dec_buf_queue(struct vb2_buffer *vb)
 {
 	struct mfc_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 
-	if (V4L2_TYPE_IS_OUTPUT(vb->type))
+	if (V4L2_TYPE_IS_OUTPUT(vb->type)) {
 		mfc_measure_rate(ctx, vb->timestamp);
+		mfc_measure_size(ctx, vb2_get_plane_payload(vb, 0));
+	}
 	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
 }
 

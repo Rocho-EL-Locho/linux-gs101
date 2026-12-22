@@ -804,6 +804,7 @@ static void mfc_enc_dst_done(struct mfc_ctx *ctx, u32 size, u32 flags,
 	if (!dst)
 		return;
 	vb2_set_plane_payload(&dst->vb2_buf, 0, size);
+	mfc_measure_size(ctx, size);
 	dst->field = V4L2_FIELD_NONE;
 	dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
 			V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_LAST);

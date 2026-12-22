@@ -16,6 +16,7 @@
 #include <media/videobuf2-v4l2.h>
 
 #define MFC_MAX_BUFFERS		32
+#define MFC_RATE_PICTURES	15
 #define MFC_MIN_WIDTH		16
 #define MFC_MIN_HEIGHT		16
 #define MFC_MAX_WIDTH		4096
@@ -164,9 +165,12 @@ struct mfc_ctx {
 	u32 num_mv;
 	u32 scratch_size;
 
-	/* pictures per second, from the time stamps of the OUTPUT buffers */
-	u64 last_ts;
-	u32 frame_us;
+	/* of the last OUTPUT time stamps and stream sizes, for the clocks */
+	u64 ts[MFC_RATE_PICTURES];
+	u32 bytes[MFC_RATE_PICTURES];
+	unsigned int num_ts;
+	unsigned int num_bytes;
+	unsigned int fps;		/* 0: not known yet */
 	bool active;
 };
 
@@ -214,6 +218,8 @@ void mfc_drain_cancel(struct mfc_ctx *ctx);
 void mfc_drained(struct mfc_ctx *ctx);
 void mfc_restart(struct mfc_ctx *ctx);
 void mfc_measure_rate(struct mfc_ctx *ctx, u64 ts);
+void mfc_measure_size(struct mfc_ctx *ctx, u32 bytes);
+void mfc_rate_reset(struct mfc_ctx *ctx);
 void mfc_ctx_activate(struct mfc_ctx *ctx, bool active);
 int mfc_ctx_init(struct mfc_ctx *ctx, struct mfc_dev *mdev, struct file *file,
 		 const struct mfc_ops *ops,

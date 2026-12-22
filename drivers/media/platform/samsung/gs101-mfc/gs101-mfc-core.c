@@ -22,6 +22,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/soc/samsung/gs101-mif.h>
+#include <linux/sort.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
 #include <media/videobuf2-dma-contig.h>
@@ -39,7 +40,9 @@
 #define MFC_READY_US		500000
 #define MFC_BUS_US		500000
 #define MFC_IDLE_MS		1000
-#define MFC_FRAME_US		16667	/* until the rate is known */
+#define MFC_DEFAULT_FPS		240	/* until the rate is known */
+#define MFC_DRIVER_US		500	/* per picture, on top of the firmware */
+#define MFC_MAX_LOAD		5480873	/* macroblocks per second */
 
 static unsigned int rate_khz;
 module_param(rate_khz, uint, 0644);
@@ -47,30 +50,48 @@ MODULE_PARM_DESC(rate_khz, "fixed codec clock in kHz (0 = from the load)");
 
 /*
  * Android's tables: codec and memory clock for a load in macroblocks per
- * second. The second one is for encoding without a decoder beside it.
+ * second, and the time the firmware needs for each picture at that clock. The
+ * second one is for encoding without a decoder beside it.
  */
 struct mfc_level {
 	u32 load;
 	u32 mfc, mif;		/* kHz */
+	u32 fw_us;
 };
 
 static const struct mfc_level mfc_levels[] = {
-	{ 0,       134000, 421000 },
-	{ 265147,  267000, 421000 },
-	{ 551811,  267000, 676000 },
-	{ 1202239, 356000, 1014000 },
-	{ 1887335, 465000, 1014000 },
-	{ 2088750, 664000, 1014000 },
+	{ 0,       134000, 421000,  2058 },
+	{ 265147,  267000, 421000,  1379 },
+	{ 551811,  267000, 676000,  1046 },
+	{ 1202239, 356000, 1014000, 732 },
+	{ 1887335, 465000, 1014000, 655 },
+	{ 2088750, 664000, 1539000, 479 },
+	{ 4385292, 711000, 1539000, 445 },
 };
 
 static const struct mfc_level mfc_enc_levels[] = {
-	{ 0,       134000, 421000 },
-	{ 265147,  267000, 421000 },
-	{ 551811,  267000, 676000 },
-	{ 1202239, 356000, 1014000 },
-	{ 1887335, 465000, 1014000 },
-	{ 2088750, 533000, 1539000 },
-	{ 2625764, 664000, 1539000 },
+	{ 0,       134000, 421000,  2058 },
+	{ 265147,  267000, 421000,  1379 },
+	{ 551811,  267000, 676000,  1046 },
+	{ 1202239, 356000, 1014000, 732 },
+	{ 1887335, 465000, 1014000, 655 },
+	{ 2088750, 533000, 1539000, 559 },
+	{ 2625764, 664000, 1539000, 479 },
+};
+
+/*
+ * The entropy decoder works per bit: the lowest codec clock for the bit rate.
+ * Android asks for 400, 534 and 666 MHz and gets the next step above.
+ */
+static const struct {
+	u32 kbps;
+	u32 mfc;		/* kHz */
+} mfc_bit_levels[] = {
+	{ 49152,  134000 },
+	{ 98304,  267000 },
+	{ 147456, 465000 },
+	{ 196608, 664000 },
+	{ U32_MAX, 711000 },
 };
 
 /* ---- memory ---- */
@@ -459,39 +480,71 @@ static const struct dev_pm_ops mfc_pm_ops = {
 
 /* ---- clocks ---- */
 
+static u32 mfc_kbps(struct mfc_ctx *ctx)
+{
+	unsigned int i, num = min(ctx->num_bytes, MFC_RATE_PICTURES);
+	u64 sum = 0;
+
+	/* As long as the picture rate is a guess, so is this */
+	if (!num || !ctx->fps)
+		return 0;
+	for (i = 0; i < num; i++)
+		sum += ctx->bytes[i];
+	sum = div_u64(sum * 8, num * 1024) * ctx->fps;
+	/* The other codecs take three times as long for a bit */
+	if (ctx->codec->fourcc != V4L2_PIX_FMT_H264 && ctx->codec->fourcc != V4L2_PIX_FMT_HEVC)
+		sum *= 3;
+	return min_t(u64, sum, U32_MAX);
+}
+
 void mfc_clocks_update(struct mfc_dev *mdev)
 {
 	const struct mfc_level *levels = mfc_enc_levels;
 	unsigned int i, num = ARRAY_SIZE(mfc_enc_levels);
+	unsigned int all_fps = 0;
 	struct mfc_ctx *ctx;
 	unsigned long rate;
-	u64 load = 0;
+	u64 hw_load = 0, kbps = 0, load;
+	u32 khz;
 
 	lockdep_assert_held(&mdev->hw_lock);
 
 	list_for_each_entry(ctx, &mdev->ctxs, list) {
 		u32 mbs = DIV_ROUND_UP(ctx->width, 16) * DIV_ROUND_UP(ctx->height, 16);
-		u64 one;
+		unsigned int fps = ctx->fps ?: MFC_DEFAULT_FPS;
 
 		if (!ctx->active)
 			continue;
-		one = div_u64((u64)mbs * USEC_PER_SEC, ctx->frame_us ?: MFC_FRAME_US);
-		load += div_u64(one * 100, ctx->ops->load(ctx));
+		hw_load += div_u64((u64)mbs * fps * 100, ctx->ops->load(ctx));
+		all_fps += fps;
+		kbps += mfc_kbps(ctx);
 		if (!ctx->ops->encoder) {
 			levels = mfc_levels;
 			num = ARRAY_SIZE(mfc_levels);
 		}
 	}
 
-	for (i = num - 1; i; i--)
-		if (load >= levels[i].load)
+	for (i = num - 1; ; i--) {
+		/* The hardware rests while firmware and driver work */
+		u64 idle_us = (u64)all_fps * (MFC_DRIVER_US + levels[i].fw_us);
+
+		load = MFC_MAX_LOAD;
+		if (idle_us < USEC_PER_SEC)
+			load = div_u64(hw_load * USEC_PER_SEC, USEC_PER_SEC - (u32)idle_us);
+		if (!i || load > levels[i].load)
 			break;
-	rate = (rate_khz ?: levels[i].mfc) * 1000UL;
+	}
+	khz = levels[i].mfc;
+	for (num = 0; kbps > mfc_bit_levels[num].kbps; num++)
+		if (num == ARRAY_SIZE(mfc_bit_levels) - 1)
+			break;
+	khz = max(khz, mfc_bit_levels[num].mfc);
+	rate = (rate_khz ?: khz) * 1000UL;
 	if (rate == mdev->rate && levels[i].mif == mdev->mif)
 		return;
 
-	dev_dbg(mdev->dev, "load %llu MB/s: codec %lu Hz, memory %u kHz\n", load, rate,
-		levels[i].mif);
+	dev_dbg(mdev->dev, "load %llu MB/s, %llu kbit/s: codec %lu Hz, memory %u kHz\n",
+		load, kbps, rate, levels[i].mif);
 	mdev->rate = rate;
 	mdev->mif = levels[i].mif;
 	if (pm_runtime_get_if_active(mdev->dev) > 0) {
@@ -658,20 +711,58 @@ void mfc_restart(struct mfc_ctx *ctx)
 		vb2_clear_last_buffer_dequeued(mfc_dst_vq(ctx));
 }
 
-/* Pictures per second, for the choice of the clocks */
+static int mfc_cmp_u64(const void *a, const void *b)
+{
+	return cmp_int(*(const u64 *)a, *(const u64 *)b);
+}
+
+/*
+ * Pictures per second, for the choice of the clocks. The time stamps come in
+ * decoding order and may jump: the median of the distances counts, like in
+ * Android, and it is only sorted into classes.
+ */
 void mfc_measure_rate(struct mfc_ctx *ctx, u64 ts)
 {
-	u64 diff = ts > ctx->last_ts ? ts - ctx->last_ts : ctx->last_ts - ts;
-	u32 us = div_u64(diff, NSEC_PER_USEC);
+	static const struct {
+		u32 us, fps;
+	} classes[] = {
+		{ 40000, 24 }, { 25000, 30 }, { 12500, 60 }, { 6940, 120 },
+		{ 4860, 180 }, { 3125, 240 }, { 0, 480 },
+	};
+	u64 t[MFC_RATE_PICTURES], us;
+	unsigned int i;
 
-	/* Time stamps come in decoding order: the smallest distance counts */
-	if (ctx->last_ts && us >= USEC_PER_SEC / 240 && us <= USEC_PER_SEC / 10) {
-		if (!ctx->frame_us || us < ctx->frame_us)
-			ctx->frame_us = us;
-		else
-			ctx->frame_us += (us - ctx->frame_us) / 64;
+	ctx->ts[ctx->num_ts++ % MFC_RATE_PICTURES] = ts;
+	if (ctx->num_ts < MFC_RATE_PICTURES)
+		return;
+
+	memcpy(t, ctx->ts, sizeof(t));
+	sort(t, MFC_RATE_PICTURES, sizeof(*t), mfc_cmp_u64, NULL);
+	for (i = 0; i < MFC_RATE_PICTURES - 1; i++)
+		t[i] = t[i + 1] - t[i];
+	sort(t, MFC_RATE_PICTURES - 1, sizeof(*t), mfc_cmp_u64, NULL);
+	us = div_u64(t[(MFC_RATE_PICTURES - 1) / 2], NSEC_PER_USEC);
+
+	for (i = 0; i < ARRAY_SIZE(classes); i++) {
+		if (us > classes[i].us) {
+			ctx->fps = classes[i].fps;
+			break;
+		}
 	}
-	ctx->last_ts = ts;
+}
+
+/* Bytes of a compressed picture */
+void mfc_measure_size(struct mfc_ctx *ctx, u32 bytes)
+{
+	ctx->bytes[ctx->num_bytes++ % MFC_RATE_PICTURES] = bytes;
+}
+
+/* Another stream follows */
+void mfc_rate_reset(struct mfc_ctx *ctx)
+{
+	ctx->num_ts = 0;
+	ctx->num_bytes = 0;
+	ctx->fps = 0;
 }
 
 /* Count the context for the clocks, or no longer */
@@ -682,8 +773,8 @@ void mfc_ctx_activate(struct mfc_ctx *ctx, bool active)
 	mutex_lock(&mdev->hw_lock);
 	ctx->active = active;
 	if (!active) {
-		ctx->last_ts = 0;
-		ctx->frame_us = 0;
+		/* After a seek the rate stays valid until there is a new one */
+		ctx->num_ts = 0;
 		mfc_clocks_update(mdev);
 	}
 	mutex_unlock(&mdev->hw_lock);

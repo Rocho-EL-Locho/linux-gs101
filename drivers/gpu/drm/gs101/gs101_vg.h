@@ -1,0 +1,87 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Video channel DPP L1 ("VG", phase 5f): formats, limits, colour matrix,
+ * scaler and rotation as register sequences, after Android's
+ * cal_9845/dpp_reg.c and exynos_drm_dpp.c. Pure, no hardware access:
+ * gs101_dpp.c runs the sequences, KUnit (gs101_vg_test.c) checks them.
+ *
+ * Local for the Pixel 6, not for upstream.
+ */
+#ifndef __GS101_VG_H__
+#define __GS101_VG_H__
+
+#include <linux/types.h>
+
+#include "gs101_seq.h"
+
+/* DPP channel numbers (Android: DPP_CHANNEL, L0-L5) */
+#define GS101_CH_UI		0	/* L0: RGB only, the surface */
+#define GS101_CH_VG		1	/* L1: YUV, scaler, rotation */
+#define GS101_CHANNELS		2	/* channels used by the driver */
+
+struct gs101_vg_fmt {
+	u32 fourcc;
+	u8 dma_fmt;		/* RDMA_IN_CTRL_0 */
+	u8 dpp_fmt;		/* DPP_COM_IO_CON */
+	u8 cpp;			/* bytes per luma sample */
+	u8 bpp;			/* bits per pixel for the bandwidth, incl. padding */
+	bool ten_bit;
+};
+
+/* enum dpp_rotate (dpp_cal.h): flips are applied before the 90 degree turn */
+#define GS101_VG_XFLIP		0x1
+#define GS101_VG_YFLIP		0x2
+#define GS101_VG_ROT		0x4
+
+struct gs101_vg_frame {
+	const struct gs101_vg_fmt *fmt;
+	u64 addr_y;
+	u64 addr_c;
+	u32 pitch_y;		/* bytes */
+	u32 pitch_c;
+	u32 buf_h;		/* lines of the luma plane */
+	u32 src_x;		/* whole pixels, not rotated */
+	u32 src_y;
+	u32 src_w;
+	u32 src_h;
+	s32 dst_x;		/* on the screen */
+	s32 dst_y;
+	u32 dst_w;
+	u32 dst_h;
+	u32 csc;		/* DPP_COM_CSC_CON (gs101_vg_csc) */
+	u8 rot;			/* GS101_VG_* (gs101_vg_rot) */
+};
+
+/* exynos_drm_dpp.c dpp_restriction, gs101-drm-dpu.dtsi scale_down/scale_up */
+#define GS101_VG_SRC_MIN	32	/* 16, doubled for YUV */
+#define GS101_VG_SRC_MAX	4096
+#define GS101_VG_SRC_H_ROT_MAX	2160
+#define GS101_VG_BUF_W_MAX	65534
+#define GS101_VG_BUF_H_MIN	16
+#define GS101_VG_BUF_H_MAX	8190
+#define GS101_VG_DST_MIN	16
+#define GS101_VG_DST_MAX	4096
+#define GS101_VG_SCALE_DOWN	4
+#define GS101_VG_SCALE_UP	8
+
+#define GS101_VG_COMMIT_OPS	16
+#define GS101_VG_COEFS		216	/* (8 + 4 taps) * 9 phases * luma/chroma */
+
+const struct gs101_vg_fmt *gs101_vg_format(u32 fourcc);
+u32 gs101_vg_csc(unsigned int drm_encoding, unsigned int drm_range);
+u8 gs101_vg_rot(unsigned int drm_rotation);
+bool gs101_vg_is_scaled(const struct gs101_vg_frame *f);
+int gs101_vg_check(const struct gs101_vg_frame *f, u32 mode_w, u32 mode_h,
+		   const char **why);
+u32 gs101_vg_h_ratio(const struct gs101_vg_frame *f);
+u32 gs101_vg_v_ratio(const struct gs101_vg_frame *f);
+unsigned int gs101_vg_coef_set(u32 ratio);
+void gs101_vg_coef(unsigned int i, unsigned int h_set, unsigned int v_set,
+		   u16 *off, u32 *val);
+
+int gs101_vg_init_seq(struct gs101_seq_op *ops, size_t max);
+int gs101_vg_commit_seq(const struct gs101_vg_frame *f, struct gs101_seq_op *ops,
+			size_t max);
+int gs101_vg_idle_seq(struct gs101_seq_op *ops, size_t max);
+
+#endif

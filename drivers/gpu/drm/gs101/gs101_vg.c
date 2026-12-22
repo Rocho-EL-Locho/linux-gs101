@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Video channel DPP L1 (gs101_vg.h). Order and values after Android's
+ * cal_9845/dpp_reg.c (dpp_reg_init 804-845, dpp_reg_configure_params
+ * 909-964, dpp_reg_deinit 847-894), limits after exynos_drm_dpp.c
+ * (dpp_check_scale 657-700, dpp_check_size 702-768).
+ *
+ * Local for the Pixel 6, not for upstream.
+ */
+#include <linux/array_size.h>
+#include <linux/bits.h>
+#include <linux/build_bug.h>
+#include <linux/errno.h>
+#include <linux/math.h>
+#include <linux/wordpart.h>
+#include <drm/drm_blend.h>
+#include <drm/drm_color_mgmt.h>
+#include <drm/drm_fourcc.h>
+
+#include "gs101_decon_seq.h"
+#include "gs101_hw.h"
+#include "gs101_regs.h"
+#include "gs101_vg.h"
+#include "gs101_vg_coef.h"
+
+/*
+ * exynos_drm_format.c: NV12, NV21, P010. The bandwidth counts the padding of
+ * P010 (15 + 9 bits). P010 is prepared (step 9), no plane offers it yet.
+ */
+static const struct gs101_vg_fmt gs101_vg_fmts[] = {
+	{ DRM_FORMAT_NV12, IDMA_IMG_FORMAT_NV12, DPP_IMG_FORMAT_YUV420_8P, 1, 12, false },
+	{ DRM_FORMAT_NV21, IDMA_IMG_FORMAT_NV21, DPP_IMG_FORMAT_YUV420_8P, 1, 12, false },
+	{ DRM_FORMAT_P010, IDMA_IMG_FORMAT_YUV420_P010, DPP_IMG_FORMAT_YUV420_P010, 2, 24, true },
+};
+
+/* NULL = not a video format (RGB goes to channel L0) */
+const struct gs101_vg_fmt *gs101_vg_format(u32 fourcc)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(gs101_vg_fmts); i++)
+		if (gs101_vg_fmts[i].fourcc == fourcc)
+			return &gs101_vg_fmts[i];
+	return NULL;
+}
+
+/* dpp_reg_set_csc_params(): hardwired matrix, limited range is the default */
+u32 gs101_vg_csc(unsigned int drm_encoding, unsigned int drm_range)
+{
+	u32 type;
+
+	switch (drm_encoding) {
+	case DRM_COLOR_YCBCR_BT709:
+		type = 1;
+		break;
+	case DRM_COLOR_YCBCR_BT2020:
+		type = 2;
+		break;
+	default:
+		type = 0;
+		break;
+	}
+	return DPP_CSC_TYPE(type) |
+	       (drm_range == DRM_COLOR_YCBCR_FULL_RANGE ? DPP_CSC_RANGE_FULL : 0);
+}
+
+/* dpp_convert_plane_state_to_config(): everything expressed as flips + 90 degrees */
+u8 gs101_vg_rot(unsigned int drm_rotation)
+{
+	unsigned int r = drm_rotation_simplify(drm_rotation,
+					       DRM_MODE_ROTATE_0 | DRM_MODE_ROTATE_90 |
+					       DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y);
+
+	return (r & DRM_MODE_ROTATE_90 ? GS101_VG_ROT : 0) |
+	       (r & DRM_MODE_REFLECT_X ? GS101_VG_XFLIP : 0) |
+	       (r & DRM_MODE_REFLECT_Y ? GS101_VG_YFLIP : 0);
+}
+
+/* Source size as the scaler sees it: behind the rotator */
+static u32 gs101_vg_scl_w(const struct gs101_vg_frame *f)
+{
+	return f->rot & GS101_VG_ROT ? f->src_h : f->src_w;
+}
+
+static u32 gs101_vg_scl_h(const struct gs101_vg_frame *f)
+{
+	return f->rot & GS101_VG_ROT ? f->src_w : f->src_h;
+}
+
+bool gs101_vg_is_scaled(const struct gs101_vg_frame *f)
+{
+	return gs101_vg_scl_w(f) != f->dst_w || gs101_vg_scl_h(f) != f->dst_h;
+}
+
+/*
+ * What the channel cannot do. @why names the reason for the debug log; the
+ * compositor then falls back to the GPU. Stricter than Android in one point:
+ * the destination must lie completely on the screen (there the HWC clips).
+ */
+int gs101_vg_check(const struct gs101_vg_frame *f, u32 mode_w, u32 mode_h,
+		   const char **why)
+{
+	bool rot = f->rot & GS101_VG_ROT;
+	u32 buf_w, sw, sh;
+
+	*why = "format";
+	if (!f->fmt)
+		return -EINVAL;
+
+	*why = "pitch";
+	if (f->pitch_y != f->pitch_c || f->pitch_y % f->fmt->cpp)
+		return -EINVAL;
+	buf_w = f->pitch_y / f->fmt->cpp;	/* no stride register, like L0 */
+
+	*why = "source alignment";
+	if ((f->src_x | f->src_y | f->src_w | f->src_h | buf_w | f->buf_h) & 1)
+		return -EINVAL;
+
+	*why = "source size";
+	if (f->src_w < GS101_VG_SRC_MIN || f->src_w > GS101_VG_SRC_MAX ||
+	    f->src_h < GS101_VG_SRC_MIN ||
+	    f->src_h > (rot ? GS101_VG_SRC_H_ROT_MAX : GS101_VG_SRC_MAX) ||
+	    buf_w > GS101_VG_BUF_W_MAX ||
+	    f->buf_h < GS101_VG_BUF_H_MIN || f->buf_h > GS101_VG_BUF_H_MAX)
+		return -EINVAL;
+
+	*why = "source outside the buffer";
+	if ((u64)f->src_x + f->src_w > buf_w || (u64)f->src_y + f->src_h > f->buf_h)
+		return -EINVAL;
+
+	*why = "destination size";
+	if (f->dst_w < GS101_VG_DST_MIN || f->dst_w > GS101_VG_DST_MAX ||
+	    f->dst_h < GS101_VG_DST_MIN || f->dst_h > GS101_VG_DST_MAX)
+		return -EINVAL;
+
+	*why = "destination off the screen";
+	if (f->dst_x < 0 || f->dst_y < 0 ||
+	    (u64)f->dst_x + f->dst_w > mode_w || (u64)f->dst_y + f->dst_h > mode_h)
+		return -EINVAL;
+
+	*why = "scaling factor";
+	sw = gs101_vg_scl_w(f);
+	sh = gs101_vg_scl_h(f);
+	if (sw > f->dst_w * GS101_VG_SCALE_DOWN || sh > f->dst_h * GS101_VG_SCALE_DOWN ||
+	    sw * GS101_VG_SCALE_UP < f->dst_w || sh * GS101_VG_SCALE_UP < f->dst_h)
+		return -EINVAL;
+
+	/* 32-bit base registers, the whole plane must be below 4 GiB */
+	*why = "address";
+	if (gs101_dpp_check_addr(f->addr_y, (u64)f->pitch_y * f->buf_h) ||
+	    gs101_dpp_check_addr(f->addr_c, (u64)f->pitch_c * f->buf_h / 2))
+		return -EINVAL;
+
+	*why = NULL;
+	return 0;
+}
+
+/* DPP_SCL_MAIN_H/V_RATIO: source / destination in 4.20, exynos_drm_dpp.c:462-468 */
+u32 gs101_vg_h_ratio(const struct gs101_vg_frame *f)
+{
+	return mult_frac(1U << 20, gs101_vg_scl_w(f), f->dst_w);
+}
+
+u32 gs101_vg_v_ratio(const struct gs101_vg_frame *f)
+{
+	return mult_frac(1U << 20, gs101_vg_scl_h(f), f->dst_h);
+}
+
+/* dpp_reg_set_h_coef()/_v_coef(): filter by reduction, DPP_SC_RATIO_* are 8/8 ... 8/3 */
+unsigned int gs101_vg_coef_set(u32 ratio)
+{
+	unsigned int set;
+
+	for (set = 0; set < GS101_VG_COEF_SETS - 1; set++)
+		if (ratio <= (1U << 20) * 8 / (8 - set))
+			break;
+	return set;
+}
+
+/*
+ * Coefficient register @i of GS101_VG_COEFS: first all horizontal ones, then
+ * the vertical ones, luma and chroma the same. Not part of the sequence
+ * because of the number; the driver writes them only when the set changes.
+ * The value is sign-extended like in the CAL.
+ */
+void gs101_vg_coef(unsigned int i, unsigned int h_set, unsigned int v_set,
+		   u16 *off, u32 *val)
+{
+	const unsigned int h = GS101_VG_PHASES * GS101_VG_H_TAPS * 2;
+	unsigned int n, s, x;
+
+	BUILD_BUG_ON(GS101_VG_PHASES * (GS101_VG_H_TAPS + GS101_VG_V_TAPS) * 2 != GS101_VG_COEFS);
+
+	if (i < h) {
+		n = i / (GS101_VG_H_TAPS * 2);
+		s = i / 2 % GS101_VG_H_TAPS;
+		x = i % 2;
+		*off = DPP_H_COEF(n, s, x);
+		*val = gs101_vg_h_coef_8t[h_set][n][s];
+	} else {
+		i -= h;
+		n = i / (GS101_VG_V_TAPS * 2);
+		s = i / 2 % GS101_VG_V_TAPS;
+		x = i % 2;
+		*off = DPP_V_COEF(n, s, x);
+		*val = gs101_vg_v_coef_4t[v_set][n][s];
+	}
+}
+
+/*
+ * dpp_reg_init(): like gs101_dpp_init_seq() for L0, but with all IRQs on as
+ * on Android - on this channel the driver requests them.
+ */
+int gs101_vg_init_seq(struct gs101_seq_op *ops, size_t max)
+{
+	int n = gs101_dpp_init_seq(ops, max);
+	struct gs101_seq s = { .ops = ops, .max = max };
+
+	if (n < 0)
+		return n;
+	s.n = n;
+	/* masks 0, pending status cleared by the read-modify-write of the CAL */
+	seq_w(&s, GS101_RG_DMA, RDMA_IRQ, IDMA_ALL_IRQ_CLEAR | IDMA_IRQ_ENABLE);
+	seq_w(&s, GS101_RG_DPP, DPP_COM_IRQ_STATUS, DPP_ALL_IRQ);
+	seq_w(&s, GS101_RG_DPP, DPP_COM_IRQ_MASK, 0);
+	seq_w(&s, GS101_RG_DPP, DPP_COM_IRQ_CON, 1);
+	return seq_end(&s);
+}
+
+/* dpp_reg_configure_params() for YUV without compression, coefficients apart */
+int gs101_vg_commit_seq(const struct gs101_vg_frame *f, struct gs101_seq_op *ops,
+			size_t max)
+{
+	struct gs101_seq s = { .ops = ops, .max = max };
+	bool rot = f->rot & GS101_VG_ROT;
+
+	if (!f->fmt || !f->dst_w || !f->dst_h)
+		return -EINVAL;
+	seq_w(&s, GS101_RG_DPP, DPP_COM_CSC_CON, f->csc);
+	seq_w(&s, GS101_RG_DPP, DPP_SCL_MAIN_H_RATIO, gs101_vg_h_ratio(f));
+	seq_w(&s, GS101_RG_DPP, DPP_SCL_MAIN_V_RATIO, gs101_vg_v_ratio(f));
+	/* the rotator works on the source, the DPP sees the rotated size */
+	seq_w(&s, GS101_RG_DMA, RDMA_SRC_OFFSET, gs101_rdma_size(f->src_x, f->src_y));
+	seq_w(&s, GS101_RG_DMA, RDMA_SRC_SIZE,
+	      gs101_rdma_size(f->pitch_y / f->fmt->cpp, f->buf_h));
+	seq_w(&s, GS101_RG_DMA, RDMA_IMG_SIZE, gs101_rdma_size(f->src_w, f->src_h));
+	seq_w(&s, GS101_RG_DPP, DPP_COM_IMG_SIZE,
+	      rot ? gs101_rdma_size(f->src_h, f->src_w) : gs101_rdma_size(f->src_w, f->src_h));
+	seq_w(&s, GS101_RG_DPP, DPP_SCL_SCALED_IMG_SIZE, gs101_rdma_size(f->dst_w, f->dst_h));
+	seq_w(&s, GS101_RG_DMA, RDMA_BASEADDR_Y8, lower_32_bits(f->addr_y));
+	seq_w(&s, GS101_RG_DMA, RDMA_BASEADDR_C8, lower_32_bits(f->addr_c));
+	seq_rmw(&s, GS101_RG_DMA, RDMA_IN_CTRL_0,
+		IDMA_IMG_FORMAT_MASK | IDMA_SBWC_LOSSY | IDMA_ROT_MASK | IDMA_CSET_EN |
+		IDMA_SBWC_EN | IDMA_AFBC_EN | IDMA_BLOCK_EN,
+		IDMA_IMG_FORMAT(f->fmt->dma_fmt) | IDMA_ROT(f->rot));
+	seq_w(&s, GS101_RG_DPP, DPP_COM_IO_CON,
+	      f->fmt->dpp_fmt | (f->fmt->ten_bit ? DPP_BPC_MODE_10BPC : 0));
+	return seq_end(&s);
+}
+
+/*
+ * dpp_reg_deinit(..., reset = false): the channel leaves the window plan while
+ * the DECON keeps running. Android does not reset here either; the reset
+ * follows after the DECON stop (gs101_dpp_stop_seq).
+ */
+int gs101_vg_idle_seq(struct gs101_seq_op *ops, size_t max)
+{
+	struct gs101_seq s = { .ops = ops, .max = max };
+
+	seq_rmw(&s, GS101_RG_DMA, RDMA_IRQ, IDMA_ALL_IRQ_CLEAR, IDMA_ALL_IRQ_CLEAR);
+	seq_rmw(&s, GS101_RG_DMA, RDMA_IRQ, IDMA_ALL_IRQ_MASK, IDMA_ALL_IRQ_MASK);
+	seq_rmw(&s, GS101_RG_DPP, DPP_COM_IRQ_STATUS, DPP_ALL_IRQ, DPP_ALL_IRQ);
+	seq_rmw(&s, GS101_RG_DPP, DPP_COM_IRQ_MASK, DPP_ALL_IRQ, DPP_ALL_IRQ);
+	return seq_end(&s);
+}

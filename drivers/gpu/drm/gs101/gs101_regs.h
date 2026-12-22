@@ -289,4 +289,55 @@
 #define SYSREG_DISP_MEMCLK		0x0108
 #define SYSREG_DISP_BLK_SIZE		0x1000
 
+/*
+ * Phase 5f: second window and video channel DPP L1 (cal_9845/regs-decon.h,
+ * regs-dpp.h, regs-hdr.h of Android). Only L1/L3/L5 have CSC, scaler and the
+ * large HDR block.
+ */
+#define SHD_REG_UP_REQ_WINS		GENMASK(5, 0)	/* SHD_REG_UP_REQ_FOR_DECON */
+#define WIN_SECURE_CON			0x0000
+/* WIN_FUNC_CON_0: alpha1[31:24] alpha0[23:16] func[11:8] mult_src_sel[1:0] */
+#define  WIN_ALPHA0(v)			((u32)(v) << 16)
+#define  WIN_FUNC_USER_DEFINED		(0xDU << 8)
+#define  WIN_ALPHA_MULT_SRC_AF		2
+/* WIN_FUNC_CON_1: factor of foreground/background colour (D) and alpha (A) */
+#define  WIN_COEF(fgd, bgd, fga, bga)	((u32)(fgd) << 24 | (bgd) << 16 | (fga) << 8 | (bga))
+#define  WIN_COEF_ZERO			0x0	/* enum decon_win_alpha_coef */
+#define  WIN_COEF_ONE			0x1
+#define  WIN_COEF_PLANE_ALPHA0		0x6
+#define  WIN_COEF_ALPHA_MULT		0xA
+#define  WIN_COEF_1_M_ALPHA_MULT	0xB
+/* WINCON */
+#define  WIN_CHMAP(ch)			(((ch) & 0x7) << 4)
+#define  WIN_MAPCOLOR_EN		BIT(1)
+/* WIN_COLORMAP_0: A[23:16] R[9:0]; WIN_COLORMAP_1: G[25:16] B[9:0] */
+
+/* DPU_DMA */
+#define RDMA_MST_SECURITY		0x0200
+#define RDMA_SLV_SECURITY		0x0204
+#define RDMA_CONFIG_ERR_STATUS		0x0740
+#define  IDMA_IRQ_ENABLE		BIT(0)
+#define  IDMA_IMG_FORMAT_NV21		24
+#define  IDMA_IMG_FORMAT_NV12		25
+#define  IDMA_IMG_FORMAT_YUV420_P010	29
+#define  IDMA_ROT(v)			((v) << 4)
+
+/* DPP: common */
+#define DPP_COM_TZPC			0x0034
+#define  DPP_BPC_MODE_10BPC		BIT(6)
+#define  DPP_IMG_FORMAT_YUV420_8P	2
+#define  DPP_IMG_FORMAT_YUV420_P010	3
+#define DPP_COM_CSC_CON			0x0040
+#define  DPP_CSC_TYPE(v)		((v) << 2)	/* 0 = 601, 1 = 709, 2 = 2020, 3 = P3 */
+#define  DPP_CSC_RANGE_FULL		BIT(1)
+#define  DPP_CSC_MODE_CUSTOMIZED	BIT(0)		/* never set: hardwired matrices */
+
+/* DPP: scaler */
+#define DPP_SCL_SCALED_IMG_SIZE		0x0200
+#define DPP_SCL_MAIN_H_RATIO		0x0204
+#define DPP_SCL_MAIN_V_RATIO		0x0208
+/* @n phase 0-8, @s tap 0-7 (h) or 0-3 (v), @x 0 = luma, 1 = chroma */
+#define DPP_H_COEF(n, s, x)		(0x2A0 + (n) * 0x4 + (s) * 0x24 + (x) * 0x1B0)
+#define DPP_V_COEF(n, s, x)		(0x210 + (n) * 0x4 + (s) * 0x24 + (x) * 0x1B0)
+
 #endif

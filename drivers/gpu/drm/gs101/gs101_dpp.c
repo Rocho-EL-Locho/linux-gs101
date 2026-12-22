@@ -86,6 +86,7 @@ struct gs101_dpp_ch {
 	int irq_dpp;
 	bool irqs_on;			/* commit path */
 	bool pattern_on;		/* reads the test pattern instead of the memory */
+	bool insecure;			/* not ours since the domain came on, not touched */
 	bool coefs_valid;		/* scaler coefficients written since the reset */
 	u8 h_set;
 	u8 v_set;
@@ -123,7 +124,8 @@ bool gs101_dpp_vg_usable(struct gs101_dpp *dpp)
 {
 	const struct gs101_dpp_ch *ch = &dpp->ch[GS101_CH_VG];
 
-	return ch->dma && READ_ONCE(ch->irqs.errors_since_reset) <= GS101_VG_MAX_ERRORS;
+	return ch->dma && !READ_ONCE(ch->insecure) &&
+	       READ_ONCE(ch->irqs.errors_since_reset) <= GS101_VG_MAX_ERRORS;
 }
 
 static int gs101_dpp_show(struct seq_file *s, void *data)
@@ -223,7 +225,8 @@ static int gs101_dpp1_show(struct seq_file *s, void *data)
 		   READ_ONCE(l1->irqs.dpp_frames));
 	seq_printf(s, "Fehler             %u (seit Reset %u%s; zuletzt 0x%08x, Ursache 0x%08x)\n",
 		   READ_ONCE(l1->irqs.errors), READ_ONCE(l1->irqs.errors_since_reset),
-		   gs101_dpp_vg_usable(dpp) ? "" : ", gesperrt",
+		   gs101_dpp_vg_usable(dpp) ? "" :
+		   READ_ONCE(l1->insecure) ? ", gesperrt: Sicherheitsregister" : ", gesperrt",
 		   READ_ONCE(l1->irqs.last_error), READ_ONCE(l1->irqs.last_cfg));
 	seq_printf(s, "Recovery           %u\n", READ_ONCE(l1->irqs.recoveries));
 	seq_printf(s, "Skalierer          Satz %u/%u%s, %u× geschrieben\n", l1->h_set, l1->v_set,
@@ -435,16 +438,35 @@ static void gs101_dpp_vg_coefs(struct gs101_dpp_ch *ch, u8 h_set, u8 v_set)
 }
 
 /*
+ * Before the first write after a reset or after the domain was off.
+ *
+ * EL3 sets the security registers up again when the domain comes on; Android
+ * expects bit 0 set for a normal channel (exynos_drm_dpp.c:585-587,
+ * dma_reg_is_mst_security_enabled()). If it is not, neither the registers nor
+ * the DMA are ours: leave the channel alone until the domain was off again.
+ *
  * dpp_reg_init() (dpp_reg.c:804-812): "sometimes the hardware state of DPU_DMA
  * is not cleaned up normally" by the bootloader - a pending deadlock is reset
  * away first. The channel is in no window here, so nothing is reading.
  */
-static void gs101_dpp_vg_first(struct gs101_dpp *dpp, struct gs101_dpp_ch *ch)
+static int gs101_dpp_vg_first(struct gs101_dpp *dpp, struct gs101_dpp_ch *ch)
 {
-	if (!(readl(ch->dma + RDMA_IRQ) & IDMA_IRQ_DEADLOCK))
-		return;
-	dev_info(dpp->dev, "L1 mit gemeldetem Deadlock übernommen, Reset\n");
-	gs101_seq_run(&ch->seq, ch->stop_seq.ops, ch->stop_seq.n, "DPP-Reset L1", true);
+	u32 mst = readl(ch->dma + RDMA_MST_SECURITY);
+	u32 slv = readl(ch->dma + RDMA_SLV_SECURITY);
+	u32 tzpc = readl(ch->dpp + DPP_COM_TZPC);
+
+	if (!(mst & slv & tzpc & BIT(0))) {
+		WRITE_ONCE(ch->insecure, true);
+		dev_warn_ratelimited(dpp->dev,
+				     "L1 gesperrt (MST 0x%x, SLV 0x%x, TZPC 0x%x): Videos über die GPU\n",
+				     mst, slv, tzpc);
+		return -EACCES;
+	}
+	if (readl(ch->dma + RDMA_IRQ) & IDMA_IRQ_DEADLOCK) {
+		dev_info(dpp->dev, "L1 mit gemeldetem Deadlock übernommen, Reset\n");
+		gs101_seq_run(&ch->seq, ch->stop_seq.ops, ch->stop_seq.n, "DPP-Reset L1", true);
+	}
+	return 0;
 }
 
 /* Test pattern instead of memory (debugfs "dpp1_muster"), untouched while never used */
@@ -492,8 +514,8 @@ void gs101_dpp_update(struct gs101_dpp *dpp, struct drm_plane_state *ps)
 		/* Phase 5d.2: reference and clocks before the first register access */
 		if (gs101_pd_on(&dpp->pd))
 			return;
-		if (vg && ch->state == GS101_DPP_OFF)
-			gs101_dpp_vg_first(dpp, ch);
+		if (vg && ch->state == GS101_DPP_OFF && gs101_dpp_vg_first(dpp, ch))
+			return;
 		if (gs101_seq_run(&ch->seq, ch->init_seq.ops, ch->init_seq.n,
 				  "DPP-Init", false))
 			return;
@@ -560,6 +582,8 @@ void gs101_dpp_stop(struct gs101_dpp *dpp)
 
 	for (i = 0; i < GS101_CHANNELS; i++)
 		gs101_dpp_ch_stop(dpp, &dpp->ch[i]);
+	/* a new look when the domain comes on again (gs101_dpp_vg_first) */
+	WRITE_ONCE(dpp->ch[GS101_CH_VG].insecure, false);
 	/*
 	 * Phase 5d.2: stopped and reset - drop the reference (DECON drops
 	 * last); runtime suspend switches the clocks off

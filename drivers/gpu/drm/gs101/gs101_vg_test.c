@@ -497,6 +497,34 @@ static void gs101_test_win_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_win_test_parse("above 0 0 1 1 0 9", &t), -EINVAL);
 }
 
+/* A video channel that cannot be set up costs the video, not the frame */
+static void gs101_test_plan_drop(struct kunit *test)
+{
+	struct gs101_plan_plane p[GS101_PLANES] = {
+		{ .visible = true, .has_alpha = true, .zpos = 1, .alpha = DRM_BLEND_ALPHA_OPAQUE,
+		  .blend = DRM_MODE_BLEND_PREMULTI, .w = GS101_MODE_W, .h = GS101_MODE_H },
+		{ .visible = true, .yuv = true, .alpha = DRM_BLEND_ALPHA_OPAQUE,
+		  .y = 896, .w = 1080, .h = 608 },
+	};
+	struct gs101_plan plan, before;
+	const char *why;
+
+	KUNIT_ASSERT_EQ(test, gs101_plan_make(p, GS101_MODE_W, GS101_MODE_H, &plan, &why), 0);
+	KUNIT_EXPECT_TRUE(test, gs101_plan_drop(&plan, GS101_CH_VG));
+	KUNIT_EXPECT_EQ(test, plan.channels, BIT(GS101_CH_UI));
+	KUNIT_EXPECT_TRUE(test, plan.win[0].on);
+	KUNIT_EXPECT_FALSE(test, plan.win[1].on);
+	KUNIT_EXPECT_EQ(test, plan.plane_ch[0], GS101_CH_UI);
+	KUNIT_EXPECT_EQ(test, plan.plane_ch[1], -1);
+
+	/* the video alone: nothing would be left */
+	p[0].visible = false;
+	KUNIT_ASSERT_EQ(test, gs101_plan_make(p, GS101_MODE_W, GS101_MODE_H, &plan, &why), 0);
+	before = plan;
+	KUNIT_EXPECT_FALSE(test, gs101_plan_drop(&plan, GS101_CH_VG));
+	KUNIT_EXPECT_TRUE(test, gs101_plan_same_windows(&plan, &before));
+}
+
 static void gs101_test_plan_limits(struct kunit *test)
 {
 	struct gs101_plan_plane p[GS101_PLANES];
@@ -669,6 +697,7 @@ static struct kunit_case gs101_vg_cases[] = {
 	KUNIT_CASE(gs101_test_vg_fault),
 	KUNIT_CASE(gs101_test_plan_alone),
 	KUNIT_CASE(gs101_test_plan_two),
+	KUNIT_CASE(gs101_test_plan_drop),
 	KUNIT_CASE(gs101_test_plan_limits),
 	KUNIT_CASE(gs101_test_win_test),
 	KUNIT_CASE(gs101_test_bts),

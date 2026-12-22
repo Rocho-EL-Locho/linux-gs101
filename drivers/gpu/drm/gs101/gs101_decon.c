@@ -224,6 +224,7 @@ struct gs101_decon {
 	struct gs101_plan plan;
 	struct gs101_bts_need need;	/* of the last commit, for debugfs */
 	unsigned int plan_writes;
+	unsigned int vg_dropped;	/* frames without the video, channel not ready */
 	/* debugfs tests of phase 5f, under reg_lock */
 	struct gs101_win_test win_test;
 	struct gs101_crc crc;
@@ -417,6 +418,7 @@ static int gs101_decon_plan_show(struct seq_file *s, void *data)
 
 	seq_printf(s, "video_ebene    %d\n", READ_ONCE(gs101_video_ebene));
 	seq_printf(s, "Fenster geschrieben %u×\n", decon->plan_writes);
+	seq_printf(s, "Bilder ohne Video   %u (Kanal nicht eingerichtet)\n", decon->vg_dropped);
 	for (i = 0; i < ARRAY_SIZE(p.win); i++) {
 		const struct gs101_win *w = &p.win[i];
 
@@ -1322,6 +1324,18 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 		gs101_decon_einrichten(decon, GS101_DECON_ACT_STOP_RESET_INIT);
 		dev_info_ratelimited(decon->dev, "Stopp im Flush nachgeholt: %s\n",
 				     gs101_decon_state_name[decon->state]);
+	}
+
+	/*
+	 * Phase 5f: a video channel that could not be set up only costs the
+	 * video, not the frame. The next new picture is rejected if the channel
+	 * stays unusable, and the compositor takes the GPU.
+	 */
+	if ((plan.channels & BIT(GS101_CH_VG)) &&
+	    !gs101_dpp_ready(decon->dpp, BIT(GS101_CH_VG)) &&
+	    gs101_plan_drop(&plan, GS101_CH_VG)) {
+		decon->vg_dropped++;
+		dev_warn_ratelimited(decon->dev, "Bild ohne Video: L1 nicht eingerichtet\n");
 	}
 
 	/*

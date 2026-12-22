@@ -163,9 +163,11 @@ static int gs101_plane_check_yuv(const struct drm_plane_state *ps,
 		return ret;
 	/*
 	 * The switches apply to new pictures. The same picture again must pass,
-	 * otherwise the driver could not leave the hibernation with it.
+	 * otherwise the driver could not leave the hibernation with it. Nor may
+	 * they keep the display dark after the system sleep, where the saved
+	 * state comes back.
 	 */
-	if (ps->fb != old->fb) {
+	if (ps->fb != old->fb && !ps->state->duplicated) {
 		*why = "video_ebene=0";
 		if (!READ_ONCE(gs101_video_ebene))
 			return -EINVAL;

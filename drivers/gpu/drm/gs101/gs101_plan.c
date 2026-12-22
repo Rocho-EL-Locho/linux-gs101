@@ -147,6 +147,22 @@ void gs101_plan_default(struct gs101_plan *plan)
 	plan->plane_ch[1] = -1;
 }
 
+bool gs101_plan_drop(struct gs101_plan *plan, u8 ch)
+{
+	unsigned int i;
+
+	if (!(plan->channels & ~BIT(ch)))
+		return false;
+	for (i = 0; i < GS101_PLANES; i++) {
+		if (plan->win[i].on && plan->win[i].ch == ch)
+			memset(&plan->win[i], 0, sizeof(plan->win[i]));
+		if (plan->plane_ch[i] == ch)
+			plan->plane_ch[i] = -1;
+	}
+	plan->channels &= ~BIT(ch);
+	return true;
+}
+
 /* "off", "user", "below X Y W H RRGGBB" or "above X Y W H RRGGBB" */
 int gs101_win_test_parse(const char *buf, struct gs101_win_test *t)
 {

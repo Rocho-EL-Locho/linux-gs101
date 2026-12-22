@@ -559,6 +559,7 @@ static void gs101_drm_shutdown(struct platform_device *pdev)
 		return;
 	gs101_hiber_suspend(gs101_decon_hiber(drm_crtc_from_index(drm, 0)));
 	drm_atomic_helper_shutdown(drm);
+	gs101_qos_release();
 }
 
 /*
@@ -589,9 +590,13 @@ static int gs101_drm_sys_suspend(struct device *dev)
 	h = gs101_decon_hiber(drm_crtc_from_index(drm, 0));
 	gs101_hiber_suspend(h);
 	ret = drm_mode_config_helper_suspend(drm);
-	if (ret)
+	if (ret) {
 		gs101_hiber_resume(h);
-	return ret;
+		return ret;
+	}
+	/* sleep with the clocks of the bootloader; the resume commit asks again */
+	gs101_qos_release();
+	return 0;
 }
 
 static int gs101_drm_sys_resume(struct device *dev)

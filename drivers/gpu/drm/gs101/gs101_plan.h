@@ -81,6 +81,8 @@ bool gs101_win_test_apply(const struct gs101_win_test *t, struct gs101_plan *pla
 int gs101_plan_make(const struct gs101_plan_plane *p, u32 mode_w, u32 mode_h,
 		    struct gs101_plan *plan, const char **why);
 void gs101_plan_default(struct gs101_plan *plan);
+/* Without the window of @ch; false = nothing would be left (plan unchanged) */
+bool gs101_plan_drop(struct gs101_plan *plan, u8 ch);
 bool gs101_plan_same_windows(const struct gs101_plan *a, const struct gs101_plan *b);
 int gs101_plan_seq(const struct gs101_plan *plan, struct gs101_seq_op *ops, size_t max);
 

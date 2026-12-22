@@ -10,6 +10,7 @@ struct p9412_mock {
 	bool field;
 	int reads_fail;		/* next accesses fail, then it answers again */
 	bool fod_stuck;
+	bool no_vout;		/* the output voltage cannot be read */
 	bool vbus;
 	bool otg;
 	int temp, soc, batt_ret;
@@ -42,6 +43,8 @@ static int mock_read(void *ctx, unsigned int reg, unsigned int *val)
 
 	if (!mock_answers(m))
 		return -ENXIO;
+	if (m->no_vout && reg == P9412_VOUT_REG)
+		return -EIO;
 	*val = m->reg[reg];
 	return 0;
 }
@@ -467,6 +470,19 @@ static void test_bus(struct kunit *test)
 		mock_run(m, 12000);
 		KUNIT_EXPECT_EQ_MSG(test, m->r.state, P9412_ONLINE, "%d failures", i);
 	}
+
+	/* it answers, but without measurements: ends soon, although the battery is hot */
+	m->no_vout = true;
+	m->temp = 500;
+	m->epts = 0;
+	mock_run(m, 6000);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_OFF);
+	KUNIT_EXPECT_EQ(test, m->epts, 3);
+	KUNIT_EXPECT_FALSE(test, m->vbus);
+	m->no_vout = false;
+	m->temp = 250;
+	mock_run(m, 40000);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_ONLINE);
 
 	/* put down again unnoticed: new session with its own limits */
 	m->r.sessions = 0;

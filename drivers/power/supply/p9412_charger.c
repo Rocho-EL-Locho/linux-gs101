@@ -584,8 +584,14 @@ static unsigned int p9412_online(struct p9412 *r, u16 events, u64 now)
 		return P9412_HOLD_MS;
 	}
 
-	if (p9412_measure(r))
-		return p9412_retry(r);
+	/* the temperature is checked below: never go on without it for long */
+	if (p9412_measure(r)) {
+		if (r->tries++ < P9412_TRIES)
+			return P9412_MISS_MS;
+		dev_warn(r->dev, "no measurements from the receiver, transfer ended\n");
+		p9412_off(r, P9412_EPT_UNKNOWN, P9412_HOLD_MS);
+		return P9412_HOLD_MS;
+	}
 	r->tries = 0;
 	if (max(r->vout_mv, r->vout_set_mv) > P9412_VOUT_MAX_MV) {
 		dev_warn(r->dev, "output at %d mV (set %d mV), transfer ended\n",

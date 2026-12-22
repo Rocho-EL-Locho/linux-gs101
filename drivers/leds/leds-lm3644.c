@@ -27,6 +27,8 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
+#include <media/v4l2-ctrls.h>
+#include <media/v4l2-fh.h>
 #include <media/v4l2-flash-led-class.h>
 
 #define LM3644_REG_ENABLE	0x01
@@ -84,6 +86,8 @@ struct lm3644 {
 	struct gpio_desc *enable;
 	struct led_classdev_flash fled;
 	struct v4l2_flash *v4l2;
+	struct v4l2_subdev_internal_ops v4l2_ops;	/* with our close() */
+	const struct v4l2_subdev_internal_ops *v4l2_core_ops;
 	struct delayed_work flash_work;
 	struct mutex lock;	/* power-on, registers and all below */
 	bool an;
@@ -375,6 +379,20 @@ static bool lm3644_flash_limits(struct lm3644 *chip, struct fwnode_handle *led, 
 	return true;
 }
 
+/*
+ * An application that crashes in torch mode, for example during the metering of
+ * a flash, must not leave the LEDs on. The V4L2 flash class does not care.
+ */
+static int lm3644_v4l2_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+{
+	struct lm3644 *chip = container_of(sd->internal_ops, struct lm3644, v4l2_ops);
+	struct v4l2_ctrl *mode = v4l2_ctrl_find(sd->ctrl_handler, V4L2_CID_FLASH_LED_MODE);
+
+	if (mode && v4l2_fh_is_singular(&fh->vfh))
+		v4l2_ctrl_s_ctrl(mode, V4L2_FLASH_LED_MODE_NONE);
+	return chip->v4l2_core_ops->close(sd, fh);
+}
+
 static void lm3644_v4l2_release(void *data)
 {
 	v4l2_flash_release(data);
@@ -522,6 +540,10 @@ static int lm3644_probe(struct i2c_client *client)
 		ret = dev_err_probe(dev, PTR_ERR(chip->v4l2), "V4L2-Blitz\n");
 		goto out_led;
 	}
+	chip->v4l2_core_ops = chip->v4l2->sd.internal_ops;
+	chip->v4l2_ops = *chip->v4l2_core_ops;
+	chip->v4l2_ops.close = lm3644_v4l2_close;
+	chip->v4l2->sd.internal_ops = &chip->v4l2_ops;
 	ret = devm_add_action_or_reset(dev, lm3644_v4l2_release, chip->v4l2);
 
 out_led:

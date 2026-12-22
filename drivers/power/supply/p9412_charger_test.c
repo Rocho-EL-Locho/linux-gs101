@@ -441,6 +441,19 @@ static void test_faults(struct kunit *test)
 	mock_run(m, 32000);
 	KUNIT_EXPECT_EQ(test, m->r.state, P9412_ONLINE);
 
+	/* chip hot, but no interrupt yet */
+	mock_set16(m, P9412_DIE_TEMP_REG, 79);
+	mock_run(m, P9412_POLL_MS);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_ONLINE);
+	mock_set16(m, P9412_DIE_TEMP_REG, 80);
+	m->last_ept = 0;
+	mock_run(m, P9412_POLL_MS);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_OFF);
+	KUNIT_EXPECT_EQ(test, m->last_ept, P9412_EPT_OVERTEMP);
+	mock_set16(m, P9412_DIE_TEMP_REG, 40);
+	mock_run(m, 40000);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_ONLINE);
+
 	/* overcurrent that goes away: 100 mA less for this session */
 	mock_run(m, 8 * 60 * 1000);
 	KUNIT_EXPECT_EQ(test, m->r.icl_ua, 900000);

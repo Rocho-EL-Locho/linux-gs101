@@ -23,6 +23,8 @@
  *    battery temperature raises it, with thresholds of our own.
  *  - Output voltages above 14 V end the transfer (nothing without the high
  *    power mode needs them).
+ *  - A chip temperature of 80 degrees ends the transfer. Android only waits for
+ *    the chip's own overtemperature interrupt, but it knows the skin temperature.
  */
 
 #include <linux/bitfield.h>
@@ -129,6 +131,7 @@
 #define P9412_SOFT_MARGIN_UA	40000
 #define P9412_SOFT_STEP_UA	50000
 #define P9412_VOUT_MAX_MV	14000
+#define P9412_DIE_MAX		80	/* degrees C */
 #define P9412_FOD_EPP_MV	5500
 
 #define P9412_LEVELS		4	/* thermal steps with a current, then off */
@@ -600,6 +603,12 @@ static unsigned int p9412_online(struct p9412 *r, u16 events, u64 now)
 		dev_warn(r->dev, "output at %d mV (set %d mV), transfer ended\n",
 			 r->vout_mv, r->vout_set_mv);
 		p9412_off(r, P9412_EPT_OVERVOLTAGE, P9412_HOLD_MS);
+		return P9412_HOLD_MS;
+	}
+
+	if (r->die_temp >= P9412_DIE_MAX) {
+		dev_warn(r->dev, "receiver at %d degrees, transfer ended\n", r->die_temp);
+		p9412_off(r, P9412_EPT_OVERTEMP, P9412_HOLD_MS);
 		return P9412_HOLD_MS;
 	}
 

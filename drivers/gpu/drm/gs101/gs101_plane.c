@@ -14,6 +14,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_device.h>
 #include <drm/drm_fb_dma_helper.h>
@@ -31,6 +32,20 @@
 bool gs101_video_ebene;
 module_param_named(video_ebene, gs101_video_ebene, bool, 0644);
 MODULE_PARM_DESC(video_ebene, "zweite Anzeige-Ebene für Videos (Phase 5f): beim Laden 1 = anbieten; zur Laufzeit 0 = ablehnen, der Compositor nimmt dann die GPU (Notschalter)");
+
+static bool gs101_vg_scaler = true;
+module_param_named(vg_skalierer, gs101_vg_scaler, bool, 0644);
+MODULE_PARM_DESC(vg_skalierer, "Skalierer der Video-Ebene (Vorgabe 1; 0 = nur 1:1, sonst GPU)");
+
+enum gs101_vg_rotation {
+	GS101_VG_ROT_OFF,
+	GS101_VG_ROT_ANDROID,		/* 90 degrees as Android programs it */
+	GS101_VG_ROT_SWAPPED,		/* the hardware turns the other way than DRM */
+};
+
+static unsigned int gs101_vg_rotation = GS101_VG_ROT_ANDROID;
+module_param_named(vg_drehung, gs101_vg_rotation, uint, 0644);
+MODULE_PARM_DESC(vg_drehung, "Drehung und Spiegelung der Video-Ebene (Vorgabe 1 wie Android; 0 = ablehnen, 2 = 90° und 270° vertauscht, zum Prüfen der Richtung)");
 
 static inline struct gs101_plane *to_gs101_plane(struct drm_plane *plane)
 {
@@ -69,6 +84,10 @@ static int gs101_plane_check_rgb(struct drm_plane_state *ps, const struct drm_cr
 	dma_addr_t addr;
 	int ret;
 
+	if (gs101_vg_rot(ps->rotation)) {
+		drm_dbg_kms(ps->plane->dev, "Ebene abgelehnt: RGB nur ungedreht\n");
+		return -EINVAL;
+	}
 	ret = gs101_dpp_check_layout(&l);
 	if (ret) {
 		drm_dbg_kms(ps->plane->dev,
@@ -124,6 +143,8 @@ int gs101_plane_vg_frame(const struct drm_plane_state *ps, struct gs101_vg_frame
 		.csc = gs101_vg_csc(ps->color_encoding, ps->color_range),
 		.rot = gs101_vg_rot(ps->rotation),
 	};
+	if (READ_ONCE(gs101_vg_rotation) == GS101_VG_ROT_SWAPPED && (f->rot & GS101_VG_ROT))
+		f->rot ^= GS101_VG_XFLIP | GS101_VG_YFLIP;
 	*why = NULL;
 	return 0;
 }
@@ -137,6 +158,9 @@ static int gs101_plane_check_yuv(const struct drm_plane_state *ps,
 	struct gs101_vg_frame f;
 	int ret;
 
+	ret = gs101_plane_vg_frame(ps, &f, why);
+	if (ret)
+		return ret;
 	/*
 	 * The switches apply to new pictures. The same picture again must pass,
 	 * otherwise the driver could not leave the hibernation with it.
@@ -148,6 +172,12 @@ static int gs101_plane_check_yuv(const struct drm_plane_state *ps,
 		*why = "channel L1 not usable";
 		if (!gs101_dpp_vg_usable(to_gs101_plane(ps->plane)->dpp))
 			return -EINVAL;
+		*why = "vg_skalierer=0";
+		if (!READ_ONCE(gs101_vg_scaler) && gs101_vg_is_scaled(&f))
+			return -EINVAL;
+		*why = "vg_drehung=0";
+		if (READ_ONCE(gs101_vg_rotation) == GS101_VG_ROT_OFF && f.rot)
+			return -EINVAL;
 	}
 	/*
 	 * Only with translation: a wrong size or address then ends in a page
@@ -156,9 +186,6 @@ static int gs101_plane_check_yuv(const struct drm_plane_state *ps,
 	*why = "SysMMU does not translate";
 	if (samsung_iommu_client_mode(drm_dev_dma_dev(drm)) != SAMSUNG_IOMMU_UEBERSETZUNG)
 		return -EINVAL;
-	ret = gs101_plane_vg_frame(ps, &f, why);
-	if (ret)
-		return ret;
 	return gs101_vg_check(&f, cs->mode.hdisplay, cs->mode.vdisplay, why);
 }
 
@@ -176,8 +203,11 @@ static int gs101_plane_atomic_check(struct drm_plane *plane,
 		return 0;
 	yuv = ps->fb && ps->fb->format->is_yuv;
 	cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
-	ret = drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
-						  DRM_PLANE_NO_SCALING,
+	ret = drm_atomic_helper_check_plane_state(ps, cs,
+						  yuv ? DRM_PLANE_NO_SCALING / GS101_VG_SCALE_UP :
+							DRM_PLANE_NO_SCALING,
+						  yuv ? DRM_PLANE_NO_SCALING * GS101_VG_SCALE_DOWN :
+							DRM_PLANE_NO_SCALING,
 						  yuv, false);
 	if (ret || !ps->visible)
 		return ret;
@@ -327,6 +357,22 @@ int gs101_planes_init(struct drm_device *drm, struct gs101_plane *planes,
 							   BIT(DRM_MODE_BLEND_PIXEL_NONE) |
 							   BIT(DRM_MODE_BLEND_PREMULTI) |
 							   BIT(DRM_MODE_BLEND_COVERAGE));
+		if (ret)
+			return ret;
+		if (formats == GS101_RGB_FORMATS)
+			continue;
+		/* default as on Android without a statement: BT.601, limited */
+		ret = drm_plane_create_rotation_property(plane, DRM_MODE_ROTATE_0,
+							 DRM_MODE_ROTATE_MASK |
+							 DRM_MODE_REFLECT_MASK) ?:
+		      drm_plane_create_color_properties(plane,
+							BIT(DRM_COLOR_YCBCR_BT601) |
+							BIT(DRM_COLOR_YCBCR_BT709) |
+							BIT(DRM_COLOR_YCBCR_BT2020),
+							BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) |
+							BIT(DRM_COLOR_YCBCR_FULL_RANGE),
+							DRM_COLOR_YCBCR_BT601,
+							DRM_COLOR_YCBCR_LIMITED_RANGE);
 		if (ret)
 			return ret;
 	}

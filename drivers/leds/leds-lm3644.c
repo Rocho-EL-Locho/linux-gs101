@@ -23,6 +23,7 @@
 #include <linux/leds.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
@@ -387,6 +388,39 @@ static void lm3644_stop(void *data)
 	lm3644_aus(chip);
 }
 
+static void lm3644_flash_abort(struct lm3644 *chip)
+{
+	cancel_delayed_work_sync(&chip->flash_work);
+	mutex_lock(&chip->lock);
+	if (chip->flash)
+		lm3644_flash_end(chip);
+	mutex_unlock(&chip->lock);
+}
+
+/*
+ * The LED class device is a child and already asleep: it has set the torch to
+ * 0, and restores it on resume.
+ */
+static int lm3644_suspend(struct device *dev)
+{
+	lm3644_flash_abort(i2c_get_clientdata(to_i2c_client(dev)));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(lm3644_pm, lm3644_suspend, NULL);
+
+/* Nobody else switches the LEDs off when the phone restarts */
+static void lm3644_shutdown(struct i2c_client *client)
+{
+	struct lm3644 *chip = i2c_get_clientdata(client);
+
+	lm3644_flash_abort(chip);
+	mutex_lock(&chip->lock);
+	chip->torch = 0;
+	lm3644_torch(chip);
+	mutex_unlock(&chip->lock);
+}
+
 static int lm3644_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -504,9 +538,11 @@ MODULE_DEVICE_TABLE(of, lm3644_of_match);
 static struct i2c_driver lm3644_driver = {
 	.driver = {
 		.name = "leds-lm3644",
+		.pm = pm_sleep_ptr(&lm3644_pm),
 		.of_match_table = lm3644_of_match,
 	},
 	.probe = lm3644_probe,
+	.shutdown = lm3644_shutdown,
 };
 module_i2c_driver(lm3644_driver);
 

@@ -380,5 +380,16 @@
 
 /* HDR block of L1 (0x1C0E1000); never read 0x0 (version), Android does not either */
 #define HDR_COM_CTRL			0x0004
+#define  HDR_COM_CTRL_EN		BIT(0)
+#define HDR_MOD_CTRL			0x0008
+#define  HDR_MOD_OEN			BIT(0)
+#define  HDR_MOD_EEN			BIT(1)
+#define  HDR_MOD_GEN			BIT(2)
+#define  HDR_MOD_TEN			BIT(5)
+/* two points per register, the even one in the low half */
+#define HDR_OETF_POSX(n)		(0x000C + (n) * 0x4)
+#define HDR_OETF_POSY(n)		(0x0050 + (n) * 0x4)
+#define HDR_EOTF_POSX(n)		(0x0094 + (n) * 0x4)
+#define HDR_EOTF_POSY(n)		(0x0198 + (n) * 0x4)	/* one point each */
 
 #endif

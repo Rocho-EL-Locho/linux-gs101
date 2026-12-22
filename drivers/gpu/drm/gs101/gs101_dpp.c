@@ -91,6 +91,12 @@ struct gs101_dpp_ch {
 	u8 h_set;
 	u8 v_set;
 	unsigned int coef_writes;
+	bool hdr_used;			/* ever since the start; not touched before */
+	bool hdr_known;			/* hdr_on written since the reset */
+	bool hdr_on;
+	bool lut_valid;			/* eotf[] written since the reset */
+	u16 eotf[GS101_VG_LUT];
+	unsigned int lut_writes;
 	struct gs101_dpp_irqs irqs;
 };
 
@@ -231,6 +237,9 @@ static int gs101_dpp1_show(struct seq_file *s, void *data)
 	seq_printf(s, "Recovery           %u\n", READ_ONCE(l1->irqs.recoveries));
 	seq_printf(s, "Skalierer          Satz %u/%u%s, %u× geschrieben\n", l1->h_set, l1->v_set,
 		   l1->coefs_valid ? "" : " (ungültig)", l1->coef_writes);
+	seq_printf(s, "Kurve              %s, %u× geschrieben\n",
+		   !l1->hdr_used ? "nie benutzt" : !l1->hdr_known ? "nach Reset offen" :
+		   l1->hdr_on ? "an" : "aus", l1->lut_writes);
 	if (!gs101_pd_active(&dpp->pd)) {
 		seq_puts(s, "# Domäne aus: Register nicht gelesen\n");
 		return 0;
@@ -245,7 +254,7 @@ static int gs101_dpp1_show(struct seq_file *s, void *data)
 }
 
 /*
- * The HDR block apart: Android never dumps it. COM_CTRL is the one register it
+ * The HDR block apart: Android never dumps it. COM_CTRL and MOD_CTRL it
  * reads anyway (hdr_write_mask, cal_9845/hdr_reg.c:43-49).
  */
 static int gs101_dpp1_hdr_show(struct seq_file *s, void *data)
@@ -256,8 +265,9 @@ static int gs101_dpp1_hdr_show(struct seq_file *s, void *data)
 		seq_puts(s, "# Domäne aus: Register nicht gelesen\n");
 		return 0;
 	}
-	seq_printf(s, "HDR_COM_CTRL 0x%08x\n",
-		   readl(dpp->ch[GS101_CH_VG].hdr + HDR_COM_CTRL));
+	seq_printf(s, "HDR_COM_CTRL 0x%08x\nHDR_MOD_CTRL 0x%08x\n",
+		   readl(dpp->ch[GS101_CH_VG].hdr + HDR_COM_CTRL),
+		   readl(dpp->ch[GS101_CH_VG].hdr + HDR_MOD_CTRL));
 	gs101_pd_idle(&dpp->pd);
 	return 0;
 }
@@ -392,7 +402,7 @@ static int gs101_dpp_rgb_seq(struct gs101_dpp *dpp, struct drm_plane_state *ps,
 }
 
 /* Channel L1: YUV (checked in gs101_plane_check_yuv) */
-static int gs101_dpp_vg_seq(struct gs101_dpp *dpp, const struct drm_plane_state *ps,
+static int gs101_dpp_vg_seq(struct gs101_dpp *dpp, const struct drm_plane_state *ps, u32 csc,
 			    struct gs101_seq_op *ops, size_t max, u8 *h_set, u8 *v_set)
 {
 	struct gs101_vg_fmt fmt;
@@ -400,7 +410,7 @@ static int gs101_dpp_vg_seq(struct gs101_dpp *dpp, const struct drm_plane_state 
 	const char *why;
 	int ret;
 
-	ret = gs101_plane_vg_frame(ps, &f, &why);
+	ret = gs101_plane_vg_frame(ps, csc, &f, &why);
 	if (ret)
 		return ret;
 	/* format test: is the code of NV12 and NV21 the right way round? */
@@ -435,6 +445,42 @@ static void gs101_dpp_vg_coefs(struct gs101_dpp_ch *ch, u8 h_set, u8 v_set)
 	ch->v_set = v_set;
 	ch->coefs_valid = true;
 	ch->coef_writes++;
+}
+
+/*
+ * HDR block with the combined curve, order of dpp_hdr_update()
+ * (exynos_drm_dpp.c:943-958): tables, module bits, block enable. Shadow
+ * registers. Untouched as long as no picture ever needed a curve. The reset of
+ * the DPP may leave the block alone, so afterwards everything is written again,
+ * also "off".
+ */
+static void gs101_dpp_vg_lut(struct gs101_dpp_ch *ch, const struct gs101_vg_color *c)
+{
+	const u32 all = HDR_MOD_OEN | HDR_MOD_EEN | HDR_MOD_GEN | HDR_MOD_TEN;
+	unsigned int i;
+	u32 val;
+	u16 off;
+
+	if (!c->lut && !ch->hdr_used)
+		return;
+	if (c->lut && !(ch->lut_valid && !memcmp(ch->eotf, c->eotf, sizeof(ch->eotf)))) {
+		for (i = 0; i < GS101_VG_LUT_REGS; i++) {
+			gs101_vg_lut_reg(i, c->eotf, &off, &val);
+			writel(val, ch->hdr + off);
+		}
+		memcpy(ch->eotf, c->eotf, sizeof(ch->eotf));
+		ch->lut_valid = true;
+		ch->lut_writes++;
+	}
+	if (ch->hdr_known && ch->hdr_on == c->lut)
+		return;
+	val = readl(ch->hdr + HDR_MOD_CTRL) & ~all;
+	writel(val | (c->lut ? HDR_MOD_OEN | HDR_MOD_EEN : 0), ch->hdr + HDR_MOD_CTRL);
+	val = readl(ch->hdr + HDR_COM_CTRL) & ~HDR_COM_CTRL_EN;
+	writel(val | (c->lut ? HDR_COM_CTRL_EN : 0), ch->hdr + HDR_COM_CTRL);
+	ch->hdr_on = c->lut;
+	ch->hdr_known = true;
+	ch->hdr_used = true;
 }
 
 /*
@@ -491,7 +537,8 @@ static void gs101_dpp_vg_set_pattern(struct gs101_dpp *dpp, struct gs101_dpp_ch 
 }
 
 /* Set up the channel that fits the format of @ps (visible, checked) */
-void gs101_dpp_update(struct gs101_dpp *dpp, struct drm_plane_state *ps)
+void gs101_dpp_update(struct gs101_dpp *dpp, struct drm_plane_state *ps,
+		      const struct gs101_vg_color *color)
 {
 	struct gs101_seq_op ops[MAX(GS101_DPP_COMMIT_OPS, GS101_VG_COMMIT_OPS)];
 	bool vg = ps->fb->format->is_yuv, start;
@@ -499,7 +546,7 @@ void gs101_dpp_update(struct gs101_dpp *dpp, struct drm_plane_state *ps)
 	u8 h_set, v_set;
 	int n;
 
-	n = vg ? gs101_dpp_vg_seq(dpp, ps, ops, ARRAY_SIZE(ops), &h_set, &v_set) :
+	n = vg ? gs101_dpp_vg_seq(dpp, ps, color->csc, ops, ARRAY_SIZE(ops), &h_set, &v_set) :
 		 gs101_dpp_rgb_seq(dpp, ps, ops, ARRAY_SIZE(ops));
 	if (WARN_ON_ONCE(n < 0))
 		return;
@@ -524,6 +571,7 @@ void gs101_dpp_update(struct gs101_dpp *dpp, struct drm_plane_state *ps)
 	if (vg) {
 		gs101_dpp_vg_set_pattern(dpp, ch);
 		gs101_dpp_vg_coefs(ch, h_set, v_set);
+		gs101_dpp_vg_lut(ch, color);
 	}
 	if (gs101_seq_run(&ch->seq, ops, n, "DPP-Commit", false) || !start)
 		return;
@@ -539,11 +587,13 @@ void gs101_dpp_update(struct gs101_dpp *dpp, struct drm_plane_state *ps)
  */
 void gs101_dpp_idle(struct gs101_dpp *dpp, unsigned int channels)
 {
+	static const struct gs101_vg_color no_curve;
 	struct gs101_dpp_ch *ch = &dpp->ch[GS101_CH_VG];
 
 	if ((channels & BIT(GS101_CH_VG)) || ch->state != GS101_DPP_ON)
 		return;
 	gs101_dpp_ch_irqs(ch, false);
+	gs101_dpp_vg_lut(ch, &no_curve);
 	gs101_seq_run(&ch->seq, ch->idle_seq.ops, ch->idle_seq.n, "DPP-Ruhe L1", true);
 	ch->idles++;
 	WRITE_ONCE(ch->state, GS101_DPP_IDLE);
@@ -565,6 +615,8 @@ static void gs101_dpp_ch_stop(struct gs101_dpp *dpp, struct gs101_dpp_ch *ch)
 	WRITE_ONCE(ch->irqs.errors_since_reset, 0);
 	ch->pattern_on = false;
 	ch->coefs_valid = false;
+	ch->lut_valid = false;
+	ch->hdr_known = false;
 	if (ch->stops == 1 || ret)
 		dev_info(dpp->dev, "%s Stopp (%d): RDMA_IN_CTRL_0 0x%08x BASEADDR_Y8 0x%08x DPP_IO_CON 0x%08x\n",
 			 ch->name, ret, readl(ch->dma + RDMA_IN_CTRL_0),

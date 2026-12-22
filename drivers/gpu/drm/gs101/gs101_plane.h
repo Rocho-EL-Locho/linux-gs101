@@ -15,6 +15,7 @@
 #include "gs101_bts.h"
 #include "gs101_plan.h"
 
+struct drm_atomic_commit;
 struct drm_crtc_state;
 struct gs101_dpp;
 
@@ -31,11 +32,18 @@ int gs101_planes_init(struct drm_device *drm, struct gs101_plane *planes,
 		      struct gs101_dpp *dpp);
 int gs101_planes_plan(struct drm_crtc_state *cs, struct gs101_plan *plan,
 		      struct gs101_bts_need *need, const char **why);
-int gs101_plane_vg_frame(const struct drm_plane_state *ps, struct gs101_vg_frame *f,
+int gs101_plane_vg_frame(const struct drm_plane_state *ps, u32 csc, struct gs101_vg_frame *f,
 			 const char **why);
 
+/* gs101_color.c */
+int gs101_color_pipeline_init(struct drm_plane *plane);
+bool gs101_color_lut_allowed(void);
+int gs101_plane_color(struct drm_atomic_commit *state, const struct drm_plane_state *ps,
+		      struct gs101_vg_color *c, const char **why);
+
 /* gs101_dpp.c: commit path only, after the CRTC has powered on the domain */
-void gs101_dpp_update(struct gs101_dpp *dpp, struct drm_plane_state *ps);
+void gs101_dpp_update(struct gs101_dpp *dpp, struct drm_plane_state *ps,
+		      const struct gs101_vg_color *color);
 void gs101_dpp_stop(struct gs101_dpp *dpp);
 /* channels that are no longer in @channels, after the windows have been written */
 void gs101_dpp_idle(struct gs101_dpp *dpp, unsigned int channels);

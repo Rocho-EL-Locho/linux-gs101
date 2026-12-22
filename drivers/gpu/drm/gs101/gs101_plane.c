@@ -110,7 +110,7 @@ static int gs101_plane_check_rgb(struct drm_plane_state *ps, const struct drm_cr
  * buffer, cropping goes through RDMA_SRC_OFFSET as on Android;
  * drm_fb_dma_get_gem_addr() would already add src_x/src_y.
  */
-int gs101_plane_vg_frame(const struct drm_plane_state *ps, struct gs101_vg_frame *f,
+int gs101_plane_vg_frame(const struct drm_plane_state *ps, u32 csc, struct gs101_vg_frame *f,
 			 const char **why)
 {
 	struct drm_framebuffer *fb = ps->fb;
@@ -140,7 +140,7 @@ int gs101_plane_vg_frame(const struct drm_plane_state *ps, struct gs101_vg_frame
 		.dst_y = ps->dst.y1,
 		.dst_w = drm_rect_width(&ps->dst),
 		.dst_h = drm_rect_height(&ps->dst),
-		.csc = gs101_vg_csc(ps->color_encoding, ps->color_range),
+		.csc = csc,
 		.rot = gs101_vg_rot(ps->rotation),
 	};
 	if (READ_ONCE(gs101_vg_rotation) == GS101_VG_ROT_SWAPPED && (f->rot & GS101_VG_ROT))
@@ -152,13 +152,14 @@ int gs101_plane_vg_frame(const struct drm_plane_state *ps, struct gs101_vg_frame
 /* Channel L1: YUV anywhere on the screen */
 static int gs101_plane_check_yuv(const struct drm_plane_state *ps,
 				 const struct drm_plane_state *old,
+				 const struct gs101_vg_color *color,
 				 const struct drm_crtc_state *cs, const char **why)
 {
 	struct drm_device *drm = ps->plane->dev;
 	struct gs101_vg_frame f;
 	int ret;
 
-	ret = gs101_plane_vg_frame(ps, &f, why);
+	ret = gs101_plane_vg_frame(ps, color->csc, &f, why);
 	if (ret)
 		return ret;
 	/*
@@ -180,6 +181,9 @@ static int gs101_plane_check_yuv(const struct drm_plane_state *ps,
 		*why = "vg_drehung=0";
 		if (READ_ONCE(gs101_vg_rotation) == GS101_VG_ROT_OFF && f.rot)
 			return -EINVAL;
+		*why = "vg_lut=0";
+		if (color->lut && !gs101_color_lut_allowed())
+			return -EINVAL;
 	}
 	/*
 	 * Only with translation: a wrong size or address then ends in a page
@@ -196,6 +200,7 @@ static int gs101_plane_atomic_check(struct drm_plane *plane,
 {
 	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
 	const struct drm_plane_state *old = drm_atomic_get_old_plane_state(state, plane);
+	struct gs101_vg_color color;
 	struct drm_crtc_state *cs;
 	const char *why;
 	bool yuv;
@@ -214,15 +219,15 @@ static int gs101_plane_atomic_check(struct drm_plane *plane,
 	if (ret || !ps->visible)
 		return ret;
 
-	if (yuv) {
-		ret = gs101_plane_check_yuv(ps, old, cs, &why);
-		if (ret)
-			drm_dbg_kms(plane->dev,
-				    "Ebene %u abgelehnt: %s (%p4cc %ux%u, Pitch %u/%u)\n",
-				    plane->index, why, &ps->fb->format->format, ps->fb->width,
-				    ps->fb->height, ps->fb->pitches[0], ps->fb->pitches[1]);
+	ret = gs101_plane_color(state, ps, &color, &why);
+	if (!ret && yuv)
+		ret = gs101_plane_check_yuv(ps, old, &color, cs, &why);
+	if (ret)
+		drm_dbg_kms(plane->dev, "Ebene %u abgelehnt: %s (%p4cc %ux%u, Pitch %u/%u)\n",
+			    plane->index, why, &ps->fb->format->format, ps->fb->width,
+			    ps->fb->height, ps->fb->pitches[0], ps->fb->pitches[1]);
+	if (ret || yuv)
 		return ret;
-	}
 	if (plane->type != DRM_PLANE_TYPE_PRIMARY && !READ_ONCE(gs101_video_ebene)) {
 		drm_dbg_kms(plane->dev, "Ebene abgelehnt: video_ebene=0\n");
 		return -EINVAL;
@@ -234,9 +239,14 @@ static void gs101_plane_atomic_update(struct drm_plane *plane,
 				      struct drm_atomic_commit *state)
 {
 	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	struct gs101_vg_color color;
+	const char *why;
 
-	if (ps->visible && ps->fb)
-		gs101_dpp_update(gs101_plane_dpp(plane), ps);
+	if (!ps->visible || !ps->fb)
+		return;
+	/* the check has already accepted it */
+	if (!WARN_ON_ONCE(gs101_plane_color(state, ps, &color, &why)))
+		gs101_dpp_update(gs101_plane_dpp(plane), ps, &color);
 }
 
 /*
@@ -360,7 +370,8 @@ int gs101_planes_init(struct drm_device *drm, struct gs101_plane *planes,
 							BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) |
 							BIT(DRM_COLOR_YCBCR_FULL_RANGE),
 							DRM_COLOR_YCBCR_BT601,
-							DRM_COLOR_YCBCR_LIMITED_RANGE);
+							DRM_COLOR_YCBCR_LIMITED_RANGE) ?:
+		      gs101_color_pipeline_init(plane);
 		if (ret)
 			return ret;
 	}

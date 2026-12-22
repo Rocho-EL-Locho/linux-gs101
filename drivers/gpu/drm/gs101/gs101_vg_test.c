@@ -10,9 +10,11 @@
 #include <kunit/test.h>
 #include <linux/bits.h>
 #include <linux/errno.h>
+#include <linux/math64.h>
 #include <linux/string.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_color_mgmt.h>
+#include <drm/drm_colorop.h>
 #include <drm/drm_fourcc.h>
 
 #include "gs101_bts.h"
@@ -627,6 +629,83 @@ static void gs101_test_bts(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, n.mif_level, 0U);
 }
 
+static void gs101_test_vg_lut(struct kunit *test)
+{
+	struct drm_color_lut32 *lut;
+	bool *seen;
+	u16 *eotf;
+	unsigned int i;
+	u16 off;
+	u32 val;
+
+	lut = kunit_kcalloc(test, GS101_VG_LUT, sizeof(*lut), GFP_KERNEL);
+	eotf = kunit_kcalloc(test, GS101_VG_LUT, sizeof(*eotf), GFP_KERNEL);
+	seen = kunit_kcalloc(test, 0x400 / 4, sizeof(*seen), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, lut);
+	KUNIT_ASSERT_NOT_NULL(test, eotf);
+	KUNIT_ASSERT_NOT_NULL(test, seen);
+
+	for (i = 0; i < GS101_VG_LUT; i++) {
+		lut[i].red = div_u64((u64)i * U32_MAX, GS101_VG_LUT - 1);
+		lut[i].green = lut[i].red;
+		lut[i].blue = lut[i].red;
+	}
+	KUNIT_ASSERT_EQ(test, gs101_vg_lut(lut, eotf), 0);
+	KUNIT_EXPECT_EQ(test, eotf[0], 0);
+	/* 0x7fffffff * 65535 / 0xffffffff = 32767.49999 */
+	KUNIT_EXPECT_EQ(test, eotf[64], 32767);
+	KUNIT_EXPECT_EQ(test, eotf[128], 65535);
+	/* one curve for all colours: a tint has to go through the GPU */
+	lut[64].blue -= 1 << 17;
+	KUNIT_EXPECT_EQ(test, gs101_vg_lut(lut, eotf), -EINVAL);
+	lut[64].blue = lut[64].red;
+	KUNIT_ASSERT_EQ(test, gs101_vg_lut(lut, eotf), 0);
+
+	/* every register from EOTF_POSX and OETF_POSX to the end exactly once */
+	for (i = 0; i < GS101_VG_LUT_REGS; i++) {
+		gs101_vg_lut_reg(i, eotf, &off, &val);
+		KUNIT_ASSERT_LT(test, off, 0x400);
+		KUNIT_ASSERT_FALSE(test, seen[off / 4]);
+		seen[off / 4] = true;
+	}
+	for (off = 0; off < 0x400; off += 4)
+		KUNIT_EXPECT_EQ(test, seen[off / 4], off >= 0x00c && off <= 0x398);
+
+	gs101_vg_lut_reg(0, eotf, &off, &val);
+	KUNIT_EXPECT_EQ(test, off, 0x094);
+	KUNIT_EXPECT_EQ(test, val, 8U << 16);
+	gs101_vg_lut_reg(64, eotf, &off, &val);
+	KUNIT_EXPECT_EQ(test, off, 0x194);
+	KUNIT_EXPECT_EQ(test, val, 1023U);
+	gs101_vg_lut_reg(65 + 128, eotf, &off, &val);
+	KUNIT_EXPECT_EQ(test, off, 0x398);
+	KUNIT_EXPECT_EQ(test, val, 65535U);
+	gs101_vg_lut_reg(65 + 129 + 16, eotf, &off, &val);
+	KUNIT_EXPECT_EQ(test, off, 0x04c);
+	KUNIT_EXPECT_EQ(test, val, 65535U);
+	gs101_vg_lut_reg(65 + 129 + 17, eotf, &off, &val);
+	KUNIT_EXPECT_EQ(test, off, 0x050);
+	KUNIT_EXPECT_EQ(test, val, 32U << 16);
+	gs101_vg_lut_reg(GS101_VG_LUT_REGS - 1, eotf, &off, &val);
+	KUNIT_EXPECT_EQ(test, off, 0x090);
+	KUNIT_EXPECT_EQ(test, val, 1023U);
+}
+
+static void gs101_test_vg_fixed_matrix(struct kunit *test)
+{
+	u32 csc;
+
+	KUNIT_ASSERT_EQ(test, gs101_vg_csc_fixed(DRM_COLOROP_FM_YCBCR601_LIMITED_RGB, &csc), 0);
+	KUNIT_EXPECT_EQ(test, csc, 0x0U);
+	KUNIT_ASSERT_EQ(test, gs101_vg_csc_fixed(DRM_COLOROP_FM_YCBCR709_LIMITED_RGB, &csc), 0);
+	KUNIT_EXPECT_EQ(test, csc, 0x4U);
+	KUNIT_ASSERT_EQ(test, gs101_vg_csc_fixed(DRM_COLOROP_FM_YCBCR709_FULL_RGB, &csc), 0);
+	KUNIT_EXPECT_EQ(test, csc, 0x6U);
+	KUNIT_ASSERT_EQ(test, gs101_vg_csc_fixed(DRM_COLOROP_FM_YCBCR2020_NC_FULL_RGB, &csc), 0);
+	KUNIT_EXPECT_EQ(test, csc, 0xaU);
+	KUNIT_EXPECT_EQ(test, gs101_vg_csc_fixed(DRM_COLOROP_FM_COUNT, &csc), -EINVAL);
+}
+
 static void gs101_test_bts_decide(struct kunit *test)
 {
 	const u32 base = GS101_DISP_BOOT_KHZ;
@@ -701,6 +780,8 @@ static struct kunit_case gs101_vg_cases[] = {
 	KUNIT_CASE(gs101_test_plan_limits),
 	KUNIT_CASE(gs101_test_win_test),
 	KUNIT_CASE(gs101_test_bts),
+	KUNIT_CASE(gs101_test_vg_lut),
+	KUNIT_CASE(gs101_test_vg_fixed_matrix),
 	KUNIT_CASE(gs101_test_bts_decide),
 	KUNIT_CASE(gs101_test_fifo),
 	{ }

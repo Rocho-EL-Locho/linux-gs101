@@ -15,6 +15,7 @@
 #include <linux/wordpart.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_color_mgmt.h>
+#include <drm/drm_colorop.h>
 #include <drm/drm_fourcc.h>
 
 #include "gs101_decon_seq.h"
@@ -62,6 +63,86 @@ u32 gs101_vg_csc(unsigned int drm_encoding, unsigned int drm_range)
 	}
 	return DPP_CSC_TYPE(type) |
 	       (drm_range == DRM_COLOR_YCBCR_FULL_RANGE ? DPP_CSC_RANGE_FULL : 0);
+}
+
+/* the same for the colorop "Fixed Matrix" */
+int gs101_vg_csc_fixed(unsigned int fixed_matrix, u32 *csc)
+{
+	static const struct {
+		u8 encoding;
+		u8 range;
+	} fm[] = {
+		[DRM_COLOROP_FM_YCBCR601_FULL_RGB] = {
+			DRM_COLOR_YCBCR_BT601, DRM_COLOR_YCBCR_FULL_RANGE },
+		[DRM_COLOROP_FM_YCBCR601_LIMITED_RGB] = {
+			DRM_COLOR_YCBCR_BT601, DRM_COLOR_YCBCR_LIMITED_RANGE },
+		[DRM_COLOROP_FM_YCBCR709_FULL_RGB] = {
+			DRM_COLOR_YCBCR_BT709, DRM_COLOR_YCBCR_FULL_RANGE },
+		[DRM_COLOROP_FM_YCBCR709_LIMITED_RGB] = {
+			DRM_COLOR_YCBCR_BT709, DRM_COLOR_YCBCR_LIMITED_RANGE },
+		[DRM_COLOROP_FM_YCBCR2020_NC_FULL_RGB] = {
+			DRM_COLOR_YCBCR_BT2020, DRM_COLOR_YCBCR_FULL_RANGE },
+		[DRM_COLOROP_FM_YCBCR2020_NC_LIMITED_RGB] = {
+			DRM_COLOR_YCBCR_BT2020, DRM_COLOR_YCBCR_LIMITED_RANGE },
+	};
+
+	if (fixed_matrix >= ARRAY_SIZE(fm))
+		return -EINVAL;
+	*csc = gs101_vg_csc(fm[fixed_matrix].encoding, fm[fixed_matrix].range);
+	return 0;
+}
+
+/* GS101_VG_LUT entries; -EINVAL if the hardware's one curve does not do for all colours */
+int gs101_vg_lut(const struct drm_color_lut32 *lut, u16 *eotf)
+{
+	unsigned int i;
+
+	for (i = 0; i < GS101_VG_LUT; i++) {
+		u16 r = drm_color_lut32_extract(lut[i].red, 16);
+
+		if (r != drm_color_lut32_extract(lut[i].green, 16) ||
+		    r != drm_color_lut32_extract(lut[i].blue, 16))
+			return -EINVAL;
+		eotf[i] = r;
+	}
+	return 0;
+}
+
+/* Point @i of @n evenly spread from 0 to @max */
+static u32 gs101_vg_point(unsigned int i, unsigned int n, u32 max)
+{
+	return i < n ? DIV_ROUND_CLOSEST(i * max, n - 1) : 0;
+}
+
+/*
+ * Register @i of GS101_VG_LUT_REGS in the order of hdr_reg_set_eotf_lut() and
+ * hdr_reg_set_oetf_lut() (cal_9845/hdr_reg.c:51-135), packed like
+ * cal_pack_lut_into_reg_pairs() (cal_common/cal_config.h:160-189).
+ */
+void gs101_vg_lut_reg(unsigned int i, const u16 *eotf, u16 *off, u32 *val)
+{
+	u32 max = 1023;		/* EOTF in, OETF out: 10 bits */
+	unsigned int n;
+
+	if (i < 65) {
+		*off = HDR_EOTF_POSX(i);
+		n = GS101_VG_LUT;
+	} else if (i < 65 + 129) {
+		i -= 65;
+		*off = HDR_EOTF_POSY(i);
+		*val = eotf[i];
+		return;
+	} else if (i < 65 + 129 + 17) {
+		i -= 65 + 129;
+		*off = HDR_OETF_POSX(i);
+		n = GS101_VG_OETF;
+		max = 65535;
+	} else {
+		i -= 65 + 129 + 17;
+		*off = HDR_OETF_POSY(i);
+		n = GS101_VG_OETF;
+	}
+	*val = gs101_vg_point(2 * i, n, max) | gs101_vg_point(2 * i + 1, n, max) << 16;
 }
 
 /* dpp_convert_plane_state_to_config(): everything expressed as flips + 90 degrees */

@@ -14,6 +14,8 @@
 
 #include "gs101_seq.h"
 
+struct drm_color_lut32;
+
 /* DPP channel numbers (Android: DPP_CHANNEL, L0-L5) */
 #define GS101_CH_UI		0	/* L0: RGB only, the surface */
 #define GS101_CH_VG		1	/* L1: YUV, scaler, rotation */
@@ -52,6 +54,21 @@ struct gs101_vg_frame {
 	u8 rot;			/* GS101_VG_* (gs101_vg_rot) */
 };
 
+/*
+ * EOTF of the HDR block: 128 segments, 10 bits in, 16 bits out (regs-hdr.h).
+ * Used for the whole curve; the OETF behind it (32 segments, 16 -> 10 bits) is
+ * a straight line.
+ */
+#define GS101_VG_LUT		129
+#define GS101_VG_OETF		33
+#define GS101_VG_LUT_REGS	(65 + 129 + 17 + 17)
+
+struct gs101_vg_color {
+	u32 csc;		/* DPP_COM_CSC_CON */
+	bool lut;
+	u16 eotf[GS101_VG_LUT];
+};
+
 /* exynos_drm_dpp.c dpp_restriction, gs101-drm-dpu.dtsi scale_down/scale_up */
 #define GS101_VG_SRC_MIN	32	/* 16, doubled for YUV */
 #define GS101_VG_SRC_MAX	4096
@@ -70,6 +87,9 @@ struct gs101_vg_frame {
 
 const struct gs101_vg_fmt *gs101_vg_format(u32 fourcc);
 u32 gs101_vg_csc(unsigned int drm_encoding, unsigned int drm_range);
+int gs101_vg_csc_fixed(unsigned int fixed_matrix, u32 *csc);
+int gs101_vg_lut(const struct drm_color_lut32 *lut, u16 *eotf);
+void gs101_vg_lut_reg(unsigned int i, const u16 *eotf, u16 *off, u32 *val);
 u8 gs101_vg_rot(unsigned int drm_rotation);
 bool gs101_vg_is_scaled(const struct gs101_vg_frame *f);
 int gs101_vg_check(const struct gs101_vg_frame *f, u32 mode_w, u32 mode_h,

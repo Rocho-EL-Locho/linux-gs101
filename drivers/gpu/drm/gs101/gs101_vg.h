@@ -65,6 +65,7 @@ struct gs101_vg_frame {
  * a straight line.
  */
 #define GS101_VG_LUT		129
+#define GS101_VG_LUT_TOLERANCE	16	/* of 65535: a quarter of a 10-bit step */
 #define GS101_VG_OETF		33
 #define GS101_VG_LUT_REGS	(65 + 129 + 17 + 17)
 

@@ -105,20 +105,32 @@ int gs101_vg_csc_fixed(unsigned int fixed_matrix, u32 *csc)
  * GS101_VG_LUT entries; -EINVAL if the hardware's one curve does not do for all
  * colours. Nor may it fall: the last entry in the hardware is a height (see
  * gs101_vg_lut_reg) without a sign, and all curves of Android rise.
+ *
+ * Compositors calculate their curves with matrices whose rounding differs from
+ * colour to colour. What stays below GS101_VG_LUT_TOLERANCE cannot be seen
+ * behind the block (10 bits): green counts, and a falling step becomes a flat
+ * one. It is compared with the lifted value before it, so a curve that falls
+ * slowly is still rejected.
+ *
+ * White of limited range comes in at 1020 and not 1023 (measured 2026-12-22;
+ * the matrix probably cuts Y off at 940), so it ends just below the last entry.
+ * The same on Android, whose tables have their end at 1024, too.
  */
 int gs101_vg_lut(const struct drm_color_lut32 *lut, u16 *eotf)
 {
 	unsigned int i;
 
 	for (i = 0; i < GS101_VG_LUT; i++) {
-		u16 r = drm_color_lut32_extract(lut[i].red, 16);
+		int r = drm_color_lut32_extract(lut[i].red, 16);
+		int g = drm_color_lut32_extract(lut[i].green, 16);
+		int b = drm_color_lut32_extract(lut[i].blue, 16);
+		int prev = i ? eotf[i - 1] : 0;
 
-		if (r != drm_color_lut32_extract(lut[i].green, 16) ||
-		    r != drm_color_lut32_extract(lut[i].blue, 16))
+		if (abs(r - g) > GS101_VG_LUT_TOLERANCE ||
+		    abs(b - g) > GS101_VG_LUT_TOLERANCE ||
+		    prev - g > GS101_VG_LUT_TOLERANCE)
 			return -EINVAL;
-		if (i && r < eotf[i - 1])
-			return -EINVAL;
-		eotf[i] = r;
+		eotf[i] = max(g, prev);
 	}
 	return 0;
 }

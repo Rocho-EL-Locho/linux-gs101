@@ -801,9 +801,10 @@ static void gs101_test_vg_lut(struct kunit *test)
 {
 	/* as read back from the registers; packed entries with one to spare */
 	u32 ex[130], ox[34], oy[34], *ey, in, out;
+	const u32 lsb = 0x10001, tol = GS101_VG_LUT_TOLERANCE;	/* one of 65535 */
 	struct drm_color_lut32 *lut;
 	bool *seen;
-	u16 *eotf;
+	u16 *eotf, *noisy;
 	unsigned int i;
 	u32 *regs;
 	u16 off;
@@ -811,9 +812,11 @@ static void gs101_test_vg_lut(struct kunit *test)
 
 	lut = kunit_kcalloc(test, GS101_VG_LUT, sizeof(*lut), GFP_KERNEL);
 	eotf = kunit_kcalloc(test, GS101_VG_LUT, sizeof(*eotf), GFP_KERNEL);
+	noisy = kunit_kcalloc(test, GS101_VG_LUT, sizeof(*noisy), GFP_KERNEL);
 	seen = kunit_kcalloc(test, 0x400 / 4, sizeof(*seen), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, lut);
 	KUNIT_ASSERT_NOT_NULL(test, eotf);
+	KUNIT_ASSERT_NOT_NULL(test, noisy);
 	KUNIT_ASSERT_NOT_NULL(test, seen);
 	regs = kunit_kcalloc(test, 0x400 / 4, sizeof(*regs), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
@@ -829,7 +832,7 @@ static void gs101_test_vg_lut(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, eotf[64], 32767);
 	KUNIT_EXPECT_EQ(test, eotf[128], 65535);
 	/* one curve for all colours: a tint has to go through the GPU */
-	lut[64].blue -= 1 << 17;
+	lut[64].blue -= lsb * (tol + 1);
 	KUNIT_EXPECT_EQ(test, gs101_vg_lut(lut, eotf), -EINVAL);
 	lut[64].blue = lut[64].red;
 	/* a flat piece is fine, a falling one is not */
@@ -841,6 +844,34 @@ static void gs101_test_vg_lut(struct kunit *test)
 	lut[64].green = lut[64].red;
 	lut[64].blue = lut[64].red;
 	KUNIT_ASSERT_EQ(test, gs101_vg_lut(lut, eotf), 0);
+	/* rounding of the compositor: green counts */
+	for (i = 1; i < GS101_VG_LUT - 1; i++) {
+		lut[i].red += i & 1 ? lsb * tol : -lsb * tol;
+		lut[i].blue += i & 2 ? lsb * tol : -lsb * tol;
+	}
+	KUNIT_EXPECT_EQ(test, gs101_vg_lut(lut, noisy), 0);
+	KUNIT_EXPECT_MEMEQ(test, noisy, eotf, GS101_VG_LUT * sizeof(*eotf));
+	/* one step more in only one entry */
+	lut[1].red += lsb;
+	KUNIT_EXPECT_EQ(test, gs101_vg_lut(lut, noisy), -EINVAL);
+	lut[1].red -= lsb;
+	lut[2].blue += lsb;
+	KUNIT_EXPECT_EQ(test, gs101_vg_lut(lut, noisy), -EINVAL);
+	/* a small step down becomes flat, many of them are a falling curve */
+	for (i = 0; i < GS101_VG_LUT; i++) {
+		lut[i].green = lsb * (i < 100 ? 30000 : 30000 - tol);
+		lut[i].red = lut[i].green;
+		lut[i].blue = lut[i].green;
+	}
+	KUNIT_EXPECT_EQ(test, gs101_vg_lut(lut, noisy), 0);
+	KUNIT_EXPECT_EQ(test, noisy[99], noisy[0]);
+	KUNIT_EXPECT_EQ(test, noisy[GS101_VG_LUT - 1], noisy[0]);
+	for (i = 0; i < GS101_VG_LUT; i++) {
+		lut[i].green = lsb * (30000 - i);
+		lut[i].red = lut[i].green;
+		lut[i].blue = lut[i].green;
+	}
+	KUNIT_EXPECT_EQ(test, gs101_vg_lut(lut, noisy), -EINVAL);
 
 	/* every register from EOTF_POSX and OETF_POSX to the end exactly once */
 	for (i = 0; i < GS101_VG_LUT_REGS; i++) {

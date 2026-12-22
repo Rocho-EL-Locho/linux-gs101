@@ -12,16 +12,20 @@
 #include <linux/errno.h>
 #include <linux/math64.h>
 #include <linux/string.h>
+#include <drm/drm_atomic.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_colorop.h>
 #include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_plane.h>
 #include <drm/drm_rect.h>
 
 #include "gs101_bts.h"
 #include "gs101_decon_seq.h"
 #include "gs101_hw.h"
 #include "gs101_plan.h"
+#include "gs101_plane.h"
 #include "gs101_regs.h"
 #include "gs101_vg.h"
 
@@ -997,6 +1001,55 @@ static void gs101_test_fifo(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_DECON, DECON_OF_DTA_THRESHOLD), 0x32000600U);
 }
 
+/*
+ * A colour pipeline that is not bypassed, with and without a client that knows
+ * pipelines. Internal commits (hibernation, resume) do not count as one.
+ */
+static void gs101_test_color_client(struct kunit *test)
+{
+	struct drm_atomic_commit *commit = kunit_kzalloc(test, sizeof(*commit), GFP_KERNEL);
+	struct drm_plane_state *ps = kunit_kzalloc(test, sizeof(*ps), GFP_KERNEL);
+	struct drm_colorop *op = kunit_kzalloc(test, sizeof(*op), GFP_KERNEL);
+	struct drm_framebuffer *fb = kunit_kzalloc(test, sizeof(*fb), GFP_KERNEL);
+	struct gs101_vg_color *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	struct drm_colorop_state os = {
+		.fixed_matrix_type = DRM_COLOROP_FM_YCBCR709_LIMITED_RGB,
+	};
+	struct __drm_colorops_state none = { };
+	const char *why;
+
+	KUNIT_ASSERT_NOT_NULL(test, commit);
+	KUNIT_ASSERT_NOT_NULL(test, ps);
+	KUNIT_ASSERT_NOT_NULL(test, op);
+	KUNIT_ASSERT_NOT_NULL(test, fb);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	op->type = DRM_COLOROP_FIXED_MATRIX;
+	op->state = &os;
+	commit->colorops = &none;	/* index 0, not part of this commit */
+	ps->fb = fb;
+	ps->color_pipeline = op;
+
+	/* RGB: an error of a client that knows better, otherwise left over */
+	fb->format = drm_format_info(DRM_FORMAT_XRGB8888);
+	commit->plane_color_pipeline = true;
+	KUNIT_EXPECT_EQ(test, gs101_plane_color(commit, ps, c, &why), -EINVAL);
+	commit->plane_color_pipeline = false;
+	KUNIT_EXPECT_EQ(test, gs101_plane_color(commit, ps, c, &why), 0);
+	KUNIT_EXPECT_EQ(test, c->csc, 0U);
+	KUNIT_EXPECT_FALSE(test, c->lut);
+
+	/* a video keeps its matrix, also across the exit from the hibernation */
+	fb->format = drm_format_info(DRM_FORMAT_NV12);
+	KUNIT_EXPECT_EQ(test, gs101_plane_color(commit, ps, c, &why), 0);
+	KUNIT_EXPECT_EQ(test, c->csc, 0x4U);
+
+	os.bypass = true;
+	KUNIT_EXPECT_EQ(test, gs101_plane_color(commit, ps, c, &why), -EINVAL);
+	fb->format = drm_format_info(DRM_FORMAT_XRGB8888);
+	commit->plane_color_pipeline = true;
+	KUNIT_EXPECT_EQ(test, gs101_plane_color(commit, ps, c, &why), 0);
+}
+
 static struct kunit_case gs101_vg_cases[] = {
 	KUNIT_CASE(gs101_test_vg_format),
 	KUNIT_CASE(gs101_test_vg_rot),
@@ -1013,6 +1066,7 @@ static struct kunit_case gs101_vg_cases[] = {
 	KUNIT_CASE(gs101_test_bts),
 	KUNIT_CASE(gs101_test_vg_lut),
 	KUNIT_CASE(gs101_test_vg_fixed_matrix),
+	KUNIT_CASE(gs101_test_color_client),
 	KUNIT_CASE(gs101_test_bts_decide),
 	KUNIT_CASE(gs101_test_fifo),
 	{ }

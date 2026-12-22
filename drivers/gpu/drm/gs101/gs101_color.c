@@ -116,9 +116,18 @@ int gs101_plane_color(struct drm_atomic_commit *state, const struct drm_plane_st
 
 		if (os->bypass)
 			continue;
-		*why = "colour pipeline with RGB";
-		if (!yuv)
+		if (!yuv) {
+			/*
+			 * Left over from a compositor that died with a video on
+			 * this plane. A client without pipelines cannot see or
+			 * bypass it, rejecting would keep its screen black. L0
+			 * has none of these blocks, so ignoring it is right.
+			 */
+			if (!state->plane_color_pipeline)
+				continue;
+			*why = "colour pipeline with RGB";
 			return -EINVAL;
+		}
 		switch (op->type) {
 		case DRM_COLOROP_FIXED_MATRIX:
 			*why = "matrix";

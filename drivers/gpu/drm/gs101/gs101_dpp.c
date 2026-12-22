@@ -308,7 +308,8 @@ static int gs101_dpp1_regs_show(struct seq_file *s, void *data)
  */
 static void gs101_dpp_vg_error(struct gs101_dpp *dpp, u32 status, u32 cfg)
 {
-	struct gs101_dpp_irqs *irqs = &dpp->ch[GS101_CH_VG].irqs;
+	struct gs101_dpp_ch *ch = &dpp->ch[GS101_CH_VG];
+	struct gs101_dpp_irqs *irqs = &ch->irqs;
 
 	WRITE_ONCE(irqs->errors, irqs->errors + 1);
 	WRITE_ONCE(irqs->errors_since_reset, irqs->errors_since_reset + 1);
@@ -317,6 +318,17 @@ static void gs101_dpp_vg_error(struct gs101_dpp *dpp, u32 status, u32 cfg)
 	dev_warn_ratelimited(dpp->dev, "L1 Fehler 0x%08x (Ursache 0x%08x)%s\n", status, cfg,
 			     gs101_dpp_vg_usable(dpp) ? "" :
 			     ", keine Videos mehr bis zum nächsten Reset");
+	if (READ_ONCE(irqs->errors_since_reset) <= GS101_VG_MAX_ERRORS)
+		return;
+	/*
+	 * The interrupts are level triggered: an error the hardware reports
+	 * again at once would keep the CPU in here. The channel is given up
+	 * anyway, so mask them like gs101_vg_idle_seq(). The next init sequence
+	 * clears the masks.
+	 */
+	writel((readl(ch->dma + RDMA_IRQ) & ~IDMA_ALL_IRQ_CLEAR) | IDMA_ALL_IRQ_MASK,
+	       ch->dma + RDMA_IRQ);
+	writel(DPP_ALL_IRQ, ch->dpp + DPP_COM_IRQ_MASK);
 }
 
 static irqreturn_t gs101_dpp_vg_dma_irq(int irq, void *data)

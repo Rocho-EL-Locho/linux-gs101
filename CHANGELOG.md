@@ -1,5 +1,13 @@
 # Changelog
 
+## 7.3.10-r334 (2026-12-22)
+
+- Memory clock (`gs101-mif`): start and reboot like Android. For the first 60 s the clock stays at 2730 MHz or higher
+  with the matching bus clock, for a reboot it goes to 1014 MHz or higher. Before, the first change came right after
+  the PIN, while all drivers loaded; the first boots from a new A/B slot, where the bootloader retrains the DRAM, then
+  sometimes reset about 1 s later.
+- Build `clk-acpm` into the kernel (`CONFIG_EXYNOS_ACPM_CLK=y`), so that this happens before the PIN prompt.
+
 ## 7.3.10-r333 (2026-12-22)
 
 - Update to Linux 7.3.10 (1,132 stable fixes, about 450 of them in code we build): among others ext4/jbd2, the USB

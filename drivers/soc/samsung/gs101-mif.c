@@ -28,6 +28,13 @@
  *
  * Before sleep (suspend) the lowest level applies as on Android.
  *
+ * Start and reboot follow Android's devfreq_mif (boot_info and freq_info in
+ * gs101.dtsi): for the first 60 s the clock stays at 2730 MHz or higher, for a
+ * reboot it goes to 1014 MHz or higher. The first boots from a new A/B slot
+ * retrain the DRAM and start with 2028 MHz and INT at 200 MHz, which is less
+ * than the table asks for. Dropping to 421 MHz at once, while udev loaded all
+ * drivers, went along with resets about 1 s after the root was mounted.
+ *
  * Switches (/sys/module/gs101_mif/parameters): cpu (0 = CPU coupling off),
  * hoch/mittel/niedrig (thresholds in percent), halten (windows until
  * lowering); read only: stand, zahl_*.
@@ -39,6 +46,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/percpu.h>
+#include <linux/reboot.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/tick.h>
@@ -55,14 +63,17 @@
 #define MIF_STUFE2_KHZ	2028000
 #define MIF_MAX_KHZ	3172000
 #define INT_BASIS_KHZ	200000		/* Bootloader-Stufe, darunter nicht */
+#define MIF_BOOT_KHZ	2730000		/* Android's boot_info: at least this ... */
+#define MIF_BOOT_S	60		/* ... for this long */
+#define MIF_REBOOT_KHZ	1014000		/* Android's reboot_freq */
 #define FENSTER_AKTIV_MS	40
 #define FENSTER_ERST_MS		20	/* first window after a trigger */
 #define FENSTER_RUHE_MS		250	/* fallback without trigger */
 #define VERSUCHE_TAKT		60	/* auf clk-acpm warten, je 1 s */
 /*
- * clk-acpm is a module on the root file system. With an encrypted root it only loads after the PIN, which can take
- * minutes; giving up then left the memory at its boot frequency for the whole uptime (DRAM on VDD2H, +47 mW in deep
- * sleep). After the first minute keep looking every 10 s, without a limit.
+ * If clk-acpm is a module on an encrypted root, it only loads after the PIN, which can take minutes; giving up then left
+ * the memory at its boot frequency for the whole uptime (DRAM on VDD2H, +47 mW in deep sleep). After the first minute
+ * keep looking every 10 s, without a limit. Better build it in: it then follows the mailbox driver, before the PIN.
  */
 #define TAKT_SPAETER_S		10
 
@@ -96,8 +107,10 @@ static DEFINE_SPINLOCK(mif_lock);
 static unsigned long mif_anf[GS101_MIF_QUELLEN];	/* kHz, unter mif_lock */
 static unsigned long mif_ist, int_ist;			/* kHz, nur im Setz-Work */
 static bool mif_schlaf;					/* unter mif_lock */
+static unsigned long mif_boden = MIF_MIN_KHZ;		/* kHz, lower limit, under mif_lock */
+module_param_named(boden, mif_boden, ulong, 0444);
 static struct work_struct mif_setz_work;
-static struct delayed_work mif_aktiv_work, mif_takt_work;
+static struct delayed_work mif_aktiv_work, mif_takt_work, mif_boot_work;
 /*
  * Idle window (CPU request 0, memory clock at the minimum level) with a
  * deferrable timer: wakes no idle core, runs at the next wakeup that is
@@ -135,9 +148,11 @@ static void mif_setzen(struct work_struct *work)
 	if (!mif_clk)
 		return;
 	spin_lock_irqsave(&mif_lock, flags);
-	if (!mif_schlaf)
+	if (!mif_schlaf) {
+		ziel = mif_boden;
 		for (i = 0; i < GS101_MIF_QUELLEN; i++)
 			ziel = max(ziel, mif_anf[i]);
+	}
 	spin_unlock_irqrestore(&mif_lock, flags);
 
 	/* without the INT clock only as high as the bootloader level of INT supports */
@@ -322,6 +337,32 @@ static int mif_pm(struct notifier_block *nb, unsigned long was, void *daten)
 
 static struct notifier_block mif_pm_nb = { .notifier_call = mif_pm };
 
+static void mif_boden_setzen(unsigned long khz)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&mif_lock, flags);
+	mif_boden = khz;
+	spin_unlock_irqrestore(&mif_lock, flags);
+	queue_work(system_dfl_wq, &mif_setz_work);
+}
+
+/* the boot phase is over: from now on the clock follows the requests */
+static void mif_boot_ende(struct work_struct *work)
+{
+	mif_boden_setzen(MIF_MIN_KHZ);
+}
+
+static int mif_reboot(struct notifier_block *nb, unsigned long was, void *daten)
+{
+	cancel_delayed_work_sync(&mif_boot_work);
+	mif_boden_setzen(MIF_REBOOT_KHZ);
+	flush_work(&mif_setz_work);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block mif_reboot_nb = { .notifier_call = mif_reboot };
+
 static int mif_stand_get(char *buf, const struct kernel_param *kp)
 {
 	unsigned long flags, c, g;
@@ -373,7 +414,9 @@ static void mif_takt_holen(struct work_struct *work)
 		mif_ist, int_ist, cpu ? "an" : "aus", mif_versuche + 1);
 	register_pm_notifier(&mif_pm_nb);
 	cpufreq_register_notifier(&mif_cpufreq_nb, CPUFREQ_TRANSITION_NOTIFIER);
-	queue_work(system_dfl_wq, &mif_setz_work);
+	register_reboot_notifier(&mif_reboot_nb);
+	mif_boden_setzen(MIF_BOOT_KHZ);
+	queue_delayed_work(system_dfl_wq, &mif_boot_work, MIF_BOOT_S * HZ);
 	mif_naechste(FENSTER_RUHE_MS, true);
 }
 
@@ -385,6 +428,7 @@ static int __init gs101_mif_init(void)
 	INIT_DELAYED_WORK(&mif_aktiv_work, mif_abtasten);
 	INIT_DEFERRABLE_WORK(&mif_ruhe_work, mif_abtasten);
 	INIT_DELAYED_WORK(&mif_takt_work, mif_takt_holen);
+	INIT_DELAYED_WORK(&mif_boot_work, mif_boot_ende);
 	queue_delayed_work(system_dfl_wq, &mif_takt_work, HZ);
 	return 0;
 }
@@ -396,6 +440,8 @@ static void __exit gs101_mif_exit(void)
 
 	cancel_delayed_work_sync(&mif_takt_work);
 	if (mif_clk) {
+		unregister_reboot_notifier(&mif_reboot_nb);
+		cancel_delayed_work_sync(&mif_boot_work);
 		cpufreq_unregister_notifier(&mif_cpufreq_nb, CPUFREQ_TRANSITION_NOTIFIER);
 		unregister_pm_notifier(&mif_pm_nb);
 	}

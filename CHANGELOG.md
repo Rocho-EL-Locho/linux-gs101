@@ -1,9 +1,11 @@
 # Changelog
 
-## 7.3.10-r333 (unreleased)
+## 7.3.10-r333 (2026-12-22)
 
 - Update to Linux 7.3.10 (1,132 stable fixes, about 450 of them in code we build): among others ext4/jbd2, the USB
   gadget (network over USB), Bluetooth, ALSA, videobuf2 and power domains.
+- MAX77759: stop setting the FSHIP_NOT_RD mark at every boot. Because of it the bootloader reported the boot reason
+  `reboot,uvlo,pmic,if` every time and hid real ones, such as undervoltage or overcurrent on the main PMIC.
 
 ## 7.3.9-r332 (2026-12-22)
 

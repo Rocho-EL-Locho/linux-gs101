@@ -198,7 +198,6 @@ static const struct regmap_config max77759_regmap_config_charger = {
  *         - TSHDN_INT
  *         - SYSOVLO_INT
  *         - SYSUVLO_INT
- *         - FSHIP_NOT_RD
  *     - CHGR_INT: charger
  *       - INT1
  *         - AICL
@@ -229,7 +228,6 @@ enum {
 	MAX77759_TOPSYS_INT_TSHDN,
 	MAX77759_TOPSYS_INT_SYSOVLO,
 	MAX77759_TOPSYS_INT_SYSUVLO,
-	MAX77759_TOPSYS_INT_FSHIP_NOT_RD,
 };
 
 enum {
@@ -277,11 +275,16 @@ static const struct regmap_irq max77759_maxq_irqs[] = {
 	REGMAP_IRQ_REG(MAX77759_MAXQ_INT_UIC4, 3, GENMASK(7, 0)),
 };
 
+/*
+ * Bit 0 of TOPSYS_INT_MASK (FSHIP_NOT_RD) is not an interrupt mask: it marks
+ * the reason for leaving factory ship mode as not read yet. It must not be
+ * listed here, regmap-irq would set it at every probe. The Pixel 6 bootloader
+ * then reports "reboot,uvlo,pmic,if" for every boot and hides the real reason.
+ */
 static const struct regmap_irq max77759_topsys_irqs[] = {
 	REGMAP_IRQ_REG(MAX77759_TOPSYS_INT_TSHDN, 0, MAX77759_PMIC_REG_TOPSYS_INT_TSHDN),
 	REGMAP_IRQ_REG(MAX77759_TOPSYS_INT_SYSOVLO, 0, MAX77759_PMIC_REG_TOPSYS_INT_SYSOVLO),
 	REGMAP_IRQ_REG(MAX77759_TOPSYS_INT_SYSUVLO, 0, MAX77759_PMIC_REG_TOPSYS_INT_SYSUVLO),
-	REGMAP_IRQ_REG(MAX77759_TOPSYS_INT_FSHIP_NOT_RD, 0, MAX77759_PMIC_REG_TOPSYS_INT_FSHIP),
 };
 
 static const struct regmap_irq max77759_chgr_irqs[] = {

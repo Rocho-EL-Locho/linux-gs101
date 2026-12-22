@@ -15,6 +15,8 @@
 
 #define DRIVER_DESC "NCI NFC driver for ST_NCI"
 
+#define ST_NCI_MODE_TIMEOUT	500	/* ms, as in Android's HAL */
+
 #define ST_NCI1_X_PROPRIETARY_ISO15693 0x83
 /*
  * Proprietary RF protocol the controller reports for MIFARE Classic.
@@ -28,7 +30,7 @@ static int st_nci_init(struct nci_dev *ndev)
 	struct st_nci_info *info = nci_get_drvdata(ndev);
 	struct nci_mode_set_cmd cmd;
 
-	/* ST21NFCD has no NDLC proprietary SET_NFC_MODE */
+	/* ST21NFCD takes SET_NFC_MODE only once initialised, see post_setup */
 	if (info->ndlc->raw_nci)
 		return 0;
 
@@ -37,6 +39,44 @@ static int st_nci_init(struct nci_dev *ndev)
 
 	return nci_prop_cmd(ndev, ST_NCI_CORE_PROP,
 			sizeof(struct nci_mode_set_cmd), (__u8 *)&cmd);
+}
+
+/*
+ * Closing leaves the chip with its NFC mode off (see ndlc_close_raw()), where
+ * it hibernates. Like Android's HAL, switch the mode on after the first
+ * CORE_INIT; the chip then resets itself and has to be initialised again.
+ * This is the two byte command only: with other payloads the same opcode
+ * starts a firmware update, which this driver never does.
+ */
+static int st_nci_mode_on(struct nci_dev *ndev)
+{
+	static const struct nci_core_init_v2_cmd init = {
+		.feature1 = NCI_FEATURE_DISABLE,
+		.feature2 = NCI_FEATURE_DISABLE,
+	};
+	static const struct nci_mode_set_cmd cmd = {
+		.cmd_type = ST_NCI_SET_NFC_MODE,
+		.mode = 1,
+	};
+	struct st_nci_info *info = nci_get_drvdata(ndev);
+	int r;
+
+	reinit_completion(&info->mode_done);
+	r = nci_prop_cmd(ndev, ST_NCI_RAW_PROP, sizeof(cmd), (const u8 *)&cmd);
+	if (r) {
+		dev_warn(info->ndlc->dev, "NFC mode not set: %d\n", r);
+		return 0;
+	}
+
+	if (!wait_for_completion_timeout(&info->mode_done,
+					 msecs_to_jiffies(ST_NCI_MODE_TIMEOUT)))
+		dev_dbg(info->ndlc->dev, "no reset after setting the mode\n");
+
+	if (!(ndev->nci_ver & NCI_VER_2_MASK))
+		return nci_core_init(ndev);
+
+	return nci_core_cmd(ndev, NCI_OP_CORE_INIT_CMD, sizeof(init),
+			    (const u8 *)&init);
 }
 
 /*
@@ -50,6 +90,10 @@ static int st_nci_post_setup(struct nci_dev *ndev)
 
 	if (!info->ndlc->raw_nci || info->clk_on)
 		return 0;
+
+	r = st_nci_mode_on(ndev);
+	if (r)
+		return r;
 
 	r = clk_prepare_enable(info->clk);
 	if (r) {
@@ -141,6 +185,22 @@ static int st_nci_prop_rf_ntf_packet(struct nci_dev *ndev,
 	return 0;
 }
 
+static int st_nci_core_reset_ntf_packet(struct nci_dev *ndev,
+					struct sk_buff *skb)
+{
+	struct st_nci_info *info = nci_get_drvdata(ndev);
+
+	complete(&info->mode_done);
+	return 0;
+}
+
+static const struct nci_driver_ops st_nci_core_ops[] = {
+	{
+		.opcode = NCI_OP_CORE_RESET_NTF,
+		.ntf = st_nci_core_reset_ntf_packet,
+	},
+};
+
 static const struct nci_driver_ops st_nci_prop_ops[] = {
 	{
 		.opcode = nci_opcode_pack(NCI_GID_PROPRIETARY,
@@ -150,6 +210,7 @@ static const struct nci_driver_ops st_nci_prop_ops[] = {
 	{
 		.opcode = nci_opcode_pack(NCI_GID_PROPRIETARY,
 					  ST_NCI_PROP_RF_NTF),
+		.rsp = st_nci_prop_rsp_packet,
 		.ntf = st_nci_prop_rf_ntf_packet,
 	},
 };
@@ -168,6 +229,8 @@ static const struct nci_ops st_nci_ops = {
 	.hci_load_session = st_nci_hci_load_session,
 	.hci_event_received = st_nci_hci_event_received,
 	.hci_cmd_received = st_nci_hci_cmd_received,
+	.core_ops = st_nci_core_ops,
+	.n_core_ops = ARRAY_SIZE(st_nci_core_ops),
 	.prop_ops = st_nci_prop_ops,
 	.n_prop_ops = ARRAY_SIZE(st_nci_prop_ops),
 };
@@ -207,6 +270,7 @@ int st_nci_probe(struct llt_ndlc *ndlc, int phy_headroom,
 		return -ENOMEM;
 	}
 	info->ndlc = ndlc;
+	init_completion(&info->mode_done);
 
 	nci_set_drvdata(ndlc->ndev, info);
 

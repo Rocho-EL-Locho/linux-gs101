@@ -5,6 +5,7 @@
  * Copyright (C) 2014-2015  STMicroelectronics SAS. All rights reserved.
  */
 
+#include <linux/delay.h>
 #include <linux/sched.h>
 #include <net/nfc/nci.h>
 #include <net/nfc/nci_core.h>
@@ -48,6 +49,7 @@ do {                                                             \
 #define NCI_BOOT_NTF_LEN		4
 #define NCI_BOOT_TRIGGER_POWER_ON	0x01
 #define NCI_BOOT_TIMEOUT		500
+#define ST_NCI_MODE_OFF_DELAY		150
 
 /* Only without interrupts, or a frame could still come in. */
 static void ndlc_stop_raw(struct llt_ndlc *ndlc)
@@ -104,11 +106,38 @@ err:
 	return r;
 }
 
+/*
+ * Switch the NFC mode off, so that the chip hibernates. Not a request of the
+ * NCI core: after a failed open it no longer passes answers on.
+ */
+static void ndlc_mode_off_raw(struct llt_ndlc *ndlc)
+{
+	static const u8 cmd[] = {
+		NCI_MT_CMD_PKT << 5 | NCI_GID_PROPRIETARY, ST_NCI_RAW_PROP,
+		sizeof(struct nci_mode_set_cmd), ST_NCI_SET_NFC_MODE, 0,
+	};
+	struct sk_buff *skb;
+	int r;
+
+	skb = alloc_skb(sizeof(cmd), GFP_KERNEL);
+	if (!skb)
+		return;
+
+	skb_put_data(skb, cmd, sizeof(cmd));
+	r = ndlc->ops->write(ndlc->phy_id, skb);
+	if (r)
+		dev_warn(ndlc->dev, "NFC mode not switched off: %d\n", r);
+	else
+		msleep(ST_NCI_MODE_OFF_DELAY);
+	kfree_skb(skb);
+}
+
 static void ndlc_close_raw(struct llt_ndlc *ndlc)
 {
 	if (!ndlc->powered)
 		return;
 
+	ndlc_mode_off_raw(ndlc);
 	ndlc->powered = 0;
 	ndlc->ops->disable(ndlc->phy_id);
 	ndlc_stop_raw(ndlc);

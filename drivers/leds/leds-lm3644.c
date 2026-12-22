@@ -266,7 +266,7 @@ static int lm3644_flash_start(struct lm3644 *chip)
 		return ret;
 	}
 	chip->flash = true;
-	mod_delayed_work(system_wq, &chip->flash_work,
+	mod_delayed_work(system_percpu_wq, &chip->flash_work,
 			 usecs_to_jiffies(chip->timeout_us) +
 			 msecs_to_jiffies(LM3644_FLASH_MARGIN_MS));
 	return 0;

@@ -40,8 +40,10 @@
 };
 
 /*
- * GPP1_3 is an output for reverse charging here (WC_REF), low otherwise. The
- * debug UART would drive it high as its TXD.
+ * GPP1_3 is WC_REF of the receiver here: Google's driver raises it for the high
+ * power mode with the 2:1 converter only and keeps it low otherwise. The debug
+ * UART would drive it high as its TXD, so it only keeps RXD: there is no serial
+ * console output on this phone with this file included.
  */
 &uart0_bus {
 	samsung,pins = "gpp1-2";

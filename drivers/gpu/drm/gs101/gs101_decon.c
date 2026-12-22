@@ -858,10 +858,17 @@ static int gs101_decon_atomic_check(struct drm_crtc *crtc,
 	 */
 	if (cs->active) {
 		struct gs101_crtc_state *gs = to_gs101_crtc_state(cs);
+		/*
+		 * What this picture already had. After the system sleep or in a
+		 * recovery the old state is the display off, the clocks are in
+		 * the saved state itself.
+		 */
+		const struct gs101_qos_req had = state->duplicated ? gs->req :
+						 to_gs101_crtc_state(old)->req;
 
 		ret = gs101_planes_plan(cs, &gs->plan, &gs->need, &why) ?:
 		      gs101_qos_check(&gs->need, gs->plan.channels & BIT(GS101_CH_VG),
-				      &to_gs101_crtc_state(old)->req, &gs->req, &why);
+				      &had, &gs->req, &why);
 		if (ret)
 			drm_dbg_kms(crtc->dev, "Commit abgelehnt: %s\n", why);
 	}

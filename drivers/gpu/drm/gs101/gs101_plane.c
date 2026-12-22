@@ -145,6 +145,18 @@ int gs101_plane_vg_frame(const struct drm_plane_state *ps, u32 csc, struct gs101
 	return 0;
 }
 
+/*
+ * The switches apply to new pictures. The same picture again must pass,
+ * otherwise the driver could not leave the hibernation with it. Nor may they
+ * keep the display dark after the system sleep or a recovery, where the saved
+ * state comes back.
+ */
+static bool gs101_plane_new_picture(const struct drm_plane_state *ps,
+				    const struct drm_plane_state *old)
+{
+	return ps->fb != old->fb && !ps->state->duplicated;
+}
+
 /* Channel L1: YUV anywhere on the screen */
 static int gs101_plane_check_yuv(const struct drm_plane_state *ps,
 				 const struct drm_plane_state *old,
@@ -158,13 +170,7 @@ static int gs101_plane_check_yuv(const struct drm_plane_state *ps,
 	ret = gs101_plane_vg_frame(ps, color->csc, &f, why);
 	if (ret)
 		return ret;
-	/*
-	 * The switches apply to new pictures. The same picture again must pass,
-	 * otherwise the driver could not leave the hibernation with it. Nor may
-	 * they keep the display dark after the system sleep, where the saved
-	 * state comes back.
-	 */
-	if (ps->fb != old->fb && !ps->state->duplicated) {
+	if (gs101_plane_new_picture(ps, old)) {
 		*why = "video_ebene=0";
 		if (!READ_ONCE(gs101_video_ebene))
 			return -EINVAL;
@@ -224,7 +230,8 @@ static int gs101_plane_atomic_check(struct drm_plane *plane,
 			    ps->fb->height, ps->fb->pitches[0], ps->fb->pitches[1]);
 	if (ret || yuv)
 		return ret;
-	if (plane->type != DRM_PLANE_TYPE_PRIMARY && !READ_ONCE(gs101_video_ebene)) {
+	if (plane->type != DRM_PLANE_TYPE_PRIMARY && !READ_ONCE(gs101_video_ebene) &&
+	    gs101_plane_new_picture(ps, old)) {
 		drm_dbg_kms(plane->dev, "Ebene abgelehnt: video_ebene=0\n");
 		return -EINVAL;
 	}

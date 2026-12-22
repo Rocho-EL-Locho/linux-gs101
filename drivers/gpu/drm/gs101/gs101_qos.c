@@ -38,6 +38,7 @@ static struct {
 	struct mutex lock;		/* everything below */
 	struct clk *disp;		/* NULL = clk-acpm not there (yet) */
 	struct delayed_work get_work;
+	unsigned long wanted;		/* bit 0: get_work has been started */
 	unsigned int tries;
 	u32 base_khz;			/* level without a request */
 	u32 disp_khz;			/* set last */
@@ -86,17 +87,31 @@ static void gs101_qos_get(struct work_struct *work)
 		khz, qos.base_khz);
 }
 
-/* Only with the video plane or bts=3: otherwise nothing here touches a clock */
+/*
+ * The clock comes from clk-acpm, a module in the root file system: with an
+ * encrypted root it appears minutes after this driver. So never wait for it
+ * and never defer the probe, only look for it in the background - from the
+ * first time on that somebody could need it.
+ */
+static void gs101_qos_want(void)
+{
+	if (!test_and_set_bit(0, &qos.wanted))
+		queue_delayed_work(system_dfl_wq, &qos.get_work, 0);
+}
+
+/* Only with the video plane or bts=2/3: otherwise nothing here touches a clock */
 void gs101_qos_init(void)
 {
 	INIT_DELAYED_WORK(&qos.get_work, gs101_qos_get);
-	if (gs101_video_ebene || gs101_bts >= GS101_BTS_LOWER)
-		queue_delayed_work(system_dfl_wq, &qos.get_work, 0);
+	qos.wanted = 0;
+	qos.tries = 0;
+	if (gs101_video_ebene || gs101_bts >= GS101_BTS_REQUEST)
+		gs101_qos_want();
 }
 
 void gs101_qos_exit(void)
 {
-	cancel_delayed_work_sync(&qos.get_work);
+	disable_delayed_work_sync(&qos.get_work);
 	gs101_qos_release();
 	guard(mutex)(&qos.lock);
 	if (qos.disp)
@@ -110,8 +125,12 @@ int gs101_qos_check(const struct gs101_bts_need *need, bool video,
 {
 	unsigned int mode = READ_ONCE(gs101_bts);
 
-	if (!READ_ONCE(qos.disp))
+	if (!READ_ONCE(qos.disp)) {
+		/* bts=2/3 set at runtime: this state does without, the next ones can have it */
+		if (mode >= GS101_BTS_REQUEST)
+			gs101_qos_want();
 		mode = min_t(unsigned int, mode, GS101_BTS_CALC);
+	}
 	return gs101_bts_decide(mode, READ_ONCE(qos.base_khz), need, video, old, req, why);
 }
 
@@ -204,7 +223,8 @@ void gs101_qos_show(struct seq_file *s)
 {
 	guard(mutex)(&qos.lock);
 	seq_printf(s, "Takte          bts %u%s, DISP %u kHz (ohne Anforderung %u), MIF-Anforderung %u kHz\n",
-		   READ_ONCE(gs101_bts), qos.disp ? "" : " (ACPM-Takt fehlt)",
+		   READ_ONCE(gs101_bts), qos.disp ? "" :
+		   qos.wanted ? " (ACPM-Takt fehlt noch)" : " (ACPM-Takt nicht gebraucht)",
 		   qos.disp_khz, qos.base_khz, qos.mif_khz);
 	seq_printf(s, "DISP-Wechsel   %u hoch, %u herunter, %u Fehler, längster %u µs\n",
 		   qos.raises, qos.lowers, qos.errors, qos.max_us);

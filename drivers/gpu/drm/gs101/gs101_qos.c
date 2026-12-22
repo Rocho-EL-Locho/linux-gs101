@@ -29,9 +29,9 @@
 #define GS101_QOS_TRIES		60	/* wait for clk-acpm, 1 s each ... */
 #define GS101_QOS_LATER_S	10	/* ... then more slowly, like gs101-mif */
 
-static unsigned int gs101_bts = GS101_BTS_CALC;
-module_param_named(bts, gs101_bts, uint, 0644);
-MODULE_PARM_DESC(bts, "Takte für die Video-Ebene: 0 und 1 = feste Takte wie bisher, der Bedarf steht in debugfs ebenen (Vorgabe 1); 2 = DISP und Speicher anfordern, wenn ein Video mehr braucht; 3 = DISP zusätzlich unter 400 MHz senken, auch für die Oberfläche allein");
+static int gs101_bts = -1;
+module_param_named(bts, gs101_bts, int, 0644);
+MODULE_PARM_DESC(bts, "Takte für die Video-Ebene: -1 = 2 mit video_ebene=1, sonst 1 (Vorgabe); 0 und 1 = feste Takte wie bisher, der Bedarf steht in debugfs ebenen; 2 = DISP und Speicher anfordern, wenn ein Video mehr braucht; 3 = DISP zusätzlich unter 400 MHz senken, auch für die Oberfläche allein");
 
 /* One display, one clock: a single instance like gs101-mif */
 static struct {
@@ -99,13 +99,23 @@ static void gs101_qos_want(void)
 		queue_delayed_work(system_dfl_wq, &qos.get_work, 0);
 }
 
+/* Android always requests; here only once a video can need it */
+static unsigned int gs101_bts_mode(void)
+{
+	int mode = READ_ONCE(gs101_bts);
+
+	if (mode >= 0)
+		return mode;
+	return READ_ONCE(gs101_video_ebene) ? GS101_BTS_REQUEST : GS101_BTS_CALC;
+}
+
 /* Only with the video plane or bts=2/3: otherwise nothing here touches a clock */
 void gs101_qos_init(void)
 {
 	INIT_DELAYED_WORK(&qos.get_work, gs101_qos_get);
 	qos.wanted = 0;
 	qos.tries = 0;
-	if (gs101_video_ebene || gs101_bts >= GS101_BTS_REQUEST)
+	if (gs101_video_ebene || gs101_bts_mode() >= GS101_BTS_REQUEST)
 		gs101_qos_want();
 }
 
@@ -123,10 +133,13 @@ int gs101_qos_check(const struct gs101_bts_need *need, bool video,
 		    const struct gs101_qos_req *old, struct gs101_qos_req *req,
 		    const char **why)
 {
-	unsigned int mode = READ_ONCE(gs101_bts);
+	unsigned int mode = gs101_bts_mode();
 
 	if (!READ_ONCE(qos.disp)) {
-		/* bts=2/3 set at runtime: this state does without, the next ones can have it */
+		/*
+		 * clk-acpm is not there yet, or bts=2/3 was set at runtime: this
+		 * state does without, the next ones can have it
+		 */
 		if (mode >= GS101_BTS_REQUEST)
 			gs101_qos_want();
 		mode = min_t(unsigned int, mode, GS101_BTS_CALC);
@@ -223,7 +236,7 @@ void gs101_qos_show(struct seq_file *s)
 {
 	guard(mutex)(&qos.lock);
 	seq_printf(s, "Takte          bts %u%s, DISP %u kHz (ohne Anforderung %u), MIF-Anforderung %u kHz\n",
-		   READ_ONCE(gs101_bts), qos.disp ? "" :
+		   gs101_bts_mode(), qos.disp ? "" :
 		   qos.wanted ? " (ACPM-Takt fehlt noch)" : " (ACPM-Takt nicht gebraucht)",
 		   qos.disp_khz, qos.base_khz, qos.mif_khz);
 	seq_printf(s, "DISP-Wechsel   %u hoch, %u herunter, %u Fehler, längster %u µs\n",

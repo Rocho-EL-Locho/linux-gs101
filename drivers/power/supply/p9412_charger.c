@@ -91,6 +91,8 @@
 #define P9412_INT_USED		(P9412_INT_OVT | P9412_INT_OVC | P9412_INT_CCERROR | \
 				 P9412_INT_PPRCVD | P9412_INT_VRECTON | P9412_INT_VOUT)
 
+#define P9412_INT_ALL		0xffff
+
 #define P9412_EPT_UNKNOWN	0x00
 #define P9412_EPT_OVERTEMP	0x03
 #define P9412_EPT_OVERVOLTAGE	0x04
@@ -433,6 +435,13 @@ static int p9412_setup(struct p9412 *r)
 		return -ENODEV;
 	}
 
+	/*
+	 * As Android: clear everything first. A VRECTON left over from the start
+	 * would look like a new session, over and over again. As there, go on if
+	 * clearing fails; the faults are also read from the status.
+	 */
+	if (!p9412_write16(r, P9412_INT_CLEAR_REG, P9412_INT_ALL))
+		p9412_command(r, P9412_COM_CLRINT);
 	ret = p9412_write16(r, P9412_INT_ENABLE_REG, P9412_INT_USED);
 	if (ret || r->watch)
 		return ret;

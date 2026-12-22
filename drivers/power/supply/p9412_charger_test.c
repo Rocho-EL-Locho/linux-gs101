@@ -19,6 +19,7 @@ struct p9412_mock {
 	int epts, csps;
 	u8 last_ept;
 	int cut_after_ept;	/* the pad cuts the power after so many */
+	int stale;		/* interrupts that were still set when they were enabled */
 };
 
 static struct p9412_mock *mock_of(struct p9412 *r)
@@ -54,9 +55,15 @@ static int mock_write(void *ctx, unsigned int reg, unsigned int val)
 
 	if (reg >= P9412_INT_ENABLE_REG && reg < P9412_INT_CLEAR_REG + 2) {
 		m->reg[reg] = val;
+		if (reg == P9412_INT_ENABLE_REG && get_unaligned_le16(&m->reg[P9412_INT_REG]))
+			m->stale++;
 		return 0;
 	}
 	if (reg == P9412_COM_REG) {
+		if (val & P9412_COM_CLRINT) {
+			m->reg[P9412_INT_REG] &= ~m->reg[P9412_INT_CLEAR_REG];
+			m->reg[P9412_INT_REG + 1] &= ~m->reg[P9412_INT_CLEAR_REG + 1];
+		}
 		if (val & P9412_COM_SENDEPT) {
 			m->last_ept = m->reg[P9412_EPT_REG];
 			if (++m->epts == m->cut_after_ept)
@@ -68,6 +75,8 @@ static int mock_write(void *ctx, unsigned int reg, unsigned int val)
 			m->writes++;
 		return 0;	/* done at once */
 	}
+	if (reg == P9412_COM_REG + 1 && !val)
+		return 0;	/* upper half of a command */
 	m->writes++;
 	if (m->fod_stuck && reg >= P9412_FOD_REG && reg < P9412_FOD_REG + P9412_FOD_LEN)
 		return 0;
@@ -212,7 +221,10 @@ static void test_bpp(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, m->changed, 0);
 
 	mock_pad(m, P9412_MODE_BPP, 0, 0, 5000);
+	mock_set16(m, P9412_INT_REG, P9412_INT_VRECTON | P9412_INT_CCERROR | P9412_INT_PPRCVD);
 	mock_run(m, 1000);
+	KUNIT_EXPECT_EQ(test, m->stale, 0);
+	KUNIT_EXPECT_EQ(test, m->r.sessions, 1);
 	KUNIT_EXPECT_EQ(test, m->r.state, P9412_ONLINE);
 	KUNIT_EXPECT_EQ(test, m->r.icl_ua, 700000);
 	KUNIT_EXPECT_EQ(test, m->reg[P9412_Q_FACTOR_REG], 67);

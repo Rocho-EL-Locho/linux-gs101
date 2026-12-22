@@ -37,6 +37,7 @@
 
 #define MAX_NUM_RETRIES				3
 #define PSY_WORK_RETRY_DELAY_MS			10
+#define PSY_WORK_SLOW_RETRY_MS			5000
 
 /*
  * After the converter in the charger has been switched off, the external one
@@ -1022,7 +1023,8 @@ static int max77759_charger_suspend(struct device *dev)
 	struct max77759_charger *chg = dev_get_drvdata(dev);
 	u32 val;
 
-	if (chg->msc_an && chg->eingang_ua && chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON &&
+	/* also when switching off has failed and psy_work has not made up for it yet */
+	if (chg->msc_an && chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON &&
 	    !regmap_read(chg->regmap, MAX77759_CHGR_REG_CHG_DETAILS_01, &val) &&
 	    msc_art(FIELD_GET(MAX77759_CHGR_REG_CHG_DETAILS_01_CHG_DTLS, val)) != MSC_ART_KEINE)
 		alarm_start_timer(&chg->msc_alarm, ms_to_ktime(MSC_SCHLAF_MS), true);
@@ -1255,6 +1257,19 @@ static int input_apply(struct max77759_charger *chg, const struct max77759_input
 	return 0;
 }
 
+/*
+ * May psy_work give up after an error? Not while the chip could still charge:
+ * without an input msc_work does not watch the battery any more. And not with a
+ * wireless receiver: it has been switched off, so no pad can start this again.
+ */
+static bool psy_work_may_stop(struct max77759_charger *chg)
+{
+	guard(mutex)(&chg->lock);
+
+	return !chg->wlc_there && (chg->mode == MAX77759_CHGR_MODE_OFF ||
+				   chg->mode == MAX77759_CHGR_MODE_OTG_BOOST_ON);
+}
+
 static void psy_work_item(struct work_struct *work)
 {
 	struct max77759_charger *chg =
@@ -1318,7 +1333,13 @@ err:
 	input_apply(chg, &off);
 	scoped_guard(mutex, &chg->retry_lock) {
 		if (chg->psy_work_retry_cnt >= MAX_NUM_RETRIES) {
-			dev_err(chg->dev, "chg psy work failed, giving up\n");
+			if (psy_work_may_stop(chg)) {
+				dev_err(chg->dev, "chg psy work failed, giving up\n");
+				return;
+			}
+			dev_err_ratelimited(chg->dev, "chg psy work failed, trying again later\n");
+			schedule_delayed_work(&chg->psy_work,
+					      msecs_to_jiffies(PSY_WORK_SLOW_RETRY_MS));
 			return;
 		}
 

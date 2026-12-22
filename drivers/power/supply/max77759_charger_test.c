@@ -15,6 +15,7 @@ struct chg_mock {
 	struct kunit *test;
 	u8 reg[0x100];
 	int fail;		/* register accesses until one fails, 0 = never */
+	bool dead;		/* all of them fail */
 
 	struct power_supply *usb, *wlc;
 	int usb_online, usb_ua;
@@ -37,7 +38,7 @@ static u8 chg_insel(struct chg_mock *m)
 
 static bool chg_fail(struct chg_mock *m)
 {
-	return m->fail && !--m->fail;
+	return m->dead || (m->fail && !--m->fail);
 }
 
 static int chg_reg_read(void *ctx, unsigned int reg, unsigned int *val)
@@ -116,7 +117,7 @@ static int chg_wlc_set(struct power_supply *psy, enum power_supply_property psp,
 	struct chg_mock *m = power_supply_get_drvdata(psy);
 
 	/* never cut the receiver off while the chip still charges from it */
-	if (!val->intval && m->wlc_allowed && !m->fail)
+	if (!val->intval && m->wlc_allowed && !m->fail && !m->dead)
 		KUNIT_EXPECT_FALSE(m->test, chg_mode(m) == MAX77759_CHGR_MODE_CHG_BUCK_ON &&
 				   chg_insel(m) == MAX77759_CHGR_REG_CHG_CNFG_12_WCINSEL);
 	m->wlc_allowed = val->intval;
@@ -391,6 +392,65 @@ static void chg_test_otg(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, chg_insel(m), MAX77759_CHGR_REG_CHG_CNFG_12_CHGINSEL);
 }
 
+/* a dead bus: never give up while the chip may still charge or a receiver is there */
+static void chg_test_dead_bus(struct kunit *test)
+{
+	struct chg_mock *m = chg_new(test, false);
+	int i;
+
+	chg_usb(m, 3000000);
+	chg_step(m);
+	KUNIT_EXPECT_EQ(test, chg_mode(m), MAX77759_CHGR_MODE_CHG_BUCK_ON);
+
+	/* unplugged, but the chip cannot be switched off */
+	chg_usb(m, 0);
+	m->dead = true;
+	for (i = 0; i < 10; i++) {
+		cancel_delayed_work(&m->chg.psy_work);
+		psy_work_item(&m->chg.psy_work.work);
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&m->chg.psy_work));
+	}
+	KUNIT_EXPECT_EQ(test, chg_mode(m), MAX77759_CHGR_MODE_CHG_BUCK_ON);
+	m->dead = false;
+	cancel_delayed_work(&m->chg.psy_work);
+	psy_work_item(&m->chg.psy_work.work);
+	KUNIT_EXPECT_EQ(test, chg_mode(m), MAX77759_CHGR_MODE_OFF);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&m->chg.psy_work));
+
+	/* off, no receiver: gives up as before */
+	chg_usb(m, 3000000);
+	m->dead = true;
+	for (i = 0; i <= MAX_NUM_RETRIES; i++) {
+		KUNIT_EXPECT_EQ(test, delayed_work_pending(&m->chg.psy_work), i > 0);
+		cancel_delayed_work(&m->chg.psy_work);
+		psy_work_item(&m->chg.psy_work.work);
+	}
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&m->chg.psy_work));
+}
+
+static void chg_test_dead_bus_wireless(struct kunit *test)
+{
+	struct chg_mock *m = chg_new(test, true);
+	int i;
+
+	chg_pad(m, 700000);
+	chg_steps(m, 10);
+	m->dead = true;
+	for (i = 0; i < 10; i++) {
+		cancel_delayed_work(&m->chg.psy_work);
+		psy_work_item(&m->chg.psy_work.work);
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&m->chg.psy_work));
+	}
+	KUNIT_EXPECT_EQ(test, m->wlc_allowed, 0);
+
+	/* the receiver may start again without any other event */
+	m->dead = false;
+	chg_steps(m, 10);
+	KUNIT_EXPECT_EQ(test, m->wlc_allowed, 1);
+	KUNIT_EXPECT_EQ(test, chg_mode(m), MAX77759_CHGR_MODE_CHG_BUCK_ON);
+	KUNIT_EXPECT_EQ(test, chg_insel(m), MAX77759_CHGR_REG_CHG_CNFG_12_WCINSEL);
+}
+
 /* random events and register errors; the rules are checked at every write */
 static void chg_test_random(struct kunit *test)
 {
@@ -454,6 +514,8 @@ static struct kunit_case chg_cases[] = {
 	KUNIT_CASE(chg_test_wireless),
 	KUNIT_CASE(chg_test_usb_wins),
 	KUNIT_CASE(chg_test_otg),
+	KUNIT_CASE(chg_test_dead_bus),
+	KUNIT_CASE(chg_test_dead_bus_wireless),
 	KUNIT_CASE(chg_test_random),
 	{ }
 };

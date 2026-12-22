@@ -22,9 +22,11 @@
 #include "gs101_regs.h"
 #include "gs101_vg.h"
 
+#define GS101_VMODEL_SIZE	0xa000
+
 /* Registers of the channel or the windows as plain memory */
 struct gs101_vmodel {
-	u32 reg[GS101_RG_COUNT][0x6000 / 4];
+	u32 reg[GS101_RG_COUNT][GS101_VMODEL_SIZE / 4];
 	struct gs101_seq_op ops[GS101_SEQ_MAX_OPS];	/* too large for the stack */
 };
 
@@ -48,11 +50,12 @@ static void vmodel_run(struct kunit *test, struct gs101_vmodel *m,
 
 	KUNIT_ASSERT_GE(test, n, 0);
 	for (i = 0; i < n; i++) {
-		u32 *r = vreg(m, ops[i].region, ops[i].off);
+		u32 *r;
 
 		KUNIT_ASSERT_LT(test, ops[i].region, GS101_RG_COUNT);
-		KUNIT_ASSERT_LT(test, ops[i].off, 0x6000);
+		KUNIT_ASSERT_LT(test, ops[i].off, GS101_VMODEL_SIZE);
 		KUNIT_ASSERT_LE(test, ops[i].kind, GS101_OP_RMW);
+		r = vreg(m, ops[i].region, ops[i].off);
 		*r = (*r & ~ops[i].mask) | (ops[i].val & ops[i].mask);
 	}
 }
@@ -596,6 +599,68 @@ static void gs101_test_bts(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, n.mif_level, 0U);
 }
 
+static void gs101_test_bts_decide(struct kunit *test)
+{
+	const u32 base = GS101_DISP_BOOT_KHZ;
+	const struct gs101_qos_req none = { }, high = { .disp_khz = 465000 };
+	const struct gs101_bts_need ui = { .disp_level = 267000 };
+	const struct gs101_bts_need low = { .disp_level = 310000 };
+	const struct gs101_bts_need up = { .disp_level = 465000 };
+	const struct gs101_bts_need mem = { .disp_level = 310000, .mif_level = 1716000 };
+	const struct gs101_bts_need never = { .disp_level = 0 };
+	struct gs101_qos_req r;
+	const char *why;
+	unsigned int m;
+
+	KUNIT_EXPECT_TRUE(test, gs101_bts_is_disp_level(base));
+	KUNIT_EXPECT_FALSE(test, gs101_bts_is_disp_level(0));
+	for (m = GS101_BTS_FIXED; m <= GS101_BTS_REQUEST; m++) {
+		/* the surface alone: always allowed, never a request */
+		KUNIT_EXPECT_EQ(test, gs101_bts_decide(m, base, &ui, false, &none, &r, &why), 0);
+		KUNIT_EXPECT_EQ(test, r.disp_khz | r.mif_khz, 0);
+		KUNIT_EXPECT_EQ(test, gs101_bts_decide(m, base, &low, true, &none, &r, &why), 0);
+		KUNIT_EXPECT_EQ(test, r.disp_khz | r.mif_khz, 0);
+		KUNIT_EXPECT_EQ(test, gs101_bts_decide(m, base, &never, true, &high, &r, &why),
+				-EINVAL);
+	}
+	KUNIT_EXPECT_EQ(test, gs101_bts_decide(1, base, &up, true, &none, &r, &why), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_bts_decide(1, base, &mem, true, &high, &r, &why), -EINVAL);
+	/* the same picture again after bts has been switched off */
+	KUNIT_EXPECT_EQ(test, gs101_bts_decide(0, base, &up, true, &high, &r, &why), 0);
+	KUNIT_EXPECT_EQ(test, r.disp_khz, 465000);
+
+	KUNIT_EXPECT_EQ(test, gs101_bts_decide(2, base, &up, true, &none, &r, &why), 0);
+	KUNIT_EXPECT_EQ(test, r.disp_khz, 465000);
+	KUNIT_EXPECT_EQ(test, r.mif_khz, 0);
+	KUNIT_EXPECT_EQ(test, gs101_bts_decide(2, base, &mem, true, &none, &r, &why), 0);
+	KUNIT_EXPECT_EQ(test, r.disp_khz, 0);
+	KUNIT_EXPECT_EQ(test, r.mif_khz, 1716000);
+
+	KUNIT_EXPECT_EQ(test, gs101_bts_decide(3, base, &ui, false, &none, &r, &why), 0);
+	KUNIT_EXPECT_EQ(test, r.disp_khz, 267000);
+	KUNIT_EXPECT_EQ(test, gs101_bts_decide(3, base, &up, true, &none, &r, &why), 0);
+	KUNIT_EXPECT_EQ(test, r.disp_khz, 465000);
+}
+
+static void gs101_test_fifo(struct kunit *test)
+{
+	struct gs101_vmodel *m = vmodel_new(test);
+	struct gs101_seq_op *ops = m->ops;
+
+	KUNIT_EXPECT_EQ(test, gs101_decon_fifo_seq(0, ops, GS101_DECON_FIFO_OPS), 0);
+	vmodel_run(test, m, ops, gs101_decon_init_seq(ops, GS101_SEQ_MAX_OPS));
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_DECON, DECON_SRAM_EN_OF_PRI_0), 0x1111U);
+	vmodel_run(test, m, ops, gs101_decon_fifo_seq(7, ops, GS101_DECON_FIFO_OPS));
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_DECON, DECON_SRAM_EN_OF_PRI_0), 0x11111111U);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_DECON, DECON_SRAM_EN_OF_PRI_1), 0x00011111U);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_DECON, DECON_OF_URGENT_EN), 1U);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_DECON, DECON_OF_RD_URGENT_0), 0x08000400U);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_DECON, DECON_OF_RD_URGENT_1), 0x10U);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_DECON, DECON_OF_WR_URGENT_0), 0U);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_DECON, DECON_OF_DTA_CONTROL), 1U);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_DECON, DECON_OF_DTA_THRESHOLD), 0x32000600U);
+}
+
 static struct kunit_case gs101_vg_cases[] = {
 	KUNIT_CASE(gs101_test_vg_format),
 	KUNIT_CASE(gs101_test_vg_check),
@@ -607,6 +672,8 @@ static struct kunit_case gs101_vg_cases[] = {
 	KUNIT_CASE(gs101_test_plan_limits),
 	KUNIT_CASE(gs101_test_win_test),
 	KUNIT_CASE(gs101_test_bts),
+	KUNIT_CASE(gs101_test_bts_decide),
+	KUNIT_CASE(gs101_test_fifo),
 	{ }
 };
 

@@ -53,6 +53,7 @@
 #include "gs101_hw.h"
 #include "gs101_plan.h"
 #include "gs101_plane.h"
+#include "gs101_qos.h"
 #include "gs101_regs.h"
 
 #define GS101_FRAME_TIMEOUT_MS	100
@@ -81,6 +82,10 @@ MODULE_PARM_DESC(flip_bei_start, "Flip-Ereignis beim Bildstart wie Android (5e.1
 static bool gs101_seamless = true;
 module_param_named(seamless, gs101_seamless, bool, 0644);
 MODULE_PARM_DESC(seamless, "Moduswechsel 60/90 Hz nahtlos wie Android (5e.1 Schritt 3); 0 = voller Modeset mit Aus/An (Notschalter; aus der Hibernation immer nahtlos)");
+
+static unsigned int gs101_decon_fifo;
+module_param_named(decon_fifo, gs101_decon_fifo, uint, 0644);
+MODULE_PARM_DESC(decon_fifo, "Ausgabepuffer des DECON wie Android statt wie der Bootloader, Summe aus 1 = alle 13 SRAMs, 2 = Urgent, 4 = DTA (Vorgabe 0); wirkt ab der nächsten Einrichtung (Display aus/an, Hibernation)");
 
 /* who sent the flip event (counters in debugfs) */
 enum gs101_flip_src {
@@ -125,6 +130,7 @@ struct gs101_crtc_state {
 	struct drm_crtc_state base;
 	struct gs101_plan plan;
 	struct gs101_bts_need need;
+	struct gs101_qos_req req;	/* what of it is requested */
 };
 
 struct gs101_decon {
@@ -431,6 +437,7 @@ static int gs101_decon_plan_show(struct seq_file *s, void *data)
 	seq_printf(s, "Bedarf         DISP %u kHz (Stufe %u), MIF %u kHz (Stufe %u), INT %u kHz\n",
 		   decon->need.disp_khz, decon->need.disp_level, decon->need.mif_khz,
 		   decon->need.mif_level, decon->need.int_khz);
+	gs101_qos_show(s);
 	return 0;
 }
 
@@ -861,8 +868,11 @@ static int gs101_decon_atomic_check(struct drm_crtc *crtc,
 	 * the DECON would read a possibly already freed buffer: rejected.
 	 */
 	if (cs->active) {
-		ret = gs101_planes_plan(cs, &to_gs101_crtc_state(cs)->plan,
-					&to_gs101_crtc_state(cs)->need, &why);
+		struct gs101_crtc_state *gs = to_gs101_crtc_state(cs);
+
+		ret = gs101_planes_plan(cs, &gs->plan, &gs->need, &why) ?:
+		      gs101_qos_check(&gs->need, gs->plan.channels & BIT(GS101_CH_VG),
+				      &to_gs101_crtc_state(old)->req, &gs->req, &why);
 		if (ret)
 			drm_dbg_kms(crtc->dev, "Commit abgelehnt: %s\n", why);
 	}
@@ -1029,6 +1039,20 @@ static void gs101_decon_power_off(struct gs101_decon *decon)
 	gs101_pd_off(&decon->pd);
 }
 
+/* Output FIFO as on Android instead of as the bootloader left it (phase 5f step 6) */
+static void gs101_decon_fifo_setup(struct gs101_decon *decon)
+{
+	struct gs101_seq_op ops[GS101_DECON_FIFO_OPS];
+	unsigned int set = READ_ONCE(gs101_decon_fifo);
+	int n;
+
+	if (!set)
+		return;
+	n = gs101_decon_fifo_seq(set, ops, ARRAY_SIZE(ops));
+	if (!WARN_ON_ONCE(n < 0))
+		gs101_seq_run(&decon->seq, ops, n, "DECON-FIFO", false);
+}
+
 static int gs101_decon_power_on(struct gs101_decon *decon)
 {
 	unsigned int i;
@@ -1079,6 +1103,8 @@ static void gs101_decon_einrichten(struct gs101_decon *decon,
 		/* the DSIMIF can survive the reset (5c): the next frame starts the CRC again */
 		if (READ_ONCE(decon->crc.running))
 			gs101_decon_crc_stop(decon);
+		if (!ret)
+			gs101_decon_fifo_setup(decon);
 		if (decon->inits == 1 || ret)
 			gs101_decon_log(decon, "eigene Init", ret);
 	}
@@ -1242,6 +1268,12 @@ struct device *gs101_decon_device(struct drm_crtc *crtc)
 	return to_decon(crtc)->dev;
 }
 
+/* Clock requests of a CRTC state for the commit tail (gs101_qos.c); none when off */
+struct gs101_qos_req gs101_decon_qos(struct drm_crtc_state *cs)
+{
+	return cs->active ? to_gs101_crtc_state(cs)->req : (struct gs101_qos_req){ };
+}
+
 struct gs101_hiber *gs101_decon_hiber(struct drm_crtc *crtc)
 {
 	return &to_decon(crtc)->hiber;
@@ -1376,6 +1408,7 @@ static struct drm_crtc_state *gs101_crtc_duplicate_state(struct drm_crtc *crtc)
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &s->base);
 	s->plan = to_gs101_crtc_state(crtc->state)->plan;
 	s->need = to_gs101_crtc_state(crtc->state)->need;
+	s->req = to_gs101_crtc_state(crtc->state)->req;
 	return &s->base;
 }
 

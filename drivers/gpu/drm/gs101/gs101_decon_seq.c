@@ -144,6 +144,33 @@ int gs101_decon_init_seq(struct gs101_seq_op *ops, size_t max)
 	return seq_end(&s);
 }
 
+/*
+ * Android's settings of the output FIFO where the bootloader and thus
+ * gs101_decon_init_seq() deviate: decon_reg_set_sram_enable()
+ * (cal_9845/decon_reg.c:175-203, SRAM 0-12 for DECON0) and
+ * decon_reg_set_urgent() (1811-1829) with the values of
+ * gs101-drm-dpu.dtsi:281-293. Run after the init sequence.
+ */
+int gs101_decon_fifo_seq(unsigned int set, struct gs101_seq_op *ops, size_t max)
+{
+	struct gs101_seq s = { .ops = ops, .max = max };
+
+	if (set & GS101_FIFO_SRAM) {
+		seq_w(&s, GS101_RG_DECON, DECON_SRAM_EN_OF_PRI_0, 0x11111111);
+		seq_w(&s, GS101_RG_DECON, DECON_SRAM_EN_OF_PRI_1, 0x00011111);
+	}
+	if (set & GS101_FIFO_URGENT) {
+		seq_w(&s, GS101_RG_DECON, DECON_OF_RD_URGENT_0, 0x0800 << 16 | 0x0400);
+		seq_w(&s, GS101_RG_DECON, DECON_OF_RD_URGENT_1, 0x10);
+		seq_w(&s, GS101_RG_DECON, DECON_OF_URGENT_EN, BIT(0));	/* read only */
+	}
+	if (set & GS101_FIFO_DTA) {
+		seq_w(&s, GS101_RG_DECON, DECON_OF_DTA_THRESHOLD, 0x3200 << 16 | 0x0600);
+		seq_w(&s, GS101_RG_DECON, DECON_OF_DTA_CONTROL, BIT(0));
+	}
+	return seq_end(&s);
+}
+
 /* decon_reg_set_interrupts(…, 1) without DQE: clear pending, IRQs on */
 int gs101_decon_irq_seq(struct gs101_seq_op *ops, size_t max)
 {

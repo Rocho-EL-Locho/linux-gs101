@@ -32,6 +32,7 @@
 
 #include "gs101_drm.h"
 #include "gs101_hiber.h"
+#include "gs101_qos.h"
 
 struct dentry *gs101_debugfs_root;
 
@@ -258,8 +259,10 @@ static void gs101_drm_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *drm = state->dev;
 	struct drm_crtc_state *old_cs, *new_cs;
+	struct gs101_qos_req req = { };
 	struct drm_crtc *crtc;
 	ktime_t t0, t1;
+	bool active = false, off = false;
 	int i;
 
 	t0 = ktime_get();
@@ -270,10 +273,22 @@ static void gs101_drm_commit_tail(struct drm_atomic_commit *state)
 	for_each_oldnew_crtc_in_state(state, crtc, old_cs, new_cs, i)
 		gs101_hiber_note(gs101_decon_hiber(crtc), old_cs->self_refresh_active,
 				 new_cs->self_refresh_active, new_cs->active, t0, t1);
+	/* Phase 5f: one CRTC; a copy, as the state is not ours any more after hw_done */
+	for_each_new_crtc_in_state(state, crtc, new_cs, i) {
+		req = gs101_decon_qos(new_cs);
+		active = new_cs->active;
+		off = !active;
+	}
+	if (active)
+		gs101_qos_raise(&req);
 	drm_atomic_helper_commit_planes(drm, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
 	drm_atomic_helper_fake_vblank(state);
 	drm_atomic_helper_commit_hw_done(state);
 	drm_atomic_helper_wait_for_flip_done(drm, state);
+	if (active)
+		gs101_qos_lower(&req);
+	else if (off)
+		gs101_qos_idle();
 	drm_atomic_helper_cleanup_planes(drm, state);
 }
 
@@ -453,6 +468,7 @@ static int gs101_drm_bind(struct device *dev)
 	ret = component_bind_all(dev, drm);
 	if (ret)
 		return ret;
+	gs101_qos_init();
 
 	drm_mode_config_reset(drm);
 
@@ -479,6 +495,7 @@ static int gs101_drm_bind(struct device *dev)
 	return 0;
 
 err_unbind:
+	gs101_qos_exit();
 	component_unbind_all(dev, drm);
 	return ret;
 }
@@ -490,6 +507,7 @@ static void gs101_drm_unbind(struct device *dev)
 	gs101_hiber_stop(gs101_decon_hiber(drm_crtc_from_index(drm, 0)));
 	drm_dev_unregister(drm);
 	drm_atomic_helper_shutdown(drm);
+	gs101_qos_exit();
 	component_unbind_all(dev, drm);
 	dev_set_drvdata(dev, NULL);
 }

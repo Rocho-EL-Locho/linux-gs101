@@ -8,6 +8,7 @@
  * Local for the Pixel 6, not for upstream.
  */
 #include <linux/array_size.h>
+#include <linux/errno.h>
 #include <linux/math.h>
 #include <linux/math64.h>
 #include <linux/minmax.h>
@@ -221,4 +222,46 @@ void gs101_bts_calc(const struct gs101_bts_layer *l, unsigned int n, unsigned in
 		if (need->mif_khz <= bts_mif_map[i].mif && need->int_khz <= bts_mif_map[i].intr)
 			break;
 	need->mif_level = i ? bts_mif_map[i].mif : 0;
+}
+
+bool gs101_bts_is_disp_level(u32 khz)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(bts_disp_khz); i++)
+		if (khz == bts_disp_khz[i])
+			return true;
+	return false;
+}
+
+/*
+ * What to request for a new state. @base_khz: DISP without a request. The
+ * surface alone (@video false) never asks for more than that and is never
+ * rejected. A state that asks for no more than the current one (@old) passes
+ * even if requests have been switched off meanwhile - the driver must be able
+ * to leave the hibernation with the picture it entered with.
+ */
+int gs101_bts_decide(unsigned int mode, u32 base_khz, const struct gs101_bts_need *need,
+		     bool video, const struct gs101_qos_req *old,
+		     struct gs101_qos_req *req, const char **why)
+{
+	*req = (struct gs101_qos_req){ };
+	*why = NULL;
+	if (video && !need->disp_level) {
+		*why = "more than the highest DISP clock";
+		return -EINVAL;
+	}
+	if (video) {
+		if (need->disp_level > base_khz)
+			req->disp_khz = need->disp_level;
+		req->mif_khz = need->mif_level;
+		if (mode < GS101_BTS_REQUEST &&
+		    (req->disp_khz > old->disp_khz || req->mif_khz > old->mif_khz)) {
+			*why = "clock too low without bts=2";
+			return -EINVAL;
+		}
+	}
+	if (mode >= GS101_BTS_LOWER && need->disp_level && need->disp_level < base_khz)
+		req->disp_khz = need->disp_level;
+	return 0;
 }

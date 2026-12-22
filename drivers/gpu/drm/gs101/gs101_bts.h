@@ -34,6 +34,24 @@ struct gs101_bts_need {
 	u32 mif_level;	/* memory level that also covers int_khz, 0 = the lowest is enough */
 };
 
+/* gs101_drm.bts */
+enum gs101_bts_mode {
+	GS101_BTS_FIXED,	/* 0 and 1: no request, the demand is only shown */
+	GS101_BTS_CALC,
+	GS101_BTS_REQUEST,	/* raise if a video needs more */
+	GS101_BTS_LOWER,	/* also below the level of the bootloader */
+};
+
+/* Clocks requested for a CRTC state; 0 = no request, level as without the driver */
+struct gs101_qos_req {
+	u32 disp_khz;
+	u32 mif_khz;
+};
+
+bool gs101_bts_is_disp_level(u32 khz);
+int gs101_bts_decide(unsigned int mode, u32 base_khz, const struct gs101_bts_need *need,
+		     bool video, const struct gs101_qos_req *old,
+		     struct gs101_qos_req *req, const char **why);
 void gs101_bts_calc(const struct gs101_bts_layer *l, unsigned int n, unsigned int hz,
 		    struct gs101_bts_need *need);
 

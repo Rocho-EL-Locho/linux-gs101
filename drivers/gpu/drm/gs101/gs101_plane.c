@@ -312,20 +312,6 @@ int gs101_planes_plan(struct drm_crtc_state *cs, struct gs101_plan *plan,
 	if (ret)
 		return ret;
 	gs101_bts_calc(l, n, gs101_mode_hz(drm_mode_vrefresh(&cs->mode)), need);
-	if (!(plan->channels & BIT(GS101_CH_VG)))
-		return 0;	/* the surface alone runs as before, without any request */
-	/*
-	 * Nobody requests clocks for the display yet: DISP stays at the level of
-	 * the bootloader, and the memory is only sure to run at its lowest level.
-	 */
-	if (!need->disp_level || need->disp_level > GS101_DISP_BOOT_KHZ) {
-		*why = "DISP clock too low";
-		return -EINVAL;
-	}
-	if (need->mif_level) {
-		*why = "memory clock too low";
-		return -EINVAL;
-	}
 	return 0;
 }
 

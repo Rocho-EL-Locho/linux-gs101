@@ -273,3 +273,39 @@ int gs101_vg_idle_seq(struct gs101_seq_op *ops, size_t max)
 	seq_rmw(&s, GS101_RG_DPP, DPP_COM_IRQ_MASK, DPP_ALL_IRQ, DPP_ALL_IRQ);
 	return seq_end(&s);
 }
+
+/*
+ * idma_reg_set_test_pattern() (dpp_reg.c:169-189) with pattern 0 of the CAL:
+ * four words 0xffffffff, common to L0 and L1 and therefore in the block of L0
+ * (@GS101_RG_DMA is L0 here). The switch RDMA_IN_REQ_DEST of L1 is not included.
+ */
+int gs101_vg_pattern_seq(struct gs101_seq_op *ops, size_t max)
+{
+	struct gs101_seq s = { .ops = ops, .max = max };
+
+	seq_w(&s, GS101_RG_DMA, GLB_TEST_PATTERN0_0, 0xffffffff);
+	seq_w(&s, GS101_RG_DMA, GLB_TEST_PATTERN0_1, 0xffffffff);
+	seq_w(&s, GS101_RG_DMA, GLB_TEST_PATTERN0_2, 0xffffffff);
+	seq_w(&s, GS101_RG_DMA, GLB_TEST_PATTERN0_3, 0xffffffff);
+	return seq_end(&s);
+}
+
+/*
+ * SysMMU page fault: which plane of the frame the channel is reading does
+ * @addr belong to? Arguments are the (shadow) registers BASEADDR_Y8/_C8,
+ * SRC_SIZE and IN_CTRL_0. NULL = outside of both.
+ */
+const char *gs101_vg_fault_plane(u64 addr, u32 base_y, u32 base_c, u32 src_size,
+				 u32 in_ctrl)
+{
+	u32 fmt = (in_ctrl & IDMA_IMG_FORMAT_MASK) / IDMA_IMG_FORMAT(1);
+	u64 len = (u64)(src_size & 0xffff) * (src_size >> 16);
+
+	if (fmt == IDMA_IMG_FORMAT_YUV420_P010)
+		len *= 2;
+	if (base_y && addr >= base_y && addr - base_y < len)
+		return "Luma";
+	if (base_c && addr >= base_c && addr - base_c < len / 2)
+		return "Chroma";
+	return NULL;
+}

@@ -328,13 +328,39 @@
 #define RDMA_MST_SECURITY		0x0200
 #define RDMA_SLV_SECURITY		0x0204
 #define RDMA_CONFIG_ERR_STATUS		0x0740
+/* RDMA_IRQ status; masks 15 bits lower, enable in bit 0 */
+#define  IDMA_IRQ_AXI_ADDR_ERR		BIT(26)
+#define  IDMA_IRQ_LB_CONFLICT		BIT(25)
+#define  IDMA_IRQ_MO_CONFLICT		BIT(24)
+#define  IDMA_IRQ_FBC_ERR		BIT(23)
+#define  IDMA_IRQ_RECOVERY		BIT(22)
+#define  IDMA_IRQ_CONFIG_ERR		BIT(21)
+#define  IDMA_IRQ_READ_SLAVE_ERR	BIT(19)
+#define  IDMA_IRQ_DEADLOCK		BIT(17)
+#define  IDMA_IRQ_FRAME_DONE		BIT(16)
+/* what must never happen; recovery (22) alone is only counted, as on Android */
+#define  IDMA_IRQ_ERRORS		(IDMA_IRQ_AXI_ADDR_ERR | IDMA_IRQ_LB_CONFLICT | \
+					 IDMA_IRQ_MO_CONFLICT | IDMA_IRQ_FBC_ERR | \
+					 IDMA_IRQ_CONFIG_ERR | IDMA_IRQ_READ_SLAVE_ERR | \
+					 IDMA_IRQ_DEADLOCK)
 #define  IDMA_IRQ_ENABLE		BIT(0)
+#define RDMA_IN_REQ_DEST		0x0308
+#define  IDMA_REQ_DEST_SEL_MASK		GENMASK(1, 0)	/* 0 = memory, 3 = test pattern */
+#define GLB_TEST_PATTERN0_3		0x0F20	/* only in the block of L0/L2/L4 */
+#define GLB_TEST_PATTERN0_2		0x0F24
+#define GLB_TEST_PATTERN0_1		0x0F28
+#define GLB_TEST_PATTERN0_0		0x0F2C
 #define  IDMA_IMG_FORMAT_NV21		24
 #define  IDMA_IMG_FORMAT_NV12		25
 #define  IDMA_IMG_FORMAT_YUV420_P010	29
 #define  IDMA_ROT(v)			((v) << 4)
 
 /* DPP: common */
+#define DPP_COM_SHD_OFFSET		0x0100
+#define DPP_SCL_SHD_OFFSET		0x0400
+#define DPP_COM_CFG_ERROR_STATUS	0x001C
+#define  DPP_IRQ_CFG_ERR		BIT(1)
+#define  DPP_IRQ_FRAME_DONE		BIT(0)
 #define DPP_COM_TZPC			0x0034
 #define  DPP_BPC_MODE_10BPC		BIT(6)
 #define  DPP_IMG_FORMAT_YUV420_8P	2

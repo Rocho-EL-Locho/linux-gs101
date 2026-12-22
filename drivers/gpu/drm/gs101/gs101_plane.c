@@ -2,12 +2,14 @@
 /*
  * DRM planes of the gs101 (gs101_plane.h). Without gs101_drm.video_ebene
  * there is only the primary plane, exactly as before phase 5f: RGB, full
- * screen, no additional properties. With it there are two equal planes; the
- * compositor may put the surface on either of them.
+ * screen, no additional properties. With it there are two equal planes that
+ * both take the surface (RGB, channel L0) or a video (YUV, channel L1); the
+ * compositor may choose freely, but only one of each kind at a time.
  *
  * Local for the Pixel 6, not for upstream.
  */
 #include <linux/module.h>
+#include <linux/samsung-iommu.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -17,6 +19,7 @@
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_print.h>
@@ -39,9 +42,13 @@ struct gs101_dpp *gs101_plane_dpp(struct drm_plane *plane)
 	return to_gs101_plane(plane)->dpp;
 }
 
+/* without video_ebene only the first two */
+#define GS101_RGB_FORMATS	2
 static const u32 gs101_plane_formats[] = {
 	DRM_FORMAT_XRGB8888,
 	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_NV12,
+	DRM_FORMAT_NV21,
 };
 
 /* Channel L0: RGB, full screen, 1:1 */
@@ -79,22 +86,111 @@ static int gs101_plane_check_rgb(struct drm_plane_state *ps, const struct drm_cr
 	return ret;
 }
 
+/*
+ * Video frame as the channel reads it. The base addresses are those of the
+ * buffer, cropping goes through RDMA_SRC_OFFSET as on Android;
+ * drm_fb_dma_get_gem_addr() would already add src_x/src_y.
+ */
+int gs101_plane_vg_frame(const struct drm_plane_state *ps, struct gs101_vg_frame *f,
+			 const char **why)
+{
+	struct drm_framebuffer *fb = ps->fb;
+	struct drm_gem_dma_object *y = drm_fb_dma_get_gem_obj(fb, 0);
+	struct drm_gem_dma_object *c = drm_fb_dma_get_gem_obj(fb, 1);
+
+	memset(f, 0, sizeof(*f));
+	*why = "video buffer";
+	if (!y || !c)
+		return -EINVAL;
+	*why = "fractional source";
+	if ((ps->src.x1 | ps->src.y1 | drm_rect_width(&ps->src) |
+	     drm_rect_height(&ps->src)) & 0xffff)
+		return -EINVAL;
+	*f = (struct gs101_vg_frame) {
+		.fmt = gs101_vg_format(fb->format->format),
+		.addr_y = y->dma_addr + fb->offsets[0],
+		.addr_c = c->dma_addr + fb->offsets[1],
+		.pitch_y = fb->pitches[0],
+		.pitch_c = fb->pitches[1],
+		.buf_h = fb->height,
+		.src_x = ps->src.x1 >> 16,
+		.src_y = ps->src.y1 >> 16,
+		.src_w = drm_rect_width(&ps->src) >> 16,
+		.src_h = drm_rect_height(&ps->src) >> 16,
+		.dst_x = ps->dst.x1,
+		.dst_y = ps->dst.y1,
+		.dst_w = drm_rect_width(&ps->dst),
+		.dst_h = drm_rect_height(&ps->dst),
+		.csc = gs101_vg_csc(ps->color_encoding, ps->color_range),
+		.rot = gs101_vg_rot(ps->rotation),
+	};
+	*why = NULL;
+	return 0;
+}
+
+/* Channel L1: YUV anywhere on the screen */
+static int gs101_plane_check_yuv(const struct drm_plane_state *ps,
+				 const struct drm_plane_state *old,
+				 const struct drm_crtc_state *cs, const char **why)
+{
+	struct drm_device *drm = ps->plane->dev;
+	struct gs101_vg_frame f;
+	int ret;
+
+	/*
+	 * The switches apply to new pictures. The same picture again must pass,
+	 * otherwise the driver could not leave the hibernation with it.
+	 */
+	if (ps->fb != old->fb) {
+		*why = "video_ebene=0";
+		if (!READ_ONCE(gs101_video_ebene))
+			return -EINVAL;
+		*why = "channel L1 not usable";
+		if (!gs101_dpp_vg_usable(to_gs101_plane(ps->plane)->dpp))
+			return -EINVAL;
+	}
+	/*
+	 * Only with translation: a wrong size or address then ends in a page
+	 * fault of the SysMMU and not in foreign memory.
+	 */
+	*why = "SysMMU does not translate";
+	if (samsung_iommu_client_mode(drm_dev_dma_dev(drm)) != SAMSUNG_IOMMU_UEBERSETZUNG)
+		return -EINVAL;
+	ret = gs101_plane_vg_frame(ps, &f, why);
+	if (ret)
+		return ret;
+	return gs101_vg_check(&f, cs->mode.hdisplay, cs->mode.vdisplay, why);
+}
+
 static int gs101_plane_atomic_check(struct drm_plane *plane,
 				    struct drm_atomic_commit *state)
 {
 	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	const struct drm_plane_state *old = drm_atomic_get_old_plane_state(state, plane);
 	struct drm_crtc_state *cs;
+	const char *why;
+	bool yuv;
 	int ret;
 
 	if (!ps->crtc)
 		return 0;
+	yuv = ps->fb && ps->fb->format->is_yuv;
 	cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
 	ret = drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
 						  DRM_PLANE_NO_SCALING,
-						  false, false);
+						  yuv, false);
 	if (ret || !ps->visible)
 		return ret;
 
+	if (yuv) {
+		ret = gs101_plane_check_yuv(ps, old, cs, &why);
+		if (ret)
+			drm_dbg_kms(plane->dev,
+				    "Ebene %u abgelehnt: %s (%p4cc %ux%u, Pitch %u/%u)\n",
+				    plane->index, why, &ps->fb->format->format, ps->fb->width,
+				    ps->fb->height, ps->fb->pitches[0], ps->fb->pitches[1]);
+		return ret;
+	}
 	if (plane->type != DRM_PLANE_TYPE_PRIMARY && !READ_ONCE(gs101_video_ebene)) {
 		drm_dbg_kms(plane->dev, "Ebene abgelehnt: video_ebene=0\n");
 		return -EINVAL;
@@ -138,18 +234,22 @@ static const struct drm_plane_funcs gs101_plane_funcs = {
 };
 
 /*
- * Window plan of the new CRTC state, from all planes on the CRTC (also those
- * that are not part of this commit). Called from the CRTC check, after the
- * plane checks have set "visible".
+ * Window plan and clock demand of the new CRTC state, from all planes on the
+ * CRTC (also those that are not part of this commit). Called from the CRTC
+ * check, after the plane checks have set "visible".
  */
 int gs101_planes_plan(struct drm_crtc_state *cs, struct gs101_plan *plan,
-		      const char **why)
+		      struct gs101_bts_need *need, const char **why)
 {
 	struct gs101_plan_plane p[GS101_PLANES] = { };
+	struct gs101_bts_layer l[GS101_PLANES];
 	const struct drm_plane_state *ps;
 	struct drm_plane *plane;
+	unsigned int n = 0;
+	int ret;
 
 	drm_atomic_crtc_state_for_each_plane_state(plane, ps, cs) {
+		const struct gs101_vg_fmt *fmt;
 		unsigned int i = drm_plane_index(plane);
 
 		if (WARN_ON_ONCE(i >= GS101_PLANES) || !ps->visible || !ps->fb)
@@ -166,8 +266,37 @@ int gs101_planes_plan(struct drm_crtc_state *cs, struct gs101_plan *plan,
 			.w = drm_rect_width(&ps->dst),
 			.h = drm_rect_height(&ps->dst),
 		};
+		fmt = gs101_vg_format(ps->fb->format->format);
+		l[n++] = (struct gs101_bts_layer) {
+			.ch = fmt ? GS101_CH_VG : GS101_CH_UI,
+			.bpp = fmt ? fmt->bpp : 32,
+			.rot = gs101_vg_rot(ps->rotation) & GS101_VG_ROT,
+			.src_w = drm_rect_width(&ps->src) >> 16,
+			.src_h = drm_rect_height(&ps->src) >> 16,
+			.dst_y = ps->dst.y1,
+			.dst_w = drm_rect_width(&ps->dst),
+			.dst_h = drm_rect_height(&ps->dst),
+		};
 	}
-	return gs101_plan_make(p, cs->mode.hdisplay, cs->mode.vdisplay, plan, why);
+	ret = gs101_plan_make(p, cs->mode.hdisplay, cs->mode.vdisplay, plan, why);
+	if (ret)
+		return ret;
+	gs101_bts_calc(l, n, gs101_mode_hz(drm_mode_vrefresh(&cs->mode)), need);
+	if (!(plan->channels & BIT(GS101_CH_VG)))
+		return 0;	/* the surface alone runs as before, without any request */
+	/*
+	 * Nobody requests clocks for the display yet: DISP stays at the level of
+	 * the bootloader, and the memory is only sure to run at its lowest level.
+	 */
+	if (!need->disp_level || need->disp_level > GS101_DISP_BOOT_KHZ) {
+		*why = "DISP clock too low";
+		return -EINVAL;
+	}
+	if (need->mif_level) {
+		*why = "memory clock too low";
+		return -EINVAL;
+	}
+	return 0;
 }
 
 /* Primary plane first: its index is 0 */
@@ -175,6 +304,8 @@ int gs101_planes_init(struct drm_device *drm, struct gs101_plane *planes,
 		      struct gs101_dpp *dpp)
 {
 	unsigned int i, n = READ_ONCE(gs101_video_ebene) ? GS101_PLANES : 1;
+	unsigned int formats = n > 1 && gs101_dpp_vg_usable(dpp) ?
+			       ARRAY_SIZE(gs101_plane_formats) : GS101_RGB_FORMATS;
 	int ret;
 
 	for (i = 0; i < n; i++) {
@@ -182,8 +313,7 @@ int gs101_planes_init(struct drm_device *drm, struct gs101_plane *planes,
 
 		planes[i].dpp = dpp;
 		ret = drm_universal_plane_init(drm, plane, 0, &gs101_plane_funcs,
-					       gs101_plane_formats,
-					       ARRAY_SIZE(gs101_plane_formats), NULL,
+					       gs101_plane_formats, formats, NULL,
 					       i ? DRM_PLANE_TYPE_OVERLAY :
 						   DRM_PLANE_TYPE_PRIMARY, NULL);
 		if (ret)
@@ -201,6 +331,7 @@ int gs101_planes_init(struct drm_device *drm, struct gs101_plane *planes,
 			return ret;
 	}
 	if (n > 1)
-		drm_info(drm, "Video-Ebene angeboten (video_ebene=1)\n");
+		drm_info(drm, "Video-Ebene angeboten (video_ebene=1, %s)\n",
+			 formats > GS101_RGB_FORMATS ? "RGB und NV12/NV21" : "nur RGB, L1 fehlt");
 	return 0;
 }

@@ -6,13 +6,16 @@
  * At boot everything else stays as the bootloader set it up;
  * from the first display off on the driver resets IDMA and DPP and
  * sets them up itself at the next commit (phase 5c, sequences in
- * gs101_decon_seq.c). L1 is the video channel (phase 5f), so far only read.
+ * gs101_decon_seq.c). L1 is the video channel (phase 5f, sequences in
+ * gs101_vg.c): unlike L0 it comes and goes while the DECON is running, and its
+ * IRQs are on, so that errors of the DMA show up.
  *
  * Local for the Pixel 6, not for upstream.
  */
 #include <linux/clk.h>
 #include <linux/component.h>
 #include <linux/debugfs.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -37,12 +40,28 @@ enum gs101_dpp_state {
 	GS101_DPP_ADOPTED,	/* bootloader state adopted (boot) */
 	GS101_DPP_ON,		/* nach Reset selbst eingerichtet */
 	GS101_DPP_OFF,		/* reset: BASEADDR 0, do not let it read */
+	GS101_DPP_IDLE,		/* L1: set up, but in no window and IRQs off */
 };
 
 static const char * const gs101_dpp_state_name[] = {
 	[GS101_DPP_ADOPTED] = "übernommen",
 	[GS101_DPP_ON] = "an",
 	[GS101_DPP_OFF] = "aus",
+	[GS101_DPP_IDLE] = "ruht",
+};
+
+/* More errors than this since the last reset: no more videos over L1 until then */
+#define GS101_VG_MAX_ERRORS	8
+
+/* IRQs of L1; written in the IRQ handlers only */
+struct gs101_dpp_irqs {
+	unsigned int dma_frames;	/* frame done, once per frame */
+	unsigned int dpp_frames;
+	unsigned int recoveries;
+	unsigned int errors;
+	unsigned int errors_since_reset;	/* cleared with the IRQs off */
+	u32 last_error;			/* RDMA_IRQ or DPP_COM_IRQ_STATUS << 28 */
+	u32 last_cfg;			/* CONFIG_ERR_STATUS or CFG_ERROR_STATUS */
 };
 
 /* One channel (L0, L1) with its own reset state */
@@ -60,6 +79,18 @@ struct gs101_dpp_ch {
 	unsigned int stops;
 	struct gs101_seq_buf init_seq;
 	struct gs101_seq_buf stop_seq;
+	/* L1 only */
+	struct gs101_seq_buf idle_seq;
+	unsigned int idles;
+	int irq_dma;
+	int irq_dpp;
+	bool irqs_on;			/* commit path */
+	bool pattern_on;		/* reads the test pattern instead of the memory */
+	bool coefs_valid;		/* scaler coefficients written since the reset */
+	u8 h_set;
+	u8 v_set;
+	unsigned int coef_writes;
+	struct gs101_dpp_irqs irqs;
 };
 
 struct gs101_dpp {
@@ -70,6 +101,8 @@ struct gs101_dpp {
 	struct device_link *decon_link;	/* 5e.3 Schritt 3: DPP → DECON (Runtime-PM) */
 	struct gs101_plane planes[GS101_PLANES];
 	u32 format_override;	/* debugfs; > 0x3f = aus (Formattest, Aufgabe 5) */
+	u32 vg_format_override;	/* the same for L1 */
+	bool vg_pattern;	/* debugfs: test pattern on L1 */
 	bool sleep_forced;		/* Systemschlaf: Gates per force_suspend aus (Durchsicht) */
 };
 
@@ -77,11 +110,20 @@ bool gs101_dpp_ready(struct gs101_dpp *dpp, unsigned int channels)
 {
 	unsigned int i;
 
-	for (i = 0; i < GS101_CHANNELS; i++)
-		if ((channels & BIT(i)) &&
-		    READ_ONCE(dpp->ch[i].state) == GS101_DPP_OFF)
+	for (i = 0; i < GS101_CHANNELS; i++) {
+		enum gs101_dpp_state st = READ_ONCE(dpp->ch[i].state);
+
+		if ((channels & BIT(i)) && (st == GS101_DPP_OFF || st == GS101_DPP_IDLE))
 			return false;
+	}
 	return true;
+}
+
+bool gs101_dpp_vg_usable(struct gs101_dpp *dpp)
+{
+	const struct gs101_dpp_ch *ch = &dpp->ch[GS101_CH_VG];
+
+	return ch->dma && READ_ONCE(ch->irqs.errors_since_reset) <= GS101_VG_MAX_ERRORS;
 }
 
 static int gs101_dpp_show(struct seq_file *s, void *data)
@@ -175,6 +217,17 @@ static int gs101_dpp1_show(struct seq_file *s, void *data)
 	};
 	unsigned int i;
 
+	seq_printf(s, "Zustand            %s\n", gs101_dpp_state_name[READ_ONCE(l1->state)]);
+	seq_printf(s, "Inits/Ruhe/Stopps  %u/%u/%u\n", l1->inits, l1->idles, l1->stops);
+	seq_printf(s, "Bildenden DMA/DPP  %u/%u\n", READ_ONCE(l1->irqs.dma_frames),
+		   READ_ONCE(l1->irqs.dpp_frames));
+	seq_printf(s, "Fehler             %u (seit Reset %u%s; zuletzt 0x%08x, Ursache 0x%08x)\n",
+		   READ_ONCE(l1->irqs.errors), READ_ONCE(l1->irqs.errors_since_reset),
+		   gs101_dpp_vg_usable(dpp) ? "" : ", gesperrt",
+		   READ_ONCE(l1->irqs.last_error), READ_ONCE(l1->irqs.last_cfg));
+	seq_printf(s, "Recovery           %u\n", READ_ONCE(l1->irqs.recoveries));
+	seq_printf(s, "Skalierer          Satz %u/%u%s, %u× geschrieben\n", l1->h_set, l1->v_set,
+		   l1->coefs_valid ? "" : " (ungültig)", l1->coef_writes);
 	if (!gs101_pd_active(&dpp->pd)) {
 		seq_puts(s, "# Domäne aus: Register nicht gelesen\n");
 		return 0;
@@ -206,6 +259,108 @@ static int gs101_dpp1_hdr_show(struct seq_file *s, void *data)
 	return 0;
 }
 
+/* dma_dump_regs() and dpp_dump_regs() of the CAL for L1, with the shadow registers */
+static const struct gs101_reg_range gs101_dpp1_dma_ranges[] = {
+	{ 0x000, 0x144 }, { 0x200, 0x208 }, { 0x300, 0x324 }, { 0x730, 0x734 },
+	{ 0x740, 0x744 },
+	{ DMA_SHD_OFFSET, DMA_SHD_OFFSET + 0x144 },
+};
+
+static const struct gs101_reg_range gs101_dpp1_dpp_ranges[] = {
+	{ 0x000, 0x064 }, { DPP_COM_SHD_OFFSET, DPP_COM_SHD_OFFSET + 0x064 },
+	{ 0x200, 0x20C }, { DPP_SCL_SHD_OFFSET + 0x200, DPP_SCL_SHD_OFFSET + 0x20C },
+};
+
+static int gs101_dpp1_regs_show(struct seq_file *s, void *data)
+{
+	struct gs101_dpp *dpp = dev_get_drvdata(s->private);
+	struct gs101_dpp_ch *ch = &dpp->ch[GS101_CH_VG];
+
+	if (!gs101_pd_active(&dpp->pd)) {
+		seq_puts(s, "# Domäne aus: nicht gelesen\n");
+		return 0;
+	}
+	gs101_dump_ranges(s, "DPU_DMA_L1", ch->dma, ch->dma_phys,
+			  gs101_dpp1_dma_ranges, ARRAY_SIZE(gs101_dpp1_dma_ranges));
+	gs101_dump_ranges(s, "DPP_L1", ch->dpp, ch->dpp_phys,
+			  gs101_dpp1_dpp_ranges, ARRAY_SIZE(gs101_dpp1_dpp_ranges));
+	gs101_pd_idle(&dpp->pd);
+	return 0;
+}
+
+/*
+ * IRQs of L1 after Android's dma_irq_handler()/dpp_irq_handler()
+ * (exynos_drm_dpp.c:1108-1195). They are only enabled between init and
+ * idle/stop, and there the channel holds the domain.
+ */
+static void gs101_dpp_vg_error(struct gs101_dpp *dpp, u32 status, u32 cfg)
+{
+	struct gs101_dpp_irqs *irqs = &dpp->ch[GS101_CH_VG].irqs;
+
+	WRITE_ONCE(irqs->errors, irqs->errors + 1);
+	WRITE_ONCE(irqs->errors_since_reset, irqs->errors_since_reset + 1);
+	WRITE_ONCE(irqs->last_error, status);
+	WRITE_ONCE(irqs->last_cfg, cfg);
+	dev_warn_ratelimited(dpp->dev, "L1 Fehler 0x%08x (Ursache 0x%08x)%s\n", status, cfg,
+			     gs101_dpp_vg_usable(dpp) ? "" :
+			     ", keine Videos mehr bis zum nächsten Reset");
+}
+
+static irqreturn_t gs101_dpp_vg_dma_irq(int irq, void *data)
+{
+	struct gs101_dpp *dpp = data;
+	struct gs101_dpp_ch *ch = &dpp->ch[GS101_CH_VG];
+	u32 v = readl(ch->dma + RDMA_IRQ), cfg = 0;
+
+	if (!(v & IDMA_ALL_IRQ_CLEAR))
+		return IRQ_NONE;
+	/* cleared along with the pending bit, so read it first (dpp_reg.c:987-1000) */
+	if (v & IDMA_IRQ_CONFIG_ERR)
+		cfg = readl(ch->dma + RDMA_CONFIG_ERR_STATUS);
+	writel(v, ch->dma + RDMA_IRQ);
+
+	if (v & IDMA_IRQ_FRAME_DONE)
+		WRITE_ONCE(ch->irqs.dma_frames, ch->irqs.dma_frames + 1);
+	if (v & IDMA_IRQ_RECOVERY)
+		WRITE_ONCE(ch->irqs.recoveries, ch->irqs.recoveries + 1);
+	if (v & IDMA_IRQ_ERRORS)
+		gs101_dpp_vg_error(dpp, v, cfg);
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t gs101_dpp_vg_dpp_irq(int irq, void *data)
+{
+	struct gs101_dpp *dpp = data;
+	struct gs101_dpp_ch *ch = &dpp->ch[GS101_CH_VG];
+	u32 v = readl(ch->dpp + DPP_COM_IRQ_STATUS) & DPP_ALL_IRQ, cfg = 0;
+
+	if (!v)
+		return IRQ_NONE;
+	if (v & DPP_IRQ_CFG_ERR)
+		cfg = readl(ch->dpp + DPP_COM_CFG_ERROR_STATUS);
+	writel(v, ch->dpp + DPP_COM_IRQ_STATUS);
+
+	if (v & DPP_IRQ_FRAME_DONE)
+		WRITE_ONCE(ch->irqs.dpp_frames, ch->irqs.dpp_frames + 1);
+	if (v & DPP_IRQ_CFG_ERR)
+		gs101_dpp_vg_error(dpp, v << 28, cfg);
+	return IRQ_HANDLED;
+}
+
+static void gs101_dpp_ch_irqs(struct gs101_dpp_ch *ch, bool on)
+{
+	if (!ch->irq_dma || ch->irqs_on == on)
+		return;
+	ch->irqs_on = on;
+	if (on) {
+		enable_irq(ch->irq_dma);
+		enable_irq(ch->irq_dpp);
+	} else {
+		disable_irq(ch->irq_dma);
+		disable_irq(ch->irq_dpp);
+	}
+}
+
 /* Channel L0: RGB full screen (checked in gs101_plane_check_rgb) */
 static int gs101_dpp_rgb_seq(struct gs101_dpp *dpp, struct drm_plane_state *ps,
 			     struct gs101_seq_op *ops, size_t max)
@@ -233,34 +388,143 @@ static int gs101_dpp_rgb_seq(struct gs101_dpp *dpp, struct drm_plane_state *ps,
 	return gs101_dpp_commit_seq(&f, ops, max);
 }
 
+/* Channel L1: YUV (checked in gs101_plane_check_yuv) */
+static int gs101_dpp_vg_seq(struct gs101_dpp *dpp, const struct drm_plane_state *ps,
+			    struct gs101_seq_op *ops, size_t max, u8 *h_set, u8 *v_set)
+{
+	struct gs101_vg_fmt fmt;
+	struct gs101_vg_frame f;
+	const char *why;
+	int ret;
+
+	ret = gs101_plane_vg_frame(ps, &f, &why);
+	if (ret)
+		return ret;
+	/* format test: is the code of NV12 and NV21 the right way round? */
+	if (f.fmt && dpp->vg_format_override <= 0x3f) {
+		fmt = *f.fmt;
+		fmt.dma_fmt = dpp->vg_format_override;
+		f.fmt = &fmt;
+	}
+	*h_set = gs101_vg_coef_set(gs101_vg_h_ratio(&f));
+	*v_set = gs101_vg_coef_set(gs101_vg_v_ratio(&f));
+	return gs101_vg_commit_seq(&f, ops, max);
+}
+
+/*
+ * Filter of the scaler, shadow registers. Android writes them when the ratio
+ * register changes (dpp_reg.c:603-622). That is not enough here: after a reset
+ * the ratio may match by chance while the coefficients are gone.
+ */
+static void gs101_dpp_vg_coefs(struct gs101_dpp_ch *ch, u8 h_set, u8 v_set)
+{
+	unsigned int i;
+	u32 val;
+	u16 off;
+
+	if (ch->coefs_valid && ch->h_set == h_set && ch->v_set == v_set)
+		return;
+	for (i = 0; i < GS101_VG_COEFS; i++) {
+		gs101_vg_coef(i, h_set, v_set, &off, &val);
+		writel(val, ch->dpp + off);
+	}
+	ch->h_set = h_set;
+	ch->v_set = v_set;
+	ch->coefs_valid = true;
+	ch->coef_writes++;
+}
+
+/*
+ * dpp_reg_init() (dpp_reg.c:804-812): "sometimes the hardware state of DPU_DMA
+ * is not cleaned up normally" by the bootloader - a pending deadlock is reset
+ * away first. The channel is in no window here, so nothing is reading.
+ */
+static void gs101_dpp_vg_first(struct gs101_dpp *dpp, struct gs101_dpp_ch *ch)
+{
+	if (!(readl(ch->dma + RDMA_IRQ) & IDMA_IRQ_DEADLOCK))
+		return;
+	dev_info(dpp->dev, "L1 mit gemeldetem Deadlock übernommen, Reset\n");
+	gs101_seq_run(&ch->seq, ch->stop_seq.ops, ch->stop_seq.n, "DPP-Reset L1", true);
+}
+
+/* Test pattern instead of memory (debugfs "dpp1_muster"), untouched while never used */
+static void gs101_dpp_vg_set_pattern(struct gs101_dpp *dpp, struct gs101_dpp_ch *ch)
+{
+	struct gs101_seq_op ops[GS101_VG_PATTERN_OPS];
+	bool on = READ_ONCE(dpp->vg_pattern);
+	u32 v;
+	int n;
+
+	if (on == ch->pattern_on)
+		return;
+	if (on) {
+		n = gs101_vg_pattern_seq(ops, ARRAY_SIZE(ops));
+		if (WARN_ON_ONCE(n < 0) ||
+		    gs101_seq_run(&dpp->ch[GS101_CH_UI].seq, ops, n, "DPP-Muster", false))
+			return;
+	}
+	v = readl(ch->dma + RDMA_IN_REQ_DEST) & ~IDMA_REQ_DEST_SEL_MASK;
+	writel(v | (on ? IDMA_REQ_DEST_SEL_MASK : 0), ch->dma + RDMA_IN_REQ_DEST);
+	ch->pattern_on = on;
+}
+
 /* Set up the channel that fits the format of @ps (visible, checked) */
 void gs101_dpp_update(struct gs101_dpp *dpp, struct drm_plane_state *ps)
 {
-	struct gs101_dpp_ch *ch = &dpp->ch[GS101_CH_UI];
-	struct gs101_seq_op ops[GS101_DPP_COMMIT_OPS];
+	struct gs101_seq_op ops[MAX(GS101_DPP_COMMIT_OPS, GS101_VG_COMMIT_OPS)];
+	bool vg = ps->fb->format->is_yuv, start;
+	struct gs101_dpp_ch *ch = &dpp->ch[vg ? GS101_CH_VG : GS101_CH_UI];
+	u8 h_set, v_set;
 	int n;
 
-	n = gs101_dpp_rgb_seq(dpp, ps, ops, ARRAY_SIZE(ops));
+	n = vg ? gs101_dpp_vg_seq(dpp, ps, ops, ARRAY_SIZE(ops), &h_set, &v_set) :
+		 gs101_dpp_rgb_seq(dpp, ps, ops, ARRAY_SIZE(ops));
 	if (WARN_ON_ONCE(n < 0))
 		return;
+	start = ch->state == GS101_DPP_OFF || ch->state == GS101_DPP_IDLE;
 
 	/*
 	 * After a reset, dpp_reg_init first (spec 5c 4.4). "on" only once
 	 * the frame address is set too: otherwise the DECON would start with
 	 * BASEADDR 0 (review 5c).
 	 */
-	if (ch->state == GS101_DPP_OFF) {
+	if (start) {
 		/* Phase 5d.2: reference and clocks before the first register access */
 		if (gs101_pd_on(&dpp->pd))
 			return;
+		if (vg && ch->state == GS101_DPP_OFF)
+			gs101_dpp_vg_first(dpp, ch);
 		if (gs101_seq_run(&ch->seq, ch->init_seq.ops, ch->init_seq.n,
 				  "DPP-Init", false))
 			return;
 		ch->inits++;
 	}
-	if (!gs101_seq_run(&ch->seq, ops, n, "DPP-Commit", false) &&
-	    ch->state == GS101_DPP_OFF)
-		WRITE_ONCE(ch->state, GS101_DPP_ON);
+	if (vg) {
+		gs101_dpp_vg_set_pattern(dpp, ch);
+		gs101_dpp_vg_coefs(ch, h_set, v_set);
+	}
+	if (gs101_seq_run(&ch->seq, ops, n, "DPP-Commit", false) || !start)
+		return;
+	WRITE_ONCE(ch->state, GS101_DPP_ON);
+	gs101_dpp_ch_irqs(ch, true);
+}
+
+/*
+ * The video has left the window plan while the DECON keeps running, as in
+ * Android's _dpp_disable(): only quiet the IRQs, no reset - the frame still
+ * being sent may be reading (dpp_reg_deinit(reset = false)). The reference to
+ * the domain stays until gs101_dpp_stop().
+ */
+void gs101_dpp_idle(struct gs101_dpp *dpp, unsigned int channels)
+{
+	struct gs101_dpp_ch *ch = &dpp->ch[GS101_CH_VG];
+
+	if ((channels & BIT(GS101_CH_VG)) || ch->state != GS101_DPP_ON)
+		return;
+	gs101_dpp_ch_irqs(ch, false);
+	gs101_seq_run(&ch->seq, ch->idle_seq.ops, ch->idle_seq.n, "DPP-Ruhe L1", true);
+	ch->idles++;
+	WRITE_ONCE(ch->state, GS101_DPP_IDLE);
 }
 
 /* dpp_reg_deinit with reset of IDMA and DPP (spec 5c 4.3) */
@@ -270,11 +534,15 @@ static void gs101_dpp_ch_stop(struct gs101_dpp *dpp, struct gs101_dpp_ch *ch)
 
 	if (ch->state == GS101_DPP_OFF)
 		return;
+	gs101_dpp_ch_irqs(ch, false);
 	ret = gs101_seq_run(&ch->seq, ch->stop_seq.ops, ch->stop_seq.n,
 			    "DPP-Stopp", true);
 	ch->stops++;
 	/* also after an error: the next init rewrites everything */
 	WRITE_ONCE(ch->state, GS101_DPP_OFF);
+	WRITE_ONCE(ch->irqs.errors_since_reset, 0);
+	ch->pattern_on = false;
+	ch->coefs_valid = false;
 	if (ch->stops == 1 || ret)
 		dev_info(dpp->dev, "%s Stopp (%d): RDMA_IN_CTRL_0 0x%08x BASEADDR_Y8 0x%08x DPP_IO_CON 0x%08x\n",
 			 ch->name, ret, readl(ch->dma + RDMA_IN_CTRL_0),
@@ -365,6 +633,20 @@ void gs101_dpp_fault_dump(struct gs101_dpp *dpp, unsigned long iova)
 		iova, gs101_dpp_addr_in_frame(iova, shd, size) ? "innerhalb" : "außerhalb",
 		gs101_dpp_state_name[READ_ONCE(ch->state)], base, shd, size,
 		readl(ch->dma + RDMA_ENABLE));
+	ch = &dpp->ch[GS101_CH_VG];
+	if (READ_ONCE(ch->state) == GS101_DPP_ON) {
+		void __iomem *shadow = ch->dma + DMA_SHD_OFFSET;
+		u32 c = readl(shadow + RDMA_BASEADDR_C8);
+		const char *plane;
+
+		base = readl(shadow + RDMA_BASEADDR_Y8);
+		size = readl(shadow + RDMA_SRC_SIZE);
+		plane = gs101_vg_fault_plane(iova, base, c, size,
+					     readl(shadow + RDMA_IN_CTRL_0));
+		dev_err(dpp->dev, "Video L1 (%s): Luma 0x%08x Chroma 0x%08x SRC_SIZE 0x%08x RDMA_ENABLE 0x%08x\n",
+			plane ?: "Adresse außerhalb", base, c, size,
+			readl(ch->dma + RDMA_ENABLE));
+	}
 	gs101_pd_idle(&dpp->pd);
 }
 
@@ -472,10 +754,12 @@ static int gs101_dpp_ch_init(struct platform_device *pdev, struct gs101_dpp_ch *
 }
 
 /* Phase 5f: without the regions of L1 in the DT everything stays as with L0 alone */
-static int gs101_dpp_vg_init(struct platform_device *pdev, struct gs101_dpp_ch *ch)
+static int gs101_dpp_vg_init(struct platform_device *pdev, struct gs101_dpp *dpp)
 {
+	struct gs101_dpp_ch *ch = &dpp->ch[GS101_CH_VG];
+	struct device *dev = &pdev->dev;
+	int ret, irq_dma, irq_dpp;
 	phys_addr_t phys;
-	int ret;
 
 	if (!platform_get_resource_byname(pdev, IORESOURCE_MEM, "dma1"))
 		return -ENODEV;
@@ -483,7 +767,31 @@ static int gs101_dpp_vg_init(struct platform_device *pdev, struct gs101_dpp_ch *
 	if (ret)
 		return ret;
 	ch->hdr = gs101_map(pdev, "hdr1", &phys);
-	return PTR_ERR_OR_ZERO(ch->hdr);
+	if (IS_ERR(ch->hdr))
+		return PTR_ERR(ch->hdr);
+	ret = gs101_seq_fill(&ch->init_seq,
+			     gs101_vg_init_seq(ch->init_seq.ops, GS101_SEQ_MAX_OPS)) ?:
+	      gs101_seq_fill(&ch->idle_seq,
+			     gs101_vg_idle_seq(ch->idle_seq.ops, GS101_SEQ_MAX_OPS));
+	if (ret)
+		return ret;
+
+	/* off until the first init: before that nothing holds the domain for L1 */
+	irq_dma = platform_get_irq_byname(pdev, "dma1");
+	if (irq_dma < 0)
+		return irq_dma;
+	irq_dpp = platform_get_irq_byname(pdev, "dpp1");
+	if (irq_dpp < 0)
+		return irq_dpp;
+	ret = devm_request_irq(dev, irq_dma, gs101_dpp_vg_dma_irq, IRQF_NO_AUTOEN,
+			       "gs101-dpp1-dma", dpp) ?:
+	      devm_request_irq(dev, irq_dpp, gs101_dpp_vg_dpp_irq, IRQF_NO_AUTOEN,
+			       "gs101-dpp1", dpp);
+	if (ret)
+		return ret;
+	ch->irq_dma = irq_dma;
+	ch->irq_dpp = irq_dpp;
+	return 0;
 }
 
 static int gs101_dpp_probe(struct platform_device *pdev)
@@ -500,6 +808,7 @@ static int gs101_dpp_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	dpp->dev = dev;
 	dpp->format_override = U32_MAX;
+	dpp->vg_format_override = U32_MAX;
 	platform_set_drvdata(pdev, dpp);
 
 	l0 = &dpp->ch[GS101_CH_UI];
@@ -537,7 +846,7 @@ static int gs101_dpp_probe(struct platform_device *pdev)
 			   &dpp->format_override);
 	/* Never keep the display from starting because of L1: log and go on without it */
 	l1 = &dpp->ch[GS101_CH_VG];
-	ret = gs101_dpp_vg_init(pdev, l1);
+	ret = gs101_dpp_vg_init(pdev, dpp);
 	if (ret) {
 		dev_warn(dev, "Videokanal L1 nicht nutzbar: %d\n", ret);
 		l1->dma = NULL;
@@ -546,6 +855,12 @@ static int gs101_dpp_probe(struct platform_device *pdev)
 					    gs101_dpp1_show);
 		debugfs_create_devm_seqfile(dev, "dpp1-hdr", gs101_debugfs_root,
 					    gs101_dpp1_hdr_show);
+		debugfs_create_devm_seqfile(dev, "dpp1-regs", gs101_debugfs_root,
+					    gs101_dpp1_regs_show);
+		debugfs_create_x32("dpp1_format_override", 0600, gs101_debugfs_root,
+				   &dpp->vg_format_override);
+		debugfs_create_bool("dpp1_muster", 0600, gs101_debugfs_root,
+				    &dpp->vg_pattern);
 	}
 	return component_add(dev, &gs101_dpp_component_ops);
 }

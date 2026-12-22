@@ -323,6 +323,28 @@ static int plan(const struct gs101_plan_plane *p, struct gs101_plan *out)
 	return ret && !why ? 1 : ret;
 }
 
+static void gs101_test_vg_fault(struct kunit *test)
+{
+	const u32 y = 0x90000000, c = 0x901FE000, size = 1088U << 16 | 1920;
+	const u32 nv12 = 0xFF400000 | IDMA_IMG_FORMAT(IDMA_IMG_FORMAT_NV12);
+	const u32 p010 = 0xFF400000 | IDMA_IMG_FORMAT(IDMA_IMG_FORMAT_YUV420_P010);
+
+	KUNIT_EXPECT_NULL(test, gs101_vg_fault_plane(y - 1, y, c, size, nv12));
+	KUNIT_EXPECT_STREQ(test, gs101_vg_fault_plane(y, y, c, size, nv12), "Luma");
+	KUNIT_EXPECT_STREQ(test, gs101_vg_fault_plane(c - 1, y, c, size, nv12), "Luma");
+	KUNIT_EXPECT_STREQ(test, gs101_vg_fault_plane(c, y, c, size, nv12), "Chroma");
+	KUNIT_EXPECT_STREQ(test, gs101_vg_fault_plane(c + 1920 * 544 - 1, y, c, size, nv12),
+			   "Chroma");
+	KUNIT_EXPECT_NULL(test, gs101_vg_fault_plane(c + 1920 * 544, y, c, size, nv12));
+	/* two bytes per sample, width in samples */
+	KUNIT_EXPECT_STREQ(test, gs101_vg_fault_plane(y + 3840 * 1088 - 1, y, y + 3840 * 1088,
+						      size, p010), "Luma");
+	KUNIT_EXPECT_STREQ(test, gs101_vg_fault_plane(y + 3840 * 1088, y, y + 3840 * 1088,
+						      size, p010), "Chroma");
+	/* after a reset both addresses are 0 */
+	KUNIT_EXPECT_NULL(test, gs101_vg_fault_plane(0, 0, 0, size, nv12));
+}
+
 /* The surface alone: exactly what the init sequence and the bootloader have */
 static void gs101_test_plan_alone(struct kunit *test)
 {
@@ -579,6 +601,7 @@ static struct kunit_case gs101_vg_cases[] = {
 	KUNIT_CASE(gs101_test_vg_check),
 	KUNIT_CASE(gs101_test_vg_scaler),
 	KUNIT_CASE(gs101_test_vg_commit),
+	KUNIT_CASE(gs101_test_vg_fault),
 	KUNIT_CASE(gs101_test_plan_alone),
 	KUNIT_CASE(gs101_test_plan_two),
 	KUNIT_CASE(gs101_test_plan_limits),

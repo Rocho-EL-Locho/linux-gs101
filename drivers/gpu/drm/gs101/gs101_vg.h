@@ -65,6 +65,7 @@ struct gs101_vg_frame {
 #define GS101_VG_SCALE_UP	8
 
 #define GS101_VG_COMMIT_OPS	16
+#define GS101_VG_PATTERN_OPS	4
 #define GS101_VG_COEFS		216	/* (8 + 4 taps) * 9 phases * luma/chroma */
 
 const struct gs101_vg_fmt *gs101_vg_format(u32 fourcc);
@@ -83,5 +84,8 @@ int gs101_vg_init_seq(struct gs101_seq_op *ops, size_t max);
 int gs101_vg_commit_seq(const struct gs101_vg_frame *f, struct gs101_seq_op *ops,
 			size_t max);
 int gs101_vg_idle_seq(struct gs101_seq_op *ops, size_t max);
+int gs101_vg_pattern_seq(struct gs101_seq_op *ops, size_t max);
+const char *gs101_vg_fault_plane(u64 addr, u32 base_y, u32 base_c, u32 src_size,
+				 u32 in_ctrl);
 
 #endif

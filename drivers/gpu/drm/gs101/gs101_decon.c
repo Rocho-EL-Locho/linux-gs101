@@ -120,10 +120,11 @@ struct gs101_crc {
 	} ring[GS101_CRC_RING];
 };
 
-/* CRTC state with the window plan of the commit (phase 5f) */
+/* CRTC state with the window plan and the clock demand of the commit (phase 5f) */
 struct gs101_crtc_state {
 	struct drm_crtc_state base;
 	struct gs101_plan plan;
+	struct gs101_bts_need need;
 };
 
 struct gs101_decon {
@@ -215,6 +216,7 @@ struct gs101_decon {
 	/* Phase 5f: channels, and the plan the window registers currently hold */
 	struct gs101_dpp *dpp;
 	struct gs101_plan plan;
+	struct gs101_bts_need need;	/* of the last commit, for debugfs */
 	unsigned int plan_writes;
 	/* debugfs tests of phase 5f, under reg_lock */
 	struct gs101_win_test win_test;
@@ -426,6 +428,9 @@ static int gs101_decon_plan_show(struct seq_file *s, void *data)
 		else
 			seq_printf(s, "Ebene %u        Kanal L%d\n", i, p.plane_ch[i]);
 	}
+	seq_printf(s, "Bedarf         DISP %u kHz (Stufe %u), MIF %u kHz (Stufe %u), INT %u kHz\n",
+		   decon->need.disp_khz, decon->need.disp_level, decon->need.mif_khz,
+		   decon->need.mif_level, decon->need.int_khz);
 	return 0;
 }
 
@@ -856,7 +861,8 @@ static int gs101_decon_atomic_check(struct drm_crtc *crtc,
 	 * the DECON would read a possibly already freed buffer: rejected.
 	 */
 	if (cs->active) {
-		ret = gs101_planes_plan(cs, &to_gs101_crtc_state(cs)->plan, &why);
+		ret = gs101_planes_plan(cs, &to_gs101_crtc_state(cs)->plan,
+					&to_gs101_crtc_state(cs)->need, &why);
 		if (ret)
 			drm_dbg_kms(crtc->dev, "Commit abgelehnt: %s\n", why);
 	}
@@ -1304,6 +1310,8 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 	scoped_guard(spinlock_irqsave, &decon->reg_lock)
 		gs101_win_test_apply(&decon->win_test, &plan);
 	gs101_decon_write_plan(decon, &plan);
+	gs101_dpp_idle(decon->dpp, plan.channels);
+	decon->need = to_gs101_crtc_state(crtc->state)->need;
 	gs101_decon_crc_arm(decon);
 	/*
 	 * 5e.1 steps 3 and 5, like Android's decon_atomic_flush →
@@ -1355,7 +1363,7 @@ static const struct drm_crtc_helper_funcs gs101_decon_helper_funcs = {
 	.atomic_disable = gs101_decon_atomic_disable,
 };
 
-/* The three state functions of drm_atomic_state_helper.c with the window plan */
+/* The three state functions of drm_atomic_state_helper.c for gs101_crtc_state */
 static struct drm_crtc_state *gs101_crtc_duplicate_state(struct drm_crtc *crtc)
 {
 	struct gs101_crtc_state *s;
@@ -1367,6 +1375,7 @@ static struct drm_crtc_state *gs101_crtc_duplicate_state(struct drm_crtc *crtc)
 		return NULL;
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &s->base);
 	s->plan = to_gs101_crtc_state(crtc->state)->plan;
+	s->need = to_gs101_crtc_state(crtc->state)->need;
 	return &s->base;
 }
 

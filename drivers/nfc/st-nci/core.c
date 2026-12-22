@@ -274,7 +274,11 @@ int st_nci_probe(struct llt_ndlc *ndlc, int phy_headroom,
 
 	nci_set_drvdata(ndlc->ndev, info);
 
-	r = st_nci_vendor_cmds_init(ndlc->ndev);
+	/*
+	 * The vendor commands are for the HCI gates of the NDLC chips, among
+	 * them loading a firmware. Do not offer them for a raw NCI chip.
+	 */
+	r = ndlc->raw_nci ? 0 : st_nci_vendor_cmds_init(ndlc->ndev);
 	if (r) {
 		pr_err("Cannot register proprietary vendor cmds\n");
 		goto err_reg_dev;

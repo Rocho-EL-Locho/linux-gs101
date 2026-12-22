@@ -1,5 +1,10 @@
 # Changelog
 
+## 7.3.10-r333 (unreleased)
+
+- Update to Linux 7.3.10 (1,132 stable fixes, about 450 of them in code we build): among others ext4/jbd2, the USB
+  gadget (network over USB), Bluetooth, ALSA, videobuf2 and power domains.
+
 ## 7.3.9-r332 (2026-12-22)
 
 - Video codec (`gs101-mfc`): videos played in a loop no longer freeze. The firmware wants the picture buffers numbered

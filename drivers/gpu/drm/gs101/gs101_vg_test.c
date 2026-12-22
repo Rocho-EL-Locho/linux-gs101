@@ -16,6 +16,7 @@
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_colorop.h>
 #include <drm/drm_fourcc.h>
+#include <drm/drm_rect.h>
 
 #include "gs101_bts.h"
 #include "gs101_decon_seq.h"
@@ -109,14 +110,69 @@ static void gs101_test_vg_format(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gs101_vg_csc(DRM_COLOR_YCBCR_BT2020,
 					   DRM_COLOR_YCBCR_LIMITED_RANGE), 0x8U);
 
-	/* enum dpp_rotate */
+	/* enum dpp_rotate as Android's driver fills it */
+	KUNIT_EXPECT_EQ(test, gs101_vg_rot_android(DRM_MODE_ROTATE_0), 0);
+	KUNIT_EXPECT_EQ(test, gs101_vg_rot_android(DRM_MODE_ROTATE_90), 4);
+	KUNIT_EXPECT_EQ(test, gs101_vg_rot_android(DRM_MODE_ROTATE_180), 3);
+	KUNIT_EXPECT_EQ(test, gs101_vg_rot_android(DRM_MODE_ROTATE_270), 7);
+	KUNIT_EXPECT_EQ(test, gs101_vg_rot_android(DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_X), 1);
+	KUNIT_EXPECT_EQ(test, gs101_vg_rot_android(DRM_MODE_ROTATE_90 | DRM_MODE_REFLECT_Y), 6);
+	KUNIT_EXPECT_EQ(test, gs101_vg_rot_android(DRM_MODE_ROTATE_270 | DRM_MODE_REFLECT_X), 6);
+}
+
+/* Where the hardware shows pixel (@x, @y) of a @w x @h picture (measured 2026-12-22) */
+static struct drm_rect vg_hw_pixel(u8 rot, int x, int y, int w, int h)
+{
+	if (rot & GS101_VG_ROT) {	/* clockwise */
+		int old = x;
+
+		x = h - 1 - y;
+		y = old;
+		swap(w, h);
+	}
+	if (rot & GS101_VG_XFLIP)
+		y = h - 1 - y;
+	if (rot & GS101_VG_YFLIP)
+		x = w - 1 - x;
+	return DRM_RECT_INIT(x, y, 1, 1);
+}
+
+/* All 16 values of the property against what the DRM core means by them */
+static void gs101_test_vg_rot(struct kunit *test)
+{
+	static const unsigned int turns[] = {
+		DRM_MODE_ROTATE_0, DRM_MODE_ROTATE_90, DRM_MODE_ROTATE_180, DRM_MODE_ROTATE_270
+	};
+	const int w = 5, h = 3;
+
+	for (unsigned int i = 0; i < 4 * ARRAY_SIZE(turns); i++) {
+		unsigned int r = turns[i / 4] | (i & 1 ? DRM_MODE_REFLECT_X : 0) |
+				 (i & 2 ? DRM_MODE_REFLECT_Y : 0);
+
+		KUNIT_EXPECT_EQ(test, !!(gs101_vg_rot(r) & GS101_VG_ROT),
+				drm_rotation_90_or_270(r));
+		for (int n = 0; n < w * h; n++) {
+			struct drm_rect want = DRM_RECT_INIT(n % w, n / w, 1, 1);
+			struct drm_rect is = vg_hw_pixel(gs101_vg_rot(r), n % w, n / w, w, h);
+
+			drm_rect_rotate(&want, w, h, r);
+			KUNIT_EXPECT_TRUE_MSG(test, drm_rect_equals(&want, &is),
+					      "rotation 0x%x: " DRM_RECT_FMT " instead of "
+					      DRM_RECT_FMT, r, DRM_RECT_ARG(&is),
+					      DRM_RECT_ARG(&want));
+		}
+	}
+
+	/* the values seen right on the phone with vg_drehung=2 */
 	KUNIT_EXPECT_EQ(test, gs101_vg_rot(DRM_MODE_ROTATE_0), 0);
-	KUNIT_EXPECT_EQ(test, gs101_vg_rot(DRM_MODE_ROTATE_90), 4);
+	KUNIT_EXPECT_EQ(test, gs101_vg_rot(DRM_MODE_ROTATE_90), 7);
 	KUNIT_EXPECT_EQ(test, gs101_vg_rot(DRM_MODE_ROTATE_180), 3);
-	KUNIT_EXPECT_EQ(test, gs101_vg_rot(DRM_MODE_ROTATE_270), 7);
-	KUNIT_EXPECT_EQ(test, gs101_vg_rot(DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_X), 1);
-	KUNIT_EXPECT_EQ(test, gs101_vg_rot(DRM_MODE_ROTATE_90 | DRM_MODE_REFLECT_Y), 6);
-	KUNIT_EXPECT_EQ(test, gs101_vg_rot(DRM_MODE_ROTATE_270 | DRM_MODE_REFLECT_X), 6);
+	KUNIT_EXPECT_EQ(test, gs101_vg_rot(DRM_MODE_ROTATE_270), 4);
+	KUNIT_EXPECT_EQ(test, gs101_vg_rot(DRM_MODE_ROTATE_90 | DRM_MODE_REFLECT_X), 6);
+	KUNIT_EXPECT_EQ(test, gs101_vg_rot(DRM_MODE_ROTATE_90 | DRM_MODE_REFLECT_Y), 5);
+	/* and the two that were shown the other way round */
+	KUNIT_EXPECT_EQ(test, gs101_vg_rot(DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_X), 2);
+	KUNIT_EXPECT_EQ(test, gs101_vg_rot(DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_Y), 1);
 }
 
 static void gs101_test_vg_check(struct kunit *test)
@@ -770,6 +826,7 @@ static void gs101_test_fifo(struct kunit *test)
 
 static struct kunit_case gs101_vg_cases[] = {
 	KUNIT_CASE(gs101_test_vg_format),
+	KUNIT_CASE(gs101_test_vg_rot),
 	KUNIT_CASE(gs101_test_vg_check),
 	KUNIT_CASE(gs101_test_vg_scaler),
 	KUNIT_CASE(gs101_test_vg_commit),

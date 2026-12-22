@@ -30,7 +30,11 @@ struct gs101_vg_fmt {
 	bool ten_bit;
 };
 
-/* enum dpp_rotate (dpp_cal.h): flips are applied before the 90 degree turn */
+/*
+ * enum dpp_rotate (dpp_cal.h). Measured on the phone (2026-12-22): the turn is
+ * clockwise and comes first, then "X" mirrors top and bottom and "Y" left and
+ * right on the screen.
+ */
 #define GS101_VG_XFLIP		0x1
 #define GS101_VG_YFLIP		0x2
 #define GS101_VG_ROT		0x4
@@ -90,6 +94,7 @@ u32 gs101_vg_csc(unsigned int drm_encoding, unsigned int drm_range);
 int gs101_vg_csc_fixed(unsigned int fixed_matrix, u32 *csc);
 int gs101_vg_lut(const struct drm_color_lut32 *lut, u16 *eotf);
 void gs101_vg_lut_reg(unsigned int i, const u16 *eotf, u16 *off, u32 *val);
+u8 gs101_vg_rot_android(unsigned int drm_rotation);
 u8 gs101_vg_rot(unsigned int drm_rotation);
 bool gs101_vg_is_scaled(const struct gs101_vg_frame *f);
 int gs101_vg_check(const struct gs101_vg_frame *f, u32 mode_w, u32 mode_h,

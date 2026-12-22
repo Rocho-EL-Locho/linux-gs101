@@ -145,8 +145,11 @@ void gs101_vg_lut_reg(unsigned int i, const u16 *eotf, u16 *off, u32 *val)
 	*val = gs101_vg_point(2 * i, n, max) | gs101_vg_point(2 * i + 1, n, max) << 16;
 }
 
-/* dpp_convert_plane_state_to_config(): everything expressed as flips + 90 degrees */
-u8 gs101_vg_rot(unsigned int drm_rotation)
+/*
+ * dpp_convert_plane_state_to_config(): everything expressed as flips + 90
+ * degrees, bit by bit. That is not what DRM means by these names, see below.
+ */
+u8 gs101_vg_rot_android(unsigned int drm_rotation)
 {
 	unsigned int r = drm_rotation_simplify(drm_rotation,
 					       DRM_MODE_ROTATE_0 | DRM_MODE_ROTATE_90 |
@@ -155,6 +158,23 @@ u8 gs101_vg_rot(unsigned int drm_rotation)
 	return (r & DRM_MODE_ROTATE_90 ? GS101_VG_ROT : 0) |
 	       (r & DRM_MODE_REFLECT_X ? GS101_VG_XFLIP : 0) |
 	       (r & DRM_MODE_REFLECT_Y ? GS101_VG_YFLIP : 0);
+}
+
+/*
+ * What DRM means: first mirror (REFLECT_X left and right, REFLECT_Y top and
+ * bottom), then turn counterclockwise. The hardware first turns clockwise,
+ * then mirrors on the screen, with X and Y the other way round (gs101_vg.h).
+ * So X and Y change places without a turn. With one they change places twice,
+ * and the half turn between the two directions is both flips more.
+ */
+u8 gs101_vg_rot(unsigned int drm_rotation)
+{
+	u8 rot = gs101_vg_rot_android(drm_rotation);
+
+	if (rot & GS101_VG_ROT)
+		return rot ^ (GS101_VG_XFLIP | GS101_VG_YFLIP);
+	return (rot & GS101_VG_XFLIP ? GS101_VG_YFLIP : 0) |
+	       (rot & GS101_VG_YFLIP ? GS101_VG_XFLIP : 0);
 }
 
 /* Source size as the scaler sees it: behind the rotator */

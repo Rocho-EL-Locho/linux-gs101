@@ -39,13 +39,13 @@ MODULE_PARM_DESC(vg_skalierer, "Skalierer der Video-Ebene (Vorgabe 1; 0 = nur 1:
 
 enum gs101_vg_rotation {
 	GS101_VG_ROT_OFF,
-	GS101_VG_ROT_ANDROID,		/* 90 degrees as Android programs it */
-	GS101_VG_ROT_SWAPPED,		/* the hardware turns the other way than DRM */
+	GS101_VG_ROT_ANDROID,		/* the bits as Android's driver sets them */
+	GS101_VG_ROT_DRM,		/* what DRM means, measured on the phone */
 };
 
-static unsigned int gs101_vg_rotation = GS101_VG_ROT_ANDROID;
+static unsigned int gs101_vg_rotation = GS101_VG_ROT_DRM;
 module_param_named(vg_drehung, gs101_vg_rotation, uint, 0644);
-MODULE_PARM_DESC(vg_drehung, "Drehung und Spiegelung der Video-Ebene (Vorgabe 1 wie Android; 0 = ablehnen, 2 = 90° und 270° vertauscht, zum Prüfen der Richtung)");
+MODULE_PARM_DESC(vg_drehung, "Drehung und Spiegelung der Video-Ebene (Vorgabe 2 = wie DRM sie meint, am Gerät gemessen; 0 = ablehnen, 1 = Bits wie in Androids Treiber, dann 90° und 270° sowie die Spiegelungen vertauscht)");
 
 static inline struct gs101_plane *to_gs101_plane(struct drm_plane *plane)
 {
@@ -141,10 +141,9 @@ int gs101_plane_vg_frame(const struct drm_plane_state *ps, u32 csc, struct gs101
 		.dst_w = drm_rect_width(&ps->dst),
 		.dst_h = drm_rect_height(&ps->dst),
 		.csc = csc,
-		.rot = gs101_vg_rot(ps->rotation),
+		.rot = READ_ONCE(gs101_vg_rotation) == GS101_VG_ROT_ANDROID ?
+		       gs101_vg_rot_android(ps->rotation) : gs101_vg_rot(ps->rotation),
 	};
-	if (READ_ONCE(gs101_vg_rotation) == GS101_VG_ROT_SWAPPED && (f->rot & GS101_VG_ROT))
-		f->rot ^= GS101_VG_XFLIP | GS101_VG_YFLIP;
 	*why = NULL;
 	return 0;
 }

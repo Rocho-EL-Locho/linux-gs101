@@ -124,7 +124,10 @@ struct mfc_ctx {
 	 * of this context can run.
 	 */
 	enum mfc_state state;
-	u64 used;			/* buffers the firmware still refers to */
+	u64 used;			/* pictures the firmware still refers to */
+	/* number + 1 of each CAPTURE buffer towards the firmware, 0: none yet */
+	u8 dpb_num[MFC_MAX_BUFFERS];
+	u8 num_dpb;
 	u32 consumed;			/* bytes of the current OUTPUT buffer */
 	bool wait_capture;		/* CAPTURE queue has to be set up anew */
 	bool last_pending;		/* owe the client an empty LAST buffer */

@@ -96,6 +96,36 @@ static u32 mfc_dec_mv_size(struct mfc_ctx *ctx)
 
 /* ---- queues ---- */
 
+/*
+ * The firmware expects the numbers of the buffers without gaps: after a flush
+ * they start at 0 again, and each new one is the next. The V4L2 indices are
+ * not like that if the client still holds buffers at the flush; the firmware
+ * then runs out of buffers although most of them are free, and drops
+ * everything up to the next flush. So number them in the order of their first
+ * use; Android does not use the V4L2 indices either.
+ */
+static unsigned int mfc_dec_dpb_num(struct mfc_ctx *ctx, struct vb2_buffer *vb)
+{
+	if (!ctx->dpb_num[vb->index])
+		ctx->dpb_num[vb->index] = ++ctx->num_dpb;
+	return ctx->dpb_num[vb->index] - 1;
+}
+
+static bool mfc_dec_is_reference(struct mfc_ctx *ctx, struct vb2_buffer *vb)
+{
+	unsigned int num = ctx->dpb_num[vb->index];
+
+	return num && ctx->used & BIT_ULL(num - 1);
+}
+
+/* The firmware has forgotten all buffers */
+static void mfc_dec_dpb_reset(struct mfc_ctx *ctx)
+{
+	ctx->used = 0;
+	ctx->num_dpb = 0;
+	memset(ctx->dpb_num, 0, sizeof(ctx->dpb_num));
+}
+
 /* A queued buffer that is no reference picture */
 static struct vb2_v4l2_buffer *mfc_dec_pick(struct mfc_ctx *ctx)
 {
@@ -112,7 +142,7 @@ static struct vb2_v4l2_buffer *mfc_dec_pick(struct mfc_ctx *ctx)
 			continue;
 		if (!any)
 			any = &buf->vb;
-		if (!(ctx->used & BIT_ULL(buf->vb.vb2_buf.index))) {
+		if (!mfc_dec_is_reference(ctx, &buf->vb.vb2_buf)) {
 			found = &buf->vb;
 			break;
 		}
@@ -392,7 +422,7 @@ static int mfc_dec_parsed(struct mfc_ctx *ctx)
 		ctx->plane_size[0], ctx->plane_size[1], ctx->num_mv, ctx->scratch_size);
 
 	ctx->state = MFC_ST_PARSED;
-	ctx->used = 0;
+	mfc_dec_dpb_reset(ctx);
 	v4l2_ctrl_s_ctrl(ctx->ctrl_min_bufs, min(ctx->min_dpb + 1, MFC_MAX_BUFFERS));
 
 	/*
@@ -572,7 +602,7 @@ static int mfc_dec_init_buffers(struct mfc_ctx *ctx)
 		return -EINVAL;
 	}
 
-	ctx->used = 0;
+	mfc_dec_dpb_reset(ctx);
 	ctx->state = MFC_ST_RUNNING;
 	return 0;
 }
@@ -587,7 +617,7 @@ static int mfc_dec_cmd_flush(struct mfc_ctx *ctx)
 	ret = mfc_cmd(mdev, MFC_H2R_DPB_FLUSH);
 	if (!ret && mdev->reason != MFC_R2H_DPB_FLUSH)
 		dev_warn(mdev->dev, "flush: reply %u, error %#x\n", mdev->reason, mdev->err);
-	ctx->used = 0;
+	mfc_dec_dpb_reset(ctx);
 	return ret;
 }
 
@@ -676,6 +706,7 @@ static int mfc_dec_frame(struct mfc_ctx *ctx, bool last)
 	struct mfc_dev *mdev = ctx->mdev;
 	u32 size = 0, status, shown, err, options;
 	dma_addr_t addr;
+	unsigned int num;
 	u64 flag;
 	int ret;
 
@@ -697,11 +728,12 @@ static int mfc_dec_frame(struct mfc_ctx *ctx, bool last)
 	}
 
 	addr = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
-	flag = BIT_ULL(dst->vb2_buf.index);
+	num = mfc_dec_dpb_num(ctx, &dst->vb2_buf);
+	flag = BIT_ULL(num);
 	mfc_write(mdev, MFC_D_PLANE_SIZE(0), ctx->plane_size[0]);
 	mfc_write(mdev, MFC_D_PLANE_SIZE(1), ctx->plane_size[1]);
-	mfc_write(mdev, MFC_D_PLANE_DPB(0, dst->vb2_buf.index), addr);
-	mfc_write(mdev, MFC_D_PLANE_DPB(1, dst->vb2_buf.index), addr + ctx->plane_size[0]);
+	mfc_write(mdev, MFC_D_PLANE_DPB(0, num), addr);
+	mfc_write(mdev, MFC_D_PLANE_DPB(1, num), addr + ctx->plane_size[0]);
 	mfc_write(mdev, MFC_D_DYNAMIC_DPB_LOWER, lower_32_bits(flag));
 	mfc_write(mdev, MFC_D_DYNAMIC_DPB_UPPER, upper_32_bits(flag));
 	mfc_write(mdev, MFC_D_AVAILABLE_DPB_LOWER, lower_32_bits(flag));
@@ -834,7 +866,7 @@ static void mfc_dec_reset(struct mfc_ctx *ctx)
 	ctx->inst_codec = NULL;
 	ctx->epoch = ctx->mdev->epoch;
 	ctx->state = MFC_ST_FREE;
-	ctx->used = 0;
+	mfc_dec_dpb_reset(ctx);
 	ctx->wait_capture = false;
 }
 
@@ -936,7 +968,7 @@ static void mfc_dec_flush(struct mfc_ctx *ctx)
 		mfc_hw_put(mdev);
 	}
 	mutex_unlock(&mdev->hw_lock);
-	ctx->used = 0;
+	mfc_dec_dpb_reset(ctx);
 	/* A change of the size was under way: read the header again */
 	if (ctx->state == MFC_ST_FLUSH)
 		ctx->state = MFC_ST_HEADER;

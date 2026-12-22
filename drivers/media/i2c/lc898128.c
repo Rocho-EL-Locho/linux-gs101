@@ -16,6 +16,10 @@
  *    shift correction, standby
  *  - before power-off the chip is put into standby, no further access
  *
+ * Unlike there, the state after power-on is taken as unknown and everything is
+ * written once: the supplies are shared, so the chip may have kept its power
+ * and still be in the standby of the last use.
+ *
  * The internal flash also holds the factory calibration (gyro gain, hall,
  * servo filters). It is written through the 0xc000/0xd000 window and a few
  * commands. This driver never does that: every write passes lc898128_write(),
@@ -56,6 +60,12 @@
 #define LC898128_BOOT_MS		320
 #define LC898128_READY_US		20000
 #define LC898128_FOCUS_MAX		4095	/* AK7377 DAC */
+/*
+ * Longer than the sensor (1 s) and the focus lens (2 s) hold the supplies. As
+ * long as they do, the chip is powered anyway, and a camera that starts again
+ * within that time is stabilized from its first frame.
+ */
+#define LC898128_AUTOSUSPEND_MS		2500
 
 /* Private controls, no standard ones exist for this */
 #define LC898128_CID_MODE		(V4L2_CID_USER_BASE + 0x1f00)
@@ -85,15 +95,6 @@ static const u16 lc898128_mode_regs[NUM_MODE_REGS] = {
 	[STANDBY]	= LC898128_REG_STANDBY,
 };
 
-/* State after the chip has booted */
-static const u32 lc898128_boot_state[NUM_MODE_REGS] = {
-	[SERVO]		= LC898128_SERVO_ON,
-	[STATE]		= 0,
-	[SCENE]		= LC898128_SCENE_STILL,
-	[SHIFT_CORR]	= 0,
-	[STANDBY]	= LC898128_STANDBY_OFF,
-};
-
 struct lc898128 {
 	struct i2c_client *client;
 	struct v4l2_subdev sd;
@@ -108,8 +109,9 @@ struct lc898128 {
 	bool failed;		/* gave up until the next power-on */
 	enum lc898128_mode want_mode;
 	int want_focus;		/* DAC, -1 = never set */
-	int focus;		/* last value written to the chip */
+	int focus;		/* last value written to the chip, -1 = unknown */
 	u32 regs[NUM_MODE_REGS];
+	unsigned long known;	/* which of regs[] the chip has for sure */
 };
 
 static inline struct lc898128 *to_lc898128(struct v4l2_subdev *sd)
@@ -199,24 +201,25 @@ static int lc898128_set_reg(struct lc898128 *ois, unsigned int idx, u32 val)
 {
 	int ret;
 
-	if (ois->regs[idx] == val)
+	if (test_bit(idx, &ois->known) && ois->regs[idx] == val)
 		return 0;
+	/* After an error nobody knows whether the chip took the value */
+	__clear_bit(idx, &ois->known);
 	ret = lc898128_write(ois, lc898128_mode_regs[idx], val);
-	if (!ret)
+	if (!ret) {
 		ois->regs[idx] = val;
+		__set_bit(idx, &ois->known);
+	}
 	return ret;
 }
 
 static int lc898128_apply_mode(struct lc898128 *ois, enum lc898128_mode mode)
 {
 	bool active = mode == LC898128_MODE_STILL || mode == LC898128_MODE_MOVIE;
-	int ret = 0;
+	int ret;
 
-	/* Leave standby first, enter it last */
-	if (mode != LC898128_MODE_STANDBY)
-		ret = lc898128_set_reg(ois, STANDBY, LC898128_STANDBY_OFF);
-	ret = ret ?: lc898128_set_reg(ois, SERVO, mode == LC898128_MODE_STANDBY ?
-				      LC898128_SERVO_OFF : LC898128_SERVO_ON);
+	ret = lc898128_set_reg(ois, SERVO, mode == LC898128_MODE_STANDBY ?
+			       LC898128_SERVO_OFF : LC898128_SERVO_ON);
 	ret = ret ?: lc898128_set_reg(ois, STATE, active);
 	if (active)
 		ret = ret ?: lc898128_set_reg(ois, SCENE, mode == LC898128_MODE_MOVIE ?
@@ -240,14 +243,21 @@ static int lc898128_apply_focus(struct lc898128 *ois)
 	return ret;
 }
 
-/* Focus first: the chip needs it for the shift correction */
+/*
+ * Leave standby first. The focus position comes before the mode, the chip needs
+ * it for the shift correction.
+ */
 static int lc898128_apply(struct lc898128 *ois)
 {
 	lockdep_assert_held(&ois->lock);
 
 	if (!ois->ready)
 		return ois->failed ? -EIO : 0;	/* boot_work catches up */
-	return lc898128_apply_focus(ois) ?: lc898128_apply_mode(ois, ois->want_mode);
+	if (ois->want_mode == LC898128_MODE_STANDBY)
+		return lc898128_apply_mode(ois, ois->want_mode);
+	return lc898128_set_reg(ois, STANDBY, LC898128_STANDBY_OFF) ?:
+	       lc898128_apply_focus(ois) ?:
+	       lc898128_apply_mode(ois, ois->want_mode);
 }
 
 static void lc898128_boot_work(struct work_struct *work)
@@ -300,8 +310,12 @@ static int lc898128_set_mode(struct lc898128 *ois, enum lc898128_mode mode)
 		ois->want_mode = old;
 	mutex_unlock(&ois->lock);
 
-	if (ois->want_mode == LC898128_MODE_STANDBY)
-		pm_runtime_put_sync(dev);
+	if (ois->want_mode != LC898128_MODE_STANDBY)
+		return ret;
+	if (ois->failed)
+		pm_runtime_put_sync_suspend(dev);	/* the next start is a new try */
+	else
+		pm_runtime_put_autosuspend(dev);
 	return ret;
 }
 
@@ -317,7 +331,9 @@ static int lc898128_set_ctrl(struct v4l2_ctrl *ctrl)
 	case LC898128_CID_FOCUS:
 		mutex_lock(&ois->lock);
 		ois->want_focus = ctrl->val;
-		ret = ois->ready ? lc898128_apply_focus(ois) : 0;
+		/* In standby apply() catches up on the way out */
+		ret = ois->ready && ois->want_mode != LC898128_MODE_STANDBY ?
+		      lc898128_apply_focus(ois) : 0;
 		mutex_unlock(&ois->lock);
 		return ret;
 	default:
@@ -409,7 +425,7 @@ static int lc898128_power_on(struct device *dev)
 	ois->ready = false;
 	ois->failed = false;
 	ois->focus = -1;
-	memcpy(ois->regs, lc898128_boot_state, sizeof(ois->regs));
+	ois->known = 0;
 	mutex_unlock(&ois->lock);
 	schedule_delayed_work(&ois->boot_work, msecs_to_jiffies(LC898128_BOOT_MS));
 	return 0;
@@ -471,6 +487,8 @@ static int lc898128_probe(struct i2c_client *client)
 	if (ret)
 		goto err_ctrls;
 
+	pm_runtime_set_autosuspend_delay(dev, LC898128_AUTOSUSPEND_MS);
+	pm_runtime_use_autosuspend(dev);
 	pm_runtime_enable(dev);
 
 	ret = v4l2_async_register_subdev(&ois->sd);
@@ -480,6 +498,7 @@ static int lc898128_probe(struct i2c_client *client)
 
 err_pm:
 	pm_runtime_disable(dev);
+	pm_runtime_dont_use_autosuspend(dev);
 	media_entity_cleanup(&ois->sd.entity);
 err_ctrls:
 	v4l2_ctrl_handler_free(&ois->ctrls);
@@ -496,6 +515,7 @@ static void lc898128_remove(struct i2c_client *client)
 	if (!pm_runtime_status_suspended(&client->dev))
 		lc898128_power_off(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
+	pm_runtime_dont_use_autosuspend(&client->dev);
 	media_entity_cleanup(&sd->entity);
 	v4l2_ctrl_handler_free(&ois->ctrls);
 }

@@ -10,10 +10,15 @@
  * The flash is started by I2C like in Google's camera HAL, the STROBE pin is
  * not used. The chip ends it by itself after the timeout and clears the mode
  * bits. Limits (current, timeout) come from the device tree.
+ *
+ * Neither the chip nor the HAL limits how often the flash is started, so a
+ * faulty program could keep the LEDs at the flash current. The driver enforces
+ * a rest after every flash.
  */
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/ktime.h>
 #include <linux/led-class-flash.h>
 #include <linux/leds.h>
 #include <linux/module.h>
@@ -59,6 +64,14 @@
 /* The chip ends the flash itself; look after it this much later */
 #define LM3644_FLASH_MARGIN_MS	10
 
+/*
+ * Rest after a flash, as a multiple of the time the LEDs were lit: 9 is a duty
+ * cycle of 10 %. Flash LEDs are usually specified for that with pulses of up to
+ * 400 or 500 ms, and for more with short ones; the data of the LEDs in the
+ * Pixel 6 is not known. A flash of 200 ms is followed by 1.8 s of rest.
+ */
+#define LM3644_REST_FACTOR	9
+
 #define LM3644_FAULTS		(LED_FAULT_TIMEOUT | LED_FAULT_UNDER_VOLTAGE |	\
 				 LED_FAULT_OVER_TEMPERATURE | LED_FAULT_OVER_CURRENT | \
 				 LED_FAULT_SHORT_CIRCUIT | LED_FAULT_OVER_VOLTAGE | \
@@ -78,6 +91,9 @@ struct lm3644 {
 	u32 flash_ua;
 	u32 timeout_us;
 	u32 faults;		/* LED_FAULT_* of the last flash */
+	ktime_t flash_start;	/* boot time, also counts in suspend */
+	u32 flash_us;		/* timeout of the last flash */
+	ktime_t rest_end;	/* no flash before */
 };
 
 static const struct regmap_config lm3644_regmap = {
@@ -185,10 +201,18 @@ static int lm3644_set(struct led_classdev *cdev, enum led_brightness wert)
 /* After the flash: collect the flags, then back to torch or off */
 static int lm3644_flash_end(struct lm3644 *chip)
 {
+	ktime_t now;
+	s64 lit;
 	int ret;
 
 	chip->flash = false;
 	ret = regmap_write(chip->regmap, LM3644_REG_ENABLE, LM3644_ENABLE_TX);
+
+	/* The chip has ended it after the timeout at the latest */
+	now = ktime_get_boottime();
+	lit = min_t(s64, ktime_us_delta(now, chip->flash_start), chip->flash_us);
+	chip->rest_end = ktime_add_us(now, lit * LM3644_REST_FACTOR);
+
 	chip->faults = lm3644_read_faults(chip);
 	return lm3644_torch(chip) ?: ret;
 }
@@ -217,8 +241,13 @@ static int lm3644_flash_start(struct lm3644 *chip)
 	unsigned int code = (chip->flash_ua - LM3644_FLASH_MIN_UA) / LM3644_FLASH_STEP_UA;
 	int ret;
 
+	if (ktime_before(ktime_get_boottime(), chip->rest_end))
+		return -EBUSY;
+
 	lm3644_ein(chip);
 	chip->faults = 0;
+	chip->flash_us = chip->timeout_us;
+	chip->flash_start = ktime_get_boottime();
 	ret = regmap_update_bits(chip->regmap, LM3644_REG_TIMING, LM3644_TIMING_TIMEOUT,
 				 lm3644_timeout_code(chip));
 	ret = ret ?: regmap_write(chip->regmap, LM3644_REG_FLASH1,

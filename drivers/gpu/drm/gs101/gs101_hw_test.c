@@ -31,8 +31,8 @@ static void gs101_test_trig_con(struct kunit *test)
 
 static void gs101_test_shd_up_req(struct kunit *test)
 {
-	/* GLOBAL | CMP | Fenster 5 */
-	KUNIT_EXPECT_EQ(test, gs101_shd_up_req(), 0x80100020U);
+	/* GLOBAL | CMP | all six windows (Android: SHD_REG_UP_REQ_FOR_DECON) */
+	KUNIT_EXPECT_EQ(test, gs101_shd_up_req(), 0x8010003FU);
 }
 
 static void gs101_test_dpp_format(struct kunit *test)

@@ -312,11 +312,15 @@ enum gs101_hiber_try gs101_hiber_try(bool enabled, int block_cnt,
 	return GS101_HIBER_TRY_ENTER;
 }
 
-/* Shadow update for DECON (global + compression) and the bootloader window */
+/*
+ * Shadow update for DECON (global + compression) and all six windows like
+ * Android (decon_reg_all_win_shadow_update_req, cal_9845/decon_reg.c:
+ * 2011-2018) - up to r331 only window 5. Both planes thus change in the same
+ * frame, and a window that was switched off really goes away.
+ */
 u32 gs101_shd_up_req(void)
 {
-	return SHD_REG_UP_REQ_GLOBAL | SHD_REG_UP_REQ_CMP |
-	       SHD_REG_UP_REQ_WIN(GS101_BOOT_WIN);
+	return SHD_REG_UP_REQ_GLOBAL | SHD_REG_UP_REQ_CMP | SHD_REG_UP_REQ_WINS;
 }
 
 /*

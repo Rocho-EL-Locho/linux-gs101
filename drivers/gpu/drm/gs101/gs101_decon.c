@@ -42,12 +42,15 @@
 #include <drm/drm_device.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_plane.h>
+#include <drm/drm_print.h>
 #include <drm/drm_vblank.h>
 
 #include "gs101_decon_seq.h"
 #include "gs101_drm.h"
 #include "gs101_hiber.h"
 #include "gs101_hw.h"
+#include "gs101_plan.h"
+#include "gs101_plane.h"
 #include "gs101_regs.h"
 
 #define GS101_FRAME_TIMEOUT_MS	100
@@ -93,6 +96,12 @@ static const char * const gs101_decon_state_name[] = {
 	[GS101_DECON_OFF_NORESET] = "aus-ohne-reset",
 	[GS101_DECON_ERROR] = "fehler",
 	[GS101_DECON_HIBERNATION] = "hibernation",
+};
+
+/* CRTC state with the window plan of the commit (phase 5f) */
+struct gs101_crtc_state {
+	struct drm_crtc_state base;
+	struct gs101_plan plan;
 };
 
 struct gs101_decon {
@@ -179,6 +188,10 @@ struct gs101_decon {
 	struct gs101_seq_buf stop_seq;
 	struct gs101_seq_buf inst_seq;
 	struct gs101_seq_buf reset_seq;
+	/* Phase 5f: channels, and the plan the window registers currently hold */
+	struct gs101_dpp *dpp;
+	struct gs101_plan plan;
+	unsigned int plan_writes;
 	/* Hibernation Schritt 4 (gs101_hiber.c); Android: decon->hibernation */
 	struct gs101_hiber hiber;
 	/* 5e.3 Schritt 3: Seitenfehler der SysMMU (Handler unten) */
@@ -191,6 +204,11 @@ struct gs101_decon {
 static inline struct gs101_decon *to_decon(struct drm_crtc *crtc)
 {
 	return container_of(crtc, struct gs101_decon, crtc);
+}
+
+static inline struct gs101_crtc_state *to_gs101_crtc_state(struct drm_crtc_state *cs)
+{
+	return container_of(cs, struct gs101_crtc_state, base);
 }
 
 /* Frame counter readable without root: if it stands still, nothing is transferred */
@@ -349,6 +367,35 @@ static int gs101_decon_show(struct seq_file *s, void *data)
 	seq_printf(s, "INT_PEND       0x%08x\n", readl(decon->main + DECON_INT_PEND));
 	seq_printf(s, "INT_PEND_EXTRA 0x%08x\n", readl(decon->main + DECON_INT_PEND_EXTRA));
 	gs101_pd_idle(&decon->pd);
+	return 0;
+}
+
+/* Phase 5f: the programmed window plan; software state only, no register access */
+static int gs101_decon_plan_show(struct seq_file *s, void *data)
+{
+	struct gs101_decon *decon = dev_get_drvdata(s->private);
+	struct gs101_plan p = decon->plan;
+	unsigned int i;
+
+	seq_printf(s, "video_ebene    %d\n", READ_ONCE(gs101_video_ebene));
+	seq_printf(s, "Fenster geschrieben %u×\n", decon->plan_writes);
+	for (i = 0; i < ARRAY_SIZE(p.win); i++) {
+		const struct gs101_win *w = &p.win[i];
+
+		if (!w->on) {
+			seq_printf(s, "Fenster %d      aus\n", GS101_PLAN_WIN(i));
+			continue;
+		}
+		seq_printf(s, "Fenster %d      Kanal L%u, %u,%u bis %u,%u, FUNC 0x%08x 0x%08x\n",
+			   GS101_PLAN_WIN(i), w->ch, w->start & 0xffff, w->start >> 16,
+			   w->end & 0xffff, w->end >> 16, w->func0, w->func1);
+	}
+	for (i = 0; i < ARRAY_SIZE(p.plane_ch); i++) {
+		if (p.plane_ch[i] < 0)
+			seq_printf(s, "Ebene %u        aus\n", i);
+		else
+			seq_printf(s, "Ebene %u        Kanal L%d\n", i, p.plane_ch[i]);
+	}
 	return 0;
 }
 
@@ -600,11 +647,18 @@ static int gs101_decon_atomic_check(struct drm_crtc *crtc,
 	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
 	struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(state, crtc);
 	struct gs101_decon *decon = to_decon(crtc);
+	const char *why;
 	int ret = 0;
 
-	/* without a plane the DECON would read a possibly already freed buffer */
-	if (cs->active && !(cs->plane_mask & drm_plane_mask(crtc->primary)))
-		ret = -EINVAL;
+	/*
+	 * Phase 5f: windows and channels of all planes. Without a visible plane
+	 * the DECON would read a possibly already freed buffer: rejected.
+	 */
+	if (cs->active) {
+		ret = gs101_planes_plan(cs, &to_gs101_crtc_state(cs)->plan, &why);
+		if (ret)
+			drm_dbg_kms(crtc->dev, "Commit abgelehnt: %s\n", why);
+	}
 	/*
 	 * 5e.1 step 3, like Android's decon_check_modeset: if old and new mode
 	 * differ only in the clock (60 <-> 90 Hz) and the display is running
@@ -697,7 +751,7 @@ static int gs101_decon_iommu_fault(struct device *dev, unsigned long iova,
 		gs101_decon_log(decon, "SysMMU-Seitenfehler", 0);
 		gs101_pd_idle(&decon->pd);
 	}
-	gs101_dpp_fault_dump(decon->crtc.primary, iova);
+	gs101_dpp_fault_dump(decon->dpp, iova);
 	return 0;
 }
 
@@ -814,6 +868,7 @@ static void gs101_decon_einrichten(struct gs101_decon *decon,
 		if (ret)
 			decon->init_errors++;
 		WRITE_ONCE(decon->state, ret ? GS101_DECON_ERROR : GS101_DECON_ON);
+		gs101_plan_default(&decon->plan);	/* the init sequence wrote it */
 		if (decon->inits == 1 || ret)
 			gs101_decon_log(decon, "eigene Init", ret);
 	}
@@ -854,7 +909,7 @@ static void gs101_decon_atomic_enable(struct drm_crtc *crtc,
 /*
  * CRTC off: after DSIM stop and panel unprepare. Stop like
  * decon_reg_stop (per frame, otherwise instantly), then reset DECON + DSC,
- * finally the plane (DPP reset, gs101_dpp.c) - but only if the DECON
+ * finally the channels (DPP reset, gs101_dpp.c) - but only if the DECON
  * is stopped: otherwise the DMA may still be reading (spec 5c 4.3, review 5c).
  *
  * Hibernation (step 4) like Android's decon_disable: with
@@ -871,7 +926,6 @@ static void gs101_decon_atomic_enable(struct drm_crtc *crtc,
 static void gs101_decon_atomic_disable(struct drm_crtc *crtc,
 				       struct drm_atomic_commit *state)
 {
-	struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(state, crtc);
 	struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(state, crtc);
 	struct gs101_decon *decon = to_decon(crtc);
 	enum gs101_decon_disable_act act;
@@ -938,7 +992,7 @@ static void gs101_decon_atomic_disable(struct drm_crtc *crtc,
 		gs101_decon_log(decon, "Stopp", pf ?: inst ?: rst);
 
 	if (gs101_decon_may_reset_dpp(decon->state))
-		drm_atomic_helper_disable_planes_on_crtc(old, false);
+		gs101_dpp_stop(decon->dpp);
 	/* Phase 5d.2: last, after DPP and DSIM - the last device switches off */
 	gs101_decon_power_off(decon);
 }
@@ -983,9 +1037,32 @@ struct gs101_hiber *gs101_decon_hiber(struct drm_crtc *crtc)
 	return &to_decon(crtc)->hiber;
 }
 
+/*
+ * Phase 5f: windows of the commit, shadow registers like those of the channels -
+ * both take effect with the shadow update of the start sequence. No frame can
+ * start in between: the previous commit has had its frame start (flip_done),
+ * and since then the trigger is masked. Written only on change, with the
+ * surface alone that is never the case (gs101_plan_default).
+ */
+static void gs101_decon_write_plan(struct gs101_decon *decon, const struct gs101_plan *plan)
+{
+	struct gs101_seq_op ops[GS101_PLAN_OPS];
+	int n;
+
+	if (!gs101_plan_same_windows(plan, &decon->plan)) {
+		n = gs101_plan_seq(plan, ops, ARRAY_SIZE(ops));
+		if (WARN_ON_ONCE(n < 0) ||
+		    gs101_seq_run(&decon->seq, ops, n, "DECON-Fenster", false))
+			return;
+		decon->plan_writes++;
+	}
+	decon->plan = *plan;
+}
+
 static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 				     struct drm_atomic_commit *state)
 {
+	const struct gs101_plan *plan = &to_gs101_crtc_state(crtc->state)->plan;
 	struct gs101_decon *decon = to_decon(crtc);
 	struct gs101_dsim *dsim;
 	unsigned long flags;
@@ -1009,7 +1086,7 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 	 * After a reset RDMA_BASEADDR_Y8 is 0, a half set-up
 	 * DECON transfers something unknown: then do not start
 	 */
-	ready = gs101_dpp_ready(crtc->primary);
+	ready = gs101_dpp_ready(decon->dpp, plan->channels);
 	if (!gs101_decon_may_start(decon->state, ready)) {
 		dev_warn_ratelimited(decon->dev, "kein Start (DECON %s, Ebene %s): kein Bild\n",
 				     gs101_decon_state_name[decon->state],
@@ -1020,6 +1097,7 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 		spin_unlock_irqrestore(&decon->reg_lock, flags);
 		return;
 	}
+	gs101_decon_write_plan(decon, plan);
 	/*
 	 * 5e.1 steps 3 and 5, like Android's decon_atomic_flush →
 	 * decon_seamless_mode_set before decon_reg_start: if the frame rate of
@@ -1070,13 +1148,45 @@ static const struct drm_crtc_helper_funcs gs101_decon_helper_funcs = {
 	.atomic_disable = gs101_decon_atomic_disable,
 };
 
+/* The three state functions of drm_atomic_state_helper.c with the window plan */
+static struct drm_crtc_state *gs101_crtc_duplicate_state(struct drm_crtc *crtc)
+{
+	struct gs101_crtc_state *s;
+
+	if (WARN_ON(!crtc->state))
+		return NULL;
+	s = kmalloc_obj(*s);
+	if (!s)
+		return NULL;
+	__drm_atomic_helper_crtc_duplicate_state(crtc, &s->base);
+	s->plan = to_gs101_crtc_state(crtc->state)->plan;
+	return &s->base;
+}
+
+static void gs101_crtc_destroy_state(struct drm_crtc *crtc, struct drm_crtc_state *cs)
+{
+	__drm_atomic_helper_crtc_destroy_state(cs);
+	kfree(to_gs101_crtc_state(cs));
+}
+
+static void gs101_crtc_reset(struct drm_crtc *crtc)
+{
+	struct gs101_crtc_state *s = kzalloc_obj(*s);
+
+	if (crtc->state)
+		gs101_crtc_destroy_state(crtc, crtc->state);
+	if (s)
+		gs101_plan_default(&s->plan);
+	__drm_atomic_helper_crtc_reset(crtc, s ? &s->base : NULL);
+}
+
 static const struct drm_crtc_funcs gs101_decon_crtc_funcs = {
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
 	.destroy = drm_crtc_cleanup,
-	.reset = drm_atomic_helper_crtc_reset,
-	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
-	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	.reset = gs101_crtc_reset,
+	.atomic_duplicate_state = gs101_crtc_duplicate_state,
+	.atomic_destroy_state = gs101_crtc_destroy_state,
 };
 
 /*
@@ -1195,7 +1305,9 @@ static int gs101_decon_bind(struct device *dev, struct device *master,
 	if (ret)
 		return ret;
 	drm_crtc_helper_add(&decon->crtc, &gs101_decon_helper_funcs);
-	primary->possible_crtcs = drm_crtc_mask(&decon->crtc);
+	drm_for_each_plane(plane, drm)
+		plane->possible_crtcs = drm_crtc_mask(&decon->crtc);
+	decon->dpp = gs101_plane_dpp(primary);
 	decon->hiber.crtc = &decon->crtc;
 
 	/*
@@ -1206,7 +1318,7 @@ static int gs101_decon_bind(struct device *dev, struct device *master,
 	 * memory-region on the device).
 	 */
 	drm_dev_set_dma_dev(drm, dev);
-	ret = gs101_dpp_link_decon(primary, dev);
+	ret = gs101_dpp_link_decon(decon->dpp, dev);
 	if (ret)
 		return ret;
 	gs101_decon_iommu_init(decon);
@@ -1232,8 +1344,8 @@ static void gs101_decon_unbind(struct device *dev, struct device *master,
 	decon->event = NULL;
 	samsung_iommu_unregister_fault_handler(dev);
 	decon->iommu_handler = false;
-	if (decon->crtc.primary)
-		gs101_dpp_unlink_decon(decon->crtc.primary);
+	if (decon->dpp)
+		gs101_dpp_unlink_decon(decon->dpp);
 }
 
 static const struct component_ops gs101_decon_component_ops = {
@@ -1360,6 +1472,7 @@ static int gs101_decon_probe(struct platform_device *pdev)
 			why, boot.global_con, boot.data_path, boot.wincon,
 			boot.win_end);
 	decon->state = GS101_DECON_ADOPTED;
+	gs101_plan_default(&decon->plan);	/* window 5 checked above */
 
 	/* INT_EN master switch is off (bootloader) - IRQs come only after atomic_enable */
 	BUILD_BUG_ON(ARRAY_SIZE(irq_names) != ARRAY_SIZE(decon->irqs));
@@ -1384,6 +1497,8 @@ static int gs101_decon_probe(struct platform_device *pdev)
 				    gs101_decon_show);
 	debugfs_create_devm_seqfile(dev, "decon-regs", gs101_debugfs_root,
 				    gs101_decon_regs_show);
+	debugfs_create_devm_seqfile(dev, "ebenen", gs101_debugfs_root,
+				    gs101_decon_plan_show);
 	ret = gs101_hiber_init(&decon->hiber, dev, &decon->state);
 	if (ret)
 		return dev_err_probe(dev, ret, "Hibernation\n");

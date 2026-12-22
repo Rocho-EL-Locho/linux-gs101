@@ -158,7 +158,7 @@ int gs101_decon_irq_seq(struct gs101_seq_op *ops, size_t max)
 
 /*
  * decon_reg_start() without the unmasking (gs101_decon.c does that under
- * the lock): DECON_EN|EN_F, shadow update for DECON, DSC and window 5,
+ * the lock): DECON_EN|EN_F, shadow update for DECON, DSC and all windows,
  * then it waits for RUN_STATUS - immediately without TE. No effect while
  * already running.
  */

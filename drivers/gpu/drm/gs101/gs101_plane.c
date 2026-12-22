@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * DRM planes of the gs101 (gs101_plane.h). Without gs101_drm.video_ebene
+ * there is only the primary plane, exactly as before phase 5f: RGB, full
+ * screen, no additional properties. With it there are two equal planes; the
+ * compositor may put the surface on either of them.
+ *
+ * Local for the Pixel 6, not for upstream.
+ */
+#include <linux/module.h>
+
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
+#include <drm/drm_crtc.h>
+#include <drm/drm_device.h>
+#include <drm/drm_fb_dma_helper.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_modeset_helper_vtables.h>
+#include <drm/drm_plane.h>
+#include <drm/drm_print.h>
+#include <drm/drm_rect.h>
+
+#include "gs101_hw.h"
+#include "gs101_plane.h"
+
+bool gs101_video_ebene;
+module_param_named(video_ebene, gs101_video_ebene, bool, 0644);
+MODULE_PARM_DESC(video_ebene, "zweite Anzeige-Ebene für Videos (Phase 5f): beim Laden 1 = anbieten; zur Laufzeit 0 = ablehnen, der Compositor nimmt dann die GPU (Notschalter)");
+
+static inline struct gs101_plane *to_gs101_plane(struct drm_plane *plane)
+{
+	return container_of(plane, struct gs101_plane, base);
+}
+
+struct gs101_dpp *gs101_plane_dpp(struct drm_plane *plane)
+{
+	return to_gs101_plane(plane)->dpp;
+}
+
+static const u32 gs101_plane_formats[] = {
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ARGB8888,
+};
+
+/* Channel L0: RGB, full screen, 1:1 */
+static int gs101_plane_check_rgb(struct drm_plane_state *ps, const struct drm_crtc_state *cs)
+{
+	struct gs101_layout l = {
+		.fb_width = ps->fb->width,
+		.fb_height = ps->fb->height,
+		.pitch = ps->fb->pitches[0],
+		.cpp = ps->fb->format->cpp[0],
+		.src_x = ps->src.x1 >> 16,
+		.src_y = ps->src.y1 >> 16,
+		.src_w = drm_rect_width(&ps->src) >> 16,
+		.src_h = drm_rect_height(&ps->src) >> 16,
+		.mode_w = cs->mode.hdisplay,
+		.mode_h = cs->mode.vdisplay,
+	};
+	dma_addr_t addr;
+	int ret;
+
+	ret = gs101_dpp_check_layout(&l);
+	if (ret) {
+		drm_dbg_kms(ps->plane->dev,
+			    "Ebene abgelehnt: fb %ux%u pitch %u cpp %u src %u,%u %ux%u\n",
+			    l.fb_width, l.fb_height, l.pitch, l.cpp,
+			    l.src_x, l.src_y, l.src_w, l.src_h);
+		return ret;
+	}
+
+	addr = drm_fb_dma_get_gem_addr(ps->fb, ps, 0);
+	ret = gs101_dpp_check_addr(addr, (u64)ps->fb->pitches[0] * ps->fb->height);
+	if (ret)
+		drm_dbg_kms(ps->plane->dev,
+			    "Ebene abgelehnt: Puffer bei %pad nicht unter 4 GiB\n", &addr);
+	return ret;
+}
+
+static int gs101_plane_atomic_check(struct drm_plane *plane,
+				    struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *cs;
+	int ret;
+
+	if (!ps->crtc)
+		return 0;
+	cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
+	ret = drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
+						  DRM_PLANE_NO_SCALING,
+						  false, false);
+	if (ret || !ps->visible)
+		return ret;
+
+	if (plane->type != DRM_PLANE_TYPE_PRIMARY && !READ_ONCE(gs101_video_ebene)) {
+		drm_dbg_kms(plane->dev, "Ebene abgelehnt: video_ebene=0\n");
+		return -EINVAL;
+	}
+	return gs101_plane_check_rgb(ps, cs);
+}
+
+static void gs101_plane_atomic_update(struct drm_plane *plane,
+				      struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+
+	if (ps->visible && ps->fb)
+		gs101_dpp_update(gs101_plane_dpp(plane), ps);
+}
+
+/*
+ * Nothing to do here: the window goes off with the window plan in the flush of
+ * the CRTC, and the channels are reset by the DECON after its stop
+ * (gs101_dpp_stop) - at that time the DRM core has no plane to call for, and
+ * the domain may already be off.
+ */
+static void gs101_plane_atomic_disable(struct drm_plane *plane,
+				       struct drm_atomic_commit *state)
+{
+}
+
+static const struct drm_plane_helper_funcs gs101_plane_helper_funcs = {
+	.atomic_check = gs101_plane_atomic_check,
+	.atomic_update = gs101_plane_atomic_update,
+	.atomic_disable = gs101_plane_atomic_disable,
+};
+
+static const struct drm_plane_funcs gs101_plane_funcs = {
+	.update_plane = drm_atomic_helper_update_plane,
+	.disable_plane = drm_atomic_helper_disable_plane,
+	.destroy = drm_plane_cleanup,
+	.reset = drm_atomic_helper_plane_reset,
+	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+};
+
+/*
+ * Window plan of the new CRTC state, from all planes on the CRTC (also those
+ * that are not part of this commit). Called from the CRTC check, after the
+ * plane checks have set "visible".
+ */
+int gs101_planes_plan(struct drm_crtc_state *cs, struct gs101_plan *plan,
+		      const char **why)
+{
+	struct gs101_plan_plane p[GS101_PLANES] = { };
+	const struct drm_plane_state *ps;
+	struct drm_plane *plane;
+
+	drm_atomic_crtc_state_for_each_plane_state(plane, ps, cs) {
+		unsigned int i = drm_plane_index(plane);
+
+		if (WARN_ON_ONCE(i >= GS101_PLANES) || !ps->visible || !ps->fb)
+			continue;
+		p[i] = (struct gs101_plan_plane) {
+			.visible = true,
+			.yuv = ps->fb->format->is_yuv,
+			.has_alpha = ps->fb->format->has_alpha,
+			.zpos = ps->zpos,
+			.alpha = ps->alpha,
+			.blend = ps->pixel_blend_mode,
+			.x = ps->dst.x1,
+			.y = ps->dst.y1,
+			.w = drm_rect_width(&ps->dst),
+			.h = drm_rect_height(&ps->dst),
+		};
+	}
+	return gs101_plan_make(p, cs->mode.hdisplay, cs->mode.vdisplay, plan, why);
+}
+
+/* Primary plane first: its index is 0 */
+int gs101_planes_init(struct drm_device *drm, struct gs101_plane *planes,
+		      struct gs101_dpp *dpp)
+{
+	unsigned int i, n = READ_ONCE(gs101_video_ebene) ? GS101_PLANES : 1;
+	int ret;
+
+	for (i = 0; i < n; i++) {
+		struct drm_plane *plane = &planes[i].base;
+
+		planes[i].dpp = dpp;
+		ret = drm_universal_plane_init(drm, plane, 0, &gs101_plane_funcs,
+					       gs101_plane_formats,
+					       ARRAY_SIZE(gs101_plane_formats), NULL,
+					       i ? DRM_PLANE_TYPE_OVERLAY :
+						   DRM_PLANE_TYPE_PRIMARY, NULL);
+		if (ret)
+			return ret;
+		drm_plane_helper_add(plane, &gs101_plane_helper_funcs);
+		if (n == 1)
+			break;
+		ret = drm_plane_create_zpos_property(plane, i, 0, GS101_PLANES - 1);
+		if (ret)
+			return ret;
+	}
+	if (n > 1)
+		drm_info(drm, "Video-Ebene angeboten (video_ebene=1)\n");
+	return 0;
+}

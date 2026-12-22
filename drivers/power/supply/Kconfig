@@ -484,6 +484,15 @@ config BATTERY_MAX77759_FG_MODEL_KUNIT_TEST
 	  load path and chip reset against a register mock.
 	  Only for developer builds.
 
+config CHARGER_MAX77759_LIMIT_KUNIT_TEST
+	tristate "KUnit test for the MAX77759 charge limit" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit test for the decision when the MAX77759 charger stops at
+	  charge_control_end_threshold and when it goes on. No hardware
+	  needed. Only for developer builds.
+
 config BATTERY_MAX1720X
 	tristate "Maxim MAX17201/MAX17205 Fuel Gauge"
 	depends on I2C

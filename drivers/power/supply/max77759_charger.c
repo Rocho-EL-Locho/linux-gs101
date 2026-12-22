@@ -28,6 +28,7 @@
 #include <linux/workqueue.h>
 
 #include "max77759_msc.h"
+#include "max77759_limit.h"
 
 /* Default values for Fast Charge Current & Float Voltage */
 #define CHG_CC_DEFAULT_UA			2266770
@@ -118,6 +119,7 @@ struct max77759_charger {
 	struct max77759_msc msc;
 	struct delayed_work msc_work;
 	struct alarm msc_alarm;
+	struct max77759_limit limit;	/* charge_control_*_threshold */
 	struct power_supply *fg;	/* Messchip: Temperatur, Spannung, Strom */
 	struct power_supply *usb_psy;	/* BC1.2 supply "usb" (maxim_bc12.c) */
 	int eingang_ua;			/* input limit, 0 = no supply */
@@ -808,6 +810,38 @@ static int msc_setzen(struct max77759_charger *chg, int fv_uv, int cc_ua)
 	return charger_set_mode(chg, MAX77759_CHGR_MODE_CHG_BUCK_ON);
 }
 
+/*
+ * The battery is meant to rest. Ask the chip itself, the mode register is in the
+ * regmap cache: the mode must have arrived, and a chip that was already resting
+ * before this step must not report charging. Otherwise write the mode again.
+ */
+static int msc_check_rest(struct max77759_charger *chg, enum max77759_chgr_mode before)
+{
+	u32 val;
+	int ret;
+
+	guard(mutex)(&chg->lock);
+
+	/* somebody else (5 V output, no supply) has switched in the meantime */
+	if (chg->mode != MAX77759_CHGR_MODE_BUCK_ON)
+		return 0;
+
+	ret = regmap_read_bypassed(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_00, &val);
+	if (ret)
+		return ret;
+
+	val = FIELD_GET(MAX77759_CHGR_REG_CHG_CNFG_00_MODE, val);
+	if (val == MAX77759_CHGR_MODE_BUCK_ON &&
+	    (before != MAX77759_CHGR_MODE_BUCK_ON || msc_art(chg->dtls) == MSC_ART_KEINE))
+		return 0;
+
+	dev_warn_ratelimited(chg->dev, "still charging (mode 0x%x, state %u), stopping again\n",
+			     val, chg->dtls);
+	ret = regmap_write_bits(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_00,
+				MAX77759_CHGR_REG_CHG_CNFG_00_MODE, MAX77759_CHGR_MODE_BUCK_ON);
+	return ret ?: -EAGAIN;
+}
+
 static void msc_work_item(struct work_struct *work)
 {
 	struct max77759_charger *chg = container_of(work, struct max77759_charger, msc_work.work);
@@ -815,6 +849,7 @@ static void msc_work_item(struct work_struct *work)
 	enum max77759_chgr_mode mode_alt;
 	bool voll_alt;
 	int ret, warte, vi_alt;
+	bool rest;
 
 	guard(mutex)(&chg->msc_lock);
 
@@ -847,6 +882,7 @@ static void msc_work_item(struct work_struct *work)
 		if (aafv)
 			abzug = max77759_msc_aafv(&m->p, ret ? INT_MAX : chg->zyklen);
 		max77759_msc_neu(m, abzug);
+		chg->limit.paused = false;
 		WRITE_ONCE(chg->voll, false);
 		chg->neu = ret == -EAGAIN;
 		dev_info(chg->dev, "Laden: Eingang %d mA, %d Zyklen, Endspannung -%d mV\n",
@@ -871,9 +907,18 @@ static void msc_work_item(struct work_struct *work)
 	if (chg->neu)
 		warte = MSC_FEHLER_LANG_MS;
 
-	ret = msc_setzen(chg, m->fv_uv, chg->voll ? 0 : m->cc_ua);
+	/* charge limit: the battery rests, the input stays on and powers the phone */
+	rest = max77759_limit_rests(&chg->limit, chg->soc);
+	if (rest && !chg->neu)
+		warte = MSC_RUHE_MS;
+
+	ret = msc_setzen(chg, m->fv_uv, chg->voll || rest ? 0 : m->cc_ua);
+	if (!ret && rest)
+		ret = msc_check_rest(chg, mode_alt);
 	if (ret)
 		dev_err(chg->dev, "Laden: Einstellen gescheitert: %d\n", ret);
+	if (ret && rest)
+		warte = MSC_FEHLER_LANG_MS;
 
 	if (vi_alt != m->vbatt_idx || chg->voll != voll_alt || chg->mode != mode_alt) {
 		dev_info(chg->dev,
@@ -961,6 +1006,8 @@ static int msc_stand_show(struct seq_file *s, void *unused)
 		   m->letzte ? " (letzte)" : "", m->fv_uv / 1000, m->cc_ua / 1000);
 	seq_printf(s, "Zähler: CV %d, OV %d, Wechsel %d\n", m->cv_zahl, m->ov_zahl, m->wechsel_zahl);
 	seq_printf(s, "Alterung: -%d mV\n", m->aafv_uv / 1000);
+	seq_printf(s, "Limit: %d/%d %%%s\n", chg->limit.start, chg->limit.end,
+		   chg->limit.paused ? ", paused" : "");
 	seq_printf(s, "Gesetzt: %d mV, %d mA%s\n", chg->fv_mv, chg->cc_ua / 1000,
 		   chg->voll ? ", voll" : "");
 	return 0;
@@ -1010,6 +1057,9 @@ static int msc_probe(struct max77759_charger *chg)
 	chg->msc_an = true;
 
 	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
+	ret = devm_max77759_limit_init(dev, &chg->limit, &chg->msc_work);
 	if (ret)
 		return ret;
 	d = debugfs_create_dir("max77759-lader", NULL);

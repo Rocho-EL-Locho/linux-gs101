@@ -1,6 +1,6 @@
 # Changelog
 
-## 7.3.10-r335 (unreleased)
+## 7.3.10-r335 (2026-12-22)
 
 - Bluetooth runs at 4 Mbaud like on Android instead of 3 (`samsung_tty`, `hci_bcm`, device tree). Switching it on takes about
   2.0 instead of 2.4 s, most of which is loading the firmware.

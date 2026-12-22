@@ -241,10 +241,11 @@ static void test_bpp(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, m->r.icl_ua, 900000);
 	KUNIT_EXPECT_EQ(test, m->csps, 1);		/* only when it changes */
 
-	/* pad gone */
+	/* pad gone: one more look, then only the interrupt counts */
 	m->field = false;
 	mock_run(m, 1000);
 	KUNIT_EXPECT_EQ(test, m->r.state, P9412_IDLE);
+	KUNIT_EXPECT_EQ(test, p9412_step(&m->r), 0);
 	KUNIT_EXPECT_EQ(test, m->r.icl_ua, 0);
 	KUNIT_EXPECT_EQ(test, m->epts, 0);
 }
@@ -524,6 +525,16 @@ static void test_bus(struct kunit *test)
 		mock_run(m, 12000);
 		KUNIT_EXPECT_EQ_MSG(test, m->r.state, P9412_ONLINE, "%d failures", i);
 	}
+
+	/* the bus is blocked for a while: goes on without a new interrupt */
+	m->reads_fail = P9412_MISSES;
+	for (i = 1; i < P9412_MISSES; i++)
+		KUNIT_EXPECT_EQ(test, p9412_step(&m->r), P9412_MISS_MS);
+	KUNIT_EXPECT_EQ(test, p9412_step(&m->r), P9412_POLL_MS);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_IDLE);
+	KUNIT_EXPECT_EQ(test, m->r.icl_ua, 0);
+	mock_run(m, 1000);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_ONLINE);
 
 	/* it answers, but without measurements: ends soon, although the battery is hot */
 	m->no_vout = true;

@@ -686,7 +686,8 @@ static unsigned int p9412_step(struct p9412 *r)
 		}
 		dev_info(r->dev, "pad gone\n");
 		p9412_offline(r, P9412_IDLE);
-		return 0;
+		/* or only the bus was blocked: then no interrupt follows, look once more */
+		return P9412_POLL_MS;
 	}
 	r->misses = 0;
 

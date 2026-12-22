@@ -279,16 +279,21 @@ static void gs101_drm_commit_tail(struct drm_atomic_commit *state)
 		active = new_cs->active;
 		off = !active;
 	}
+	/*
+	 * Off or into hibernation: the DECON has been stopped above, nothing
+	 * needs the clocks any more. Before hw_done, so that the next commit
+	 * cannot have raised them already.
+	 */
 	if (active)
 		gs101_qos_raise(&req);
+	else if (off)
+		gs101_qos_idle();
 	drm_atomic_helper_commit_planes(drm, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
 	drm_atomic_helper_fake_vblank(state);
 	drm_atomic_helper_commit_hw_done(state);
 	drm_atomic_helper_wait_for_flip_done(drm, state);
 	if (active)
 		gs101_qos_lower(&req);
-	else if (off)
-		gs101_qos_idle();
 	drm_atomic_helper_cleanup_planes(drm, state);
 }
 

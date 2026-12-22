@@ -127,7 +127,7 @@ int gs101_plane_color(struct drm_atomic_commit *state, const struct drm_plane_st
 			matrix = true;
 			break;
 		case DRM_COLOROP_1D_LUT:
-			*why = "curve missing or not the same for R, G and B";
+			*why = "curve missing, falling or not the same for R, G and B";
 			if (!os->data || gs101_vg_lut(os->data->data, c->eotf))
 				return -EINVAL;
 			c->lut = true;

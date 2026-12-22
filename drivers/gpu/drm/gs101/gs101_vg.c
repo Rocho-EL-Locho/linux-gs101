@@ -99,7 +99,11 @@ int gs101_vg_csc_fixed(unsigned int fixed_matrix, u32 *csc)
 	return 0;
 }
 
-/* GS101_VG_LUT entries; -EINVAL if the hardware's one curve does not do for all colours */
+/*
+ * GS101_VG_LUT entries; -EINVAL if the hardware's one curve does not do for all
+ * colours. Nor may it fall: the last entry in the hardware is a height (see
+ * gs101_vg_lut_reg) without a sign, and all curves of Android rise.
+ */
 int gs101_vg_lut(const struct drm_color_lut32 *lut, u16 *eotf)
 {
 	unsigned int i;
@@ -110,15 +114,27 @@ int gs101_vg_lut(const struct drm_color_lut32 *lut, u16 *eotf)
 		if (r != drm_color_lut32_extract(lut[i].green, 16) ||
 		    r != drm_color_lut32_extract(lut[i].blue, 16))
 			return -EINVAL;
+		if (i && r < eotf[i - 1])
+			return -EINVAL;
 		eotf[i] = r;
 	}
 	return 0;
 }
 
-/* Point @i of @n evenly spread from 0 to @max */
-static u32 gs101_vg_point(unsigned int i, unsigned int n, u32 max)
+/*
+ * Entry @i of the @n entries of an axis with @n - 1 equal segments, together
+ * @total. Each entry is the start of a segment, except for the last one: that
+ * is the size of the last segment and not its end. All tables of Android are
+ * made like that (cal_common/exynos_hdr_lut.h, libdisplaycolor.so), and all
+ * segments on the x axis have a power of two as their width.
+ */
+static u32 gs101_vg_entry(unsigned int i, unsigned int n, u32 total)
 {
-	return i < n ? DIV_ROUND_CLOSEST(i * max, n - 1) : 0;
+	if (i >= n)
+		return 0;
+	if (i == n - 1)
+		return total - DIV_ROUND_CLOSEST((i - 1) * total, n - 1);
+	return DIV_ROUND_CLOSEST(i * total, n - 1);
 }
 
 /*
@@ -128,28 +144,30 @@ static u32 gs101_vg_point(unsigned int i, unsigned int n, u32 max)
  */
 void gs101_vg_lut_reg(unsigned int i, const u16 *eotf, u16 *off, u32 *val)
 {
-	u32 max = 1023;		/* EOTF in, OETF out: 10 bits */
 	unsigned int n;
+	u32 total;
 
 	if (i < 65) {
 		*off = HDR_EOTF_POSX(i);
 		n = GS101_VG_LUT;
+		total = 1024;		/* 128 segments of 8 */
 	} else if (i < 65 + 129) {
 		i -= 65;
 		*off = HDR_EOTF_POSY(i);
-		*val = eotf[i];
+		*val = i < GS101_VG_LUT - 1 ? eotf[i] : eotf[i] - eotf[i - 1];
 		return;
 	} else if (i < 65 + 129 + 17) {
 		i -= 65 + 129;
 		*off = HDR_OETF_POSX(i);
 		n = GS101_VG_OETF;
-		max = 65535;
+		total = 65536;		/* 32 segments of 2048 */
 	} else {
 		i -= 65 + 129 + 17;
 		*off = HDR_OETF_POSY(i);
 		n = GS101_VG_OETF;
+		total = 1023;
 	}
-	*val = gs101_vg_point(2 * i, n, max) | gs101_vg_point(2 * i + 1, n, max) << 16;
+	*val = gs101_vg_entry(2 * i, n, total) | gs101_vg_entry(2 * i + 1, n, total) << 16;
 }
 
 /*

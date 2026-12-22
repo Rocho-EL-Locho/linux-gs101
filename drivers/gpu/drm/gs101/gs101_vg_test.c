@@ -685,12 +685,33 @@ static void gs101_test_bts(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, n.mif_level, 0U);
 }
 
+/*
+ * One axis pair of the HDR block as the hardware sees it: segment by its start,
+ * the last entries are width and height, the division is a shift.
+ */
+static u32 vg_curve(struct kunit *test, const u32 *x, const u32 *y, unsigned int n, u32 in)
+{
+	unsigned int i = n - 2;
+	u32 w, h;
+
+	while (i && x[i] > in)
+		i--;
+	w = i == n - 2 ? x[n - 1] : x[i + 1] - x[i];
+	h = i == n - 2 ? y[n - 1] : y[i + 1] - y[i];
+	KUNIT_EXPECT_TRUE(test, is_power_of_2(w));
+	KUNIT_EXPECT_LT(test, in - x[i], w);
+	return y[i] + ((in - x[i]) * h >> ilog2(w));
+}
+
 static void gs101_test_vg_lut(struct kunit *test)
 {
+	/* as read back from the registers; packed entries with one to spare */
+	u32 ex[130], ox[34], oy[34], *ey, in, out;
 	struct drm_color_lut32 *lut;
 	bool *seen;
 	u16 *eotf;
 	unsigned int i;
+	u32 *regs;
 	u16 off;
 	u32 val;
 
@@ -700,6 +721,8 @@ static void gs101_test_vg_lut(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, lut);
 	KUNIT_ASSERT_NOT_NULL(test, eotf);
 	KUNIT_ASSERT_NOT_NULL(test, seen);
+	regs = kunit_kcalloc(test, 0x400 / 4, sizeof(*regs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
 
 	for (i = 0; i < GS101_VG_LUT; i++) {
 		lut[i].red = div_u64((u64)i * U32_MAX, GS101_VG_LUT - 1);
@@ -715,6 +738,14 @@ static void gs101_test_vg_lut(struct kunit *test)
 	lut[64].blue -= 1 << 17;
 	KUNIT_EXPECT_EQ(test, gs101_vg_lut(lut, eotf), -EINVAL);
 	lut[64].blue = lut[64].red;
+	/* a flat piece is fine, a falling one is not */
+	lut[64] = lut[63];
+	KUNIT_EXPECT_EQ(test, gs101_vg_lut(lut, eotf), 0);
+	lut[64] = lut[62];
+	KUNIT_EXPECT_EQ(test, gs101_vg_lut(lut, eotf), -EINVAL);
+	lut[64].red = 0x7fffffff;
+	lut[64].green = lut[64].red;
+	lut[64].blue = lut[64].red;
 	KUNIT_ASSERT_EQ(test, gs101_vg_lut(lut, eotf), 0);
 
 	/* every register from EOTF_POSX and OETF_POSX to the end exactly once */
@@ -723,6 +754,7 @@ static void gs101_test_vg_lut(struct kunit *test)
 		KUNIT_ASSERT_LT(test, off, 0x400);
 		KUNIT_ASSERT_FALSE(test, seen[off / 4]);
 		seen[off / 4] = true;
+		regs[off / 4] = val;
 	}
 	for (off = 0; off < 0x400; off += 4)
 		KUNIT_EXPECT_EQ(test, seen[off / 4], off >= 0x00c && off <= 0x398);
@@ -732,19 +764,35 @@ static void gs101_test_vg_lut(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, val, 8U << 16);
 	gs101_vg_lut_reg(64, eotf, &off, &val);
 	KUNIT_EXPECT_EQ(test, off, 0x194);
-	KUNIT_EXPECT_EQ(test, val, 1023U);
+	KUNIT_EXPECT_EQ(test, val, 8U);
 	gs101_vg_lut_reg(65 + 128, eotf, &off, &val);
 	KUNIT_EXPECT_EQ(test, off, 0x398);
-	KUNIT_EXPECT_EQ(test, val, 65535U);
+	KUNIT_EXPECT_EQ(test, val, 65535U - eotf[127]);
 	gs101_vg_lut_reg(65 + 129 + 16, eotf, &off, &val);
 	KUNIT_EXPECT_EQ(test, off, 0x04c);
-	KUNIT_EXPECT_EQ(test, val, 65535U);
+	KUNIT_EXPECT_EQ(test, val, 2048U);
 	gs101_vg_lut_reg(65 + 129 + 17, eotf, &off, &val);
 	KUNIT_EXPECT_EQ(test, off, 0x050);
 	KUNIT_EXPECT_EQ(test, val, 32U << 16);
 	gs101_vg_lut_reg(GS101_VG_LUT_REGS - 1, eotf, &off, &val);
 	KUNIT_EXPECT_EQ(test, off, 0x090);
-	KUNIT_EXPECT_EQ(test, val, 1023U);
+	KUNIT_EXPECT_EQ(test, val, 32U);
+
+	/* the straight line must come out as one, over all 10-bit values */
+	for (i = 0; i < ARRAY_SIZE(ex); i++)
+		ex[i] = regs[HDR_EOTF_POSX(i / 2) / 4] >> (i & 1 ? 16 : 0) & 0xffff;
+	for (i = 0; i < ARRAY_SIZE(ox); i++) {
+		ox[i] = regs[HDR_OETF_POSX(i / 2) / 4] >> (i & 1 ? 16 : 0) & 0xffff;
+		oy[i] = regs[HDR_OETF_POSY(i / 2) / 4] >> (i & 1 ? 16 : 0) & 0xffff;
+	}
+	ey = &regs[HDR_EOTF_POSY(0) / 4];
+	for (in = 0; in < 1024; in++) {
+		out = vg_curve(test, ex, ey, GS101_VG_LUT, in);
+		KUNIT_EXPECT_LE(test, out, 65535);
+		out = vg_curve(test, ox, oy, GS101_VG_OETF, out);
+		KUNIT_EXPECT_LE(test, out, in);
+		KUNIT_EXPECT_GE(test, out + 2, in);
+	}
 }
 
 static void gs101_test_vg_fixed_matrix(struct kunit *test)

@@ -44,6 +44,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/seq_file.h>
+#include <linux/string_choices.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
@@ -918,7 +919,11 @@ static bool p9412_hw_otg(struct p9412 *r)
 
 static void p9412_hw_power(struct p9412 *r, bool on)
 {
-	gpiod_set_value_cansleep(r->vbus, on);
+	int ret = gpiod_set_value_cansleep(r->vbus, on);
+
+	/* the charger does not use the receiver then, but it stays on the pad */
+	if (ret)
+		dev_err(r->dev, "switching the receiver %s failed: %d\n", str_on_off(on), ret);
 }
 
 static void p9412_hw_changed(struct p9412 *r)

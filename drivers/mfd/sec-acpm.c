@@ -11,6 +11,7 @@
 #include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/firmware/samsung/exynos-acpm-protocol.h>
+#include <linux/mfd/core.h>
 #include <linux/mfd/samsung/core.h>
 #include <linux/mfd/samsung/rtc.h>
 #include <linux/mfd/samsung/s2mpg10.h>
@@ -573,6 +574,9 @@ static void gs101_meter_dbg_add(struct device *dev, struct regmap *map)
 			    &gs101_meter_dbg_fops);
 }
 
+static const struct mfd_cell s2mpg11_ntc_cell =
+	MFD_CELL_OF("s2mpg11-thermal", NULL, NULL, 0, 0, "google,gs101-spmic-thermal");
+
 static int sec_pmic_acpm_probe(struct platform_device *pdev)
 {
 	struct regmap *regmap_common, *regmap_pmic, *regmap;
@@ -580,6 +584,7 @@ static int sec_pmic_acpm_probe(struct platform_device *pdev)
 	struct sec_pmic_acpm_shared_bus_context *shared_ctx;
 	struct acpm_handle *acpm;
 	struct device *dev = &pdev->dev;
+	struct device_node *ntc;
 	int ret, irq;
 
 	pdata = device_get_match_data(dev);
@@ -631,6 +636,19 @@ static int sec_pmic_acpm_probe(struct platform_device *pdev)
 
 	if (device_property_read_bool(dev, "wakeup-source"))
 		devm_device_init_wakeup(dev);
+
+	/*
+	 * Local (Pixel 6): thermistors at the meter block, only where the device
+	 * tree describes them. The regulators must not go away because of them.
+	 */
+	ntc = of_get_compatible_child(dev->of_node, "google,gs101-spmic-thermal");
+	if (ntc) {
+		of_node_put(ntc);
+		ret = devm_mfd_add_devices(dev, PLATFORM_DEVID_NONE, &s2mpg11_ntc_cell, 1,
+					   NULL, 0, NULL);
+		if (ret)
+			dev_warn(dev, "no thermistors: %d\n", ret);
+	}
 
 	return 0;
 }

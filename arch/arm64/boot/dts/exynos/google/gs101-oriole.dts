@@ -127,6 +127,58 @@
 	};
 };
 
+/*
+ * Thermistors at the sub-PMIC (local), channels as on Android; channel 3 is not
+ * connected. Android's names are in the comments. No trip points and no
+ * polling: a value is only read when somebody asks. Kill switch: status
+ * "disabled" on s2mpg11_ntc.
+ */
+&s2mpg11 {
+	s2mpg11_ntc: thermal-sensor {
+		compatible = "google,gs101-spmic-thermal";
+		#thermal-sensor-cells = <1>;
+	};
+};
+
+/ {
+	thermal-zones {
+		neutral-thermal {
+			/* neutral_therm */
+			thermal-sensors = <&s2mpg11_ntc 0>;
+		};
+
+		quiet-thermal {
+			/* quiet_therm */
+			thermal-sensors = <&s2mpg11_ntc 1>;
+		};
+
+		qi-thermal {
+			/* qi_therm */
+			thermal-sensors = <&s2mpg11_ntc 2>;
+		};
+
+		usb-pwr2-thermal {
+			/* usb_pwr_therm2 */
+			thermal-sensors = <&s2mpg11_ntc 4>;
+		};
+
+		disp-thermal {
+			/* disp_therm */
+			thermal-sensors = <&s2mpg11_ntc 5>;
+		};
+
+		usb-pwr-thermal {
+			/* usb_pwr_therm */
+			thermal-sensors = <&s2mpg11_ntc 6>;
+		};
+
+		gnss-tcxo-thermal {
+			/* gnss_tcxo_therm */
+			thermal-sensors = <&s2mpg11_ntc 7>;
+		};
+	};
+};
+
 &cont_splash_mem {
 	reg = <0x0 0xfac00000 (1080 * 2400 * 4)>;
 	/*

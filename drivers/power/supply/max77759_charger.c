@@ -588,12 +588,14 @@ static int enable_chgin_otg(struct regulator_dev *rdev)
 
 	/* no wireless charging next to the 5 V output */
 	if (chg->wlc_there) {
+		/* waits for the lock; also puts things right when the following fails */
+		mod_delayed_work(system_percpu_wq, &chg->psy_work, 0);
 		ret = charger_select_input(chg, MAX77759_CHGR_REG_CHG_CNFG_12_CHGINSEL);
-		if (ret)
-			return ret;
+		/* even after an error: no charging before the input has been chosen again */
 		if (source_wireless(chg))
 			WRITE_ONCE(chg->source, MAX77759_SOURCE_NONE);
-		mod_delayed_work(system_percpu_wq, &chg->psy_work, 0);
+		if (ret)
+			return ret;
 	}
 
 	/* gs101_otg_bypass_enable(): 5,0 V */

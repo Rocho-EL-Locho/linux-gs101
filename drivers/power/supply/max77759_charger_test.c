@@ -392,6 +392,32 @@ static void chg_test_otg(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, chg_insel(m), MAX77759_CHGR_REG_CHG_CNFG_12_CHGINSEL);
 }
 
+/* the bus fails while the 5 V output is being switched on, at any access */
+static void chg_test_otg_error(struct kunit *test)
+{
+	struct chg_mock *m = chg_new(test, true);
+	int i;
+
+	for (i = 1; i < 12; i++) {
+		int ret;
+
+		chg_pad(m, 700000);
+		chg_steps(m, 10);
+		KUNIT_ASSERT_EQ(test, chg_insel(m), MAX77759_CHGR_REG_CHG_CNFG_12_WCINSEL);
+		cancel_delayed_work(&m->chg.psy_work);
+
+		m->fail = i;
+		ret = enable_chgin_otg(&m->rdev);
+		m->fail = 0;
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&m->chg.psy_work));
+		KUNIT_EXPECT_EQ(test, charger_set_mode(&m->chg, MAX77759_CHGR_MODE_CHG_BUCK_ON),
+				-EBUSY);
+		if (!ret)
+			disable_chgin_otg(&m->rdev);
+		m->chg.otg_end = jiffies;
+	}
+}
+
 /* a dead bus: never give up while the chip may still charge or a receiver is there */
 static void chg_test_dead_bus(struct kunit *test)
 {
@@ -514,6 +540,7 @@ static struct kunit_case chg_cases[] = {
 	KUNIT_CASE(chg_test_wireless),
 	KUNIT_CASE(chg_test_usb_wins),
 	KUNIT_CASE(chg_test_otg),
+	KUNIT_CASE(chg_test_otg_error),
 	KUNIT_CASE(chg_test_dead_bus),
 	KUNIT_CASE(chg_test_dead_bus_wireless),
 	KUNIT_CASE(chg_test_random),

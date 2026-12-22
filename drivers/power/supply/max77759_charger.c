@@ -1180,7 +1180,8 @@ static int wireless_state(struct max77759_charger *chg, struct power_supply *wlc
 
 	scoped_guard(mutex, &chg->lock) {
 		st->otg = chg->mode == MAX77759_CHGR_MODE_OTG_BOOST_ON;
-		st->wlc_present = !time_before(jiffies, chg->otg_end);
+		/* wireless charging needs the table with the battery temperature */
+		st->wlc_present = chg->msc_an && !time_before(jiffies, chg->otg_end);
 	}
 
 	ret = regmap_read(chg->regmap, MAX77759_CHGR_REG_CHG_DETAILS_00, &val);
@@ -1283,8 +1284,7 @@ static void psy_work_item(struct work_struct *work)
 
 	ret = usb_grenze(chg, &st.usb_ua);
 
-	/* wireless charging needs the table with the battery temperature */
-	if (chg->msc_an && READ_ONCE(chg->wlc_there))
+	if (READ_ONCE(chg->wlc_there))
 		wlc = power_supply_get_by_name(P9412_PSY_NAME);
 	if (wlc && !ret)
 		ret = wireless_state(chg, wlc, &st);
@@ -1317,7 +1317,7 @@ static void psy_work_item(struct work_struct *work)
 	/* next step of the ramp or end of the pause after the 5 V output */
 	if (in.source == MAX77759_SOURCE_WIRELESS && chg->wlc_ua < in.ua)
 		schedule_delayed_work(&chg->psy_work, msecs_to_jiffies(MAX77759_RAMP_MS));
-	else if (wlc && !st.otg && !st.wlc_present)
+	else if (wlc && chg->msc_an && !st.otg && !st.wlc_present)
 		schedule_delayed_work(&chg->psy_work, msecs_to_jiffies(OTG_HOLD_MS));
 
 	scoped_guard(mutex, &chg->retry_lock) {

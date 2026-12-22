@@ -329,6 +329,26 @@ static void chg_test_wireless(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, chg_mode(m), MAX77759_CHGR_MODE_OFF);
 }
 
+/* without the table nobody watches the battery: the receiver stays off, USB works */
+static void chg_test_no_table(struct kunit *test)
+{
+	struct chg_mock *m = chg_new(test, true);
+
+	m->chg.msc_an = false;
+	m->wlc_allowed = 1;
+	chg_pad(m, 700000);
+	chg_steps(m, 5);
+	KUNIT_EXPECT_EQ(test, m->wlc_allowed, 0);
+	KUNIT_EXPECT_EQ(test, chg_mode(m), MAX77759_CHGR_MODE_OFF);
+	KUNIT_EXPECT_EQ(test, chg_insel(m), MAX77759_CHGR_REG_CHG_CNFG_12_CHGINSEL);
+	KUNIT_EXPECT_FALSE(test, chg_queued(m));
+
+	chg_usb(m, 3000000);
+	chg_step(m);
+	KUNIT_EXPECT_EQ(test, chg_mode(m), MAX77759_CHGR_MODE_CHG_BUCK_ON);
+	KUNIT_EXPECT_EQ(test, m->wlc_allowed, 0);
+}
+
 static void chg_test_usb_wins(struct kunit *test)
 {
 	struct chg_mock *m = chg_new(test, true);
@@ -563,6 +583,7 @@ static void chg_test_random(struct kunit *test)
 static struct kunit_case chg_cases[] = {
 	KUNIT_CASE(chg_test_usb_only),
 	KUNIT_CASE(chg_test_wireless),
+	KUNIT_CASE(chg_test_no_table),
 	KUNIT_CASE(chg_test_usb_wins),
 	KUNIT_CASE(chg_test_otg),
 	KUNIT_CASE(chg_test_otg_error),

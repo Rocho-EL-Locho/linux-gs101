@@ -224,6 +224,9 @@ static void gs101_test_vg_check(struct kunit *test)
 	VG_BAD(f.addr_y = 0);
 	VG_BAD(f.addr_y = 0xFFFFF000);
 	VG_BAD(f.addr_c = 0x100000000ULL);
+	VG_BAD(f.addr_y += 8);
+	VG_BAD(f.addr_c += 2);
+	VG_GOOD(f.addr_y += 16; f.addr_c += 16);
 
 	/* 90 degrees: the scaling limits apply to the turned source */
 	VG_GOOD(f.rot = GS101_VG_ROT; f.dst_y = 240; f.dst_h = 1920);

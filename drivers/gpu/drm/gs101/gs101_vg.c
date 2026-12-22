@@ -312,6 +312,16 @@ int gs101_vg_check(const struct gs101_vg_frame *f, u32 mode_w, u32 mode_h,
 	    gs101_dpp_check_addr(f->addr_c, (u64)f->pitch_c * f->buf_h / 2))
 		return -EINVAL;
 
+	/*
+	 * The offsets of the planes come from userspace unchecked. The hardware
+	 * knows an error for a wrong base address (IDMA_CFG_ERR_BASE_ADDR_Y8/_C8),
+	 * but what it accepts is not documented, and Android's driver relies on
+	 * gralloc. The planes of our video codec start at multiples of 1024.
+	 */
+	*why = "address alignment";
+	if ((f->addr_y | f->addr_c) & (GS101_VG_ADDR_ALIGN - 1))
+		return -EINVAL;
+
 	*why = NULL;
 	return 0;
 }

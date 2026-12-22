@@ -84,6 +84,7 @@ struct gs101_vg_color {
 #define GS101_VG_BUF_H_MAX	8190
 #define GS101_VG_DST_MIN	16
 #define GS101_VG_DST_MAX	4096
+#define GS101_VG_ADDR_ALIGN	16	/* one beat on the bus, see gs101_vg_check() */
 #define GS101_VG_SCALE_DOWN	4
 #define GS101_VG_SCALE_UP	8
 

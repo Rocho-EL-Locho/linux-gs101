@@ -340,4 +340,7 @@
 #define DPP_H_COEF(n, s, x)		(0x2A0 + (n) * 0x4 + (s) * 0x24 + (x) * 0x1B0)
 #define DPP_V_COEF(n, s, x)		(0x210 + (n) * 0x4 + (s) * 0x24 + (x) * 0x1B0)
 
+/* HDR block of L1 (0x1C0E1000); never read 0x0 (version), Android does not either */
+#define HDR_COM_CTRL			0x0004
+
 #endif

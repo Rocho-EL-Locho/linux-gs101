@@ -53,6 +53,10 @@ struct gs101_dpp {
 	void __iomem *dpp;
 	phys_addr_t dma_phys;
 	phys_addr_t dpp_phys;
+	/* Phase 5f: video channel L1 with HDR block, NULL = not in the DT */
+	void __iomem *vg_dma;
+	void __iomem *vg_dpp;
+	void __iomem *vg_hdr;
 	struct gs101_pd pd;		/* Phase 5d.2: domains DPU/DISP */
 	struct device_link *decon_link;	/* 5e.3 Schritt 3: DPP → DECON (Runtime-PM) */
 	struct drm_plane plane;
@@ -139,6 +143,63 @@ static int gs101_dpp_regs_show(struct seq_file *s, void *data)
 			  gs101_dpp_dma_ranges, ARRAY_SIZE(gs101_dpp_dma_ranges));
 	gs101_dump_ranges(s, "DPP_L0", dpp->dpp, dpp->dpp_phys,
 			  gs101_dpp_dpp_ranges, ARRAY_SIZE(gs101_dpp_dpp_ranges));
+	gs101_pd_idle(&dpp->pd);
+	return 0;
+}
+
+/*
+ * Phase 5f step 1: L1 is only read, register by register and only those that
+ * Android dumps as well (dma_dump_regs/dpp_dump_regs, cal_9845/dpp_reg.c:
+ * 1094-1161). L0 next to it for comparison. The security registers decide
+ * whether the DMA of L1 may read at all: 1 = non-secure as on L0. Reading
+ * never powers on the domain.
+ */
+static int gs101_dpp1_show(struct seq_file *s, void *data)
+{
+	struct gs101_dpp *dpp = dev_get_drvdata(s->private);
+	static const struct {
+		const char *name;
+		u32 reg;
+		bool dma;
+	} regs[] = {
+		{ "RDMA_ENABLE           ", RDMA_ENABLE, true },
+		{ "RDMA_IRQ              ", RDMA_IRQ, true },
+		{ "RDMA_IN_CTRL_0        ", RDMA_IN_CTRL_0, true },
+		{ "RDMA_BASEADDR_Y8      ", RDMA_BASEADDR_Y8, true },
+		{ "RDMA_MST_SECURITY     ", RDMA_MST_SECURITY, true },
+		{ "RDMA_SLV_SECURITY     ", RDMA_SLV_SECURITY, true },
+		{ "RDMA_CONFIG_ERR_STATUS", RDMA_CONFIG_ERR_STATUS, true },
+		{ "DPP_COM_TZPC          ", DPP_COM_TZPC, false },
+		{ "DPP_COM_IO_CON        ", DPP_COM_IO_CON, false },
+	};
+	unsigned int i;
+
+	if (!gs101_pd_active(&dpp->pd)) {
+		seq_puts(s, "# Domäne aus: Register nicht gelesen\n");
+		return 0;
+	}
+	seq_puts(s, "#                       L0         L1\n");
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		seq_printf(s, "%s 0x%08x 0x%08x\n", regs[i].name,
+			   readl((regs[i].dma ? dpp->dma : dpp->dpp) + regs[i].reg),
+			   readl((regs[i].dma ? dpp->vg_dma : dpp->vg_dpp) + regs[i].reg));
+	gs101_pd_idle(&dpp->pd);
+	return 0;
+}
+
+/*
+ * The HDR block apart: Android never dumps it. COM_CTRL is the one register it
+ * reads anyway (hdr_write_mask, cal_9845/hdr_reg.c:43-49).
+ */
+static int gs101_dpp1_hdr_show(struct seq_file *s, void *data)
+{
+	struct gs101_dpp *dpp = dev_get_drvdata(s->private);
+
+	if (!gs101_pd_active(&dpp->pd)) {
+		seq_puts(s, "# Domäne aus: Register nicht gelesen\n");
+		return 0;
+	}
+	seq_printf(s, "HDR_COM_CTRL 0x%08x\n", readl(dpp->vg_hdr + HDR_COM_CTRL));
 	gs101_pd_idle(&dpp->pd);
 	return 0;
 }
@@ -445,6 +506,23 @@ static const struct component_ops gs101_dpp_component_ops = {
 	.bind = gs101_dpp_bind,
 };
 
+/* Phase 5f: without the regions of L1 in the DT everything stays as with L0 alone */
+static int gs101_dpp_map_vg(struct platform_device *pdev, struct gs101_dpp *dpp)
+{
+	phys_addr_t phys;
+
+	if (!platform_get_resource_byname(pdev, IORESOURCE_MEM, "dma1"))
+		return 0;
+	dpp->vg_dma = gs101_map(pdev, "dma1", &phys);
+	if (IS_ERR(dpp->vg_dma))
+		return PTR_ERR(dpp->vg_dma);
+	dpp->vg_dpp = gs101_map(pdev, "dpp1", &phys);
+	if (IS_ERR(dpp->vg_dpp))
+		return PTR_ERR(dpp->vg_dpp);
+	dpp->vg_hdr = gs101_map(pdev, "hdr1", &phys);
+	return PTR_ERR_OR_ZERO(dpp->vg_hdr);
+}
+
 static int gs101_dpp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -505,6 +583,18 @@ static int gs101_dpp_probe(struct platform_device *pdev)
 				    gs101_dpp_regs_show);
 	debugfs_create_x32("dpp_format_override", 0600, gs101_debugfs_root,
 			   &dpp->format_override);
+	/* Never keep the display from starting because of L1: log and go on without it */
+	ret = gs101_dpp_map_vg(pdev, dpp);
+	if (ret) {
+		dev_warn(dev, "Videokanal L1 nicht nutzbar: %d\n", ret);
+		dpp->vg_dma = NULL;
+	}
+	if (dpp->vg_dma) {
+		debugfs_create_devm_seqfile(dev, "dpp1", gs101_debugfs_root,
+					    gs101_dpp1_show);
+		debugfs_create_devm_seqfile(dev, "dpp1-hdr", gs101_debugfs_root,
+					    gs101_dpp1_hdr_show);
+	}
 	return component_add(dev, &gs101_dpp_component_ops);
 }
 

@@ -277,24 +277,65 @@ static void test_monitor(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, m->r.watch);
 	KUNIT_EXPECT_EQ(test, m->r.vout_mv, 9000);
 
-	/* neither USB nor heat makes it write or switch anything */
-	m->temp = 500;
-	mock_run(m, 60000);
+	/* USB and heat cut the power, without a word to the pad */
 	m->r.allowed = false;
 	p9412_step(&m->r);
 	KUNIT_EXPECT_EQ(test, m->r.state, P9412_OFF);
-	KUNIT_EXPECT_EQ(test, m->writes, 0);
-	KUNIT_EXPECT_TRUE(test, m->vbus);
-
-	/* the switch only counts from the next session on */
-	m->temp = 250;
+	KUNIT_EXPECT_FALSE(test, m->vbus);
 	m->r.allowed = true;
+	mock_run(m, 5000);
+	KUNIT_EXPECT_TRUE(test, m->vbus);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_ONLINE);
+	m->temp = 500;
+	mock_run(m, 60000);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_OFF);
+	KUNIT_EXPECT_FALSE(test, m->vbus);
+	KUNIT_EXPECT_EQ(test, m->writes, 0);
+
+	/* switching it off only counts from the next session on */
+	m->temp = 250;
 	mock_run(m, 60000);
 	KUNIT_EXPECT_EQ(test, m->r.state, P9412_ONLINE);
 	monitor = false;
 	mock_run(m, 20000);
 	KUNIT_EXPECT_TRUE(test, m->r.watch);
 	KUNIT_EXPECT_EQ(test, m->writes, 0);
+	m->r.events = P9412_INT_VRECTON;
+	mock_run(m, 5000);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_ONLINE);
+	KUNIT_EXPECT_FALSE(test, m->r.watch);
+
+	/* switching it on ends charging with the next step and goes on watching */
+	monitor = true;
+	KUNIT_EXPECT_EQ(test, p9412_step(&m->r), P9412_BOOT_MS);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_OFF);
+	KUNIT_EXPECT_EQ(test, m->r.icl_ua, 0);
+	KUNIT_EXPECT_EQ(test, m->epts, 3);
+	KUNIT_EXPECT_FALSE(test, m->vbus);
+	mock_run(m, 5000);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_ONLINE);
+	KUNIT_EXPECT_TRUE(test, m->r.watch);
+}
+
+/* min_level = 4 switches the receiver off at once and for as long as it is set */
+static void test_off_switch(struct kunit *test)
+{
+	struct p9412_mock *m = mock_new(test);
+
+	mock_pad(m, P9412_MODE_BPP, 0, 0, 5000);
+	mock_run(m, 1000);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_ONLINE);
+	min_level = P9412_LEVELS;
+	mock_run(m, P9412_POLL_MS);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_OFF);
+	KUNIT_EXPECT_FALSE(test, m->vbus);
+	mock_run(m, 10 * 60 * 1000);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_OFF);
+	KUNIT_EXPECT_FALSE(test, m->vbus);
+	min_level = 3;
+	mock_run(m, 40000);
+	KUNIT_EXPECT_EQ(test, m->r.state, P9412_ONLINE);
+	KUNIT_EXPECT_EQ(test, m->r.icl_ua, 100000);
 }
 
 static void test_usb(struct kunit *test)
@@ -572,6 +613,7 @@ static struct kunit_case p9412_cases[] = {
 	KUNIT_CASE(test_bpp),
 	KUNIT_CASE(test_epp),
 	KUNIT_CASE(test_monitor),
+	KUNIT_CASE(test_off_switch),
 	KUNIT_CASE(test_usb),
 	KUNIT_CASE(test_temperature),
 	KUNIT_CASE(test_faults),

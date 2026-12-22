@@ -140,6 +140,8 @@
 /*
  * Only watch until the test plan has been done on the phone: report the pad and
  * its values, but write nothing except interrupt bits and never report ONLINE.
+ * USB, the 5 V output and our limits still cut the power of the receiver. Setting
+ * it while charging ends the transfer with the next step, within 5 s.
  */
 static bool monitor = true;
 module_param(monitor, bool, 0644);
@@ -147,7 +149,7 @@ MODULE_PARM_DESC(monitor, "Only watch the pad, do not charge (default: yes)");
 
 static unsigned int min_level = 1;
 module_param(min_level, uint, 0644);
-MODULE_PARM_DESC(min_level, "Thermal step that always applies: 0 = none, 1 = 500 mA (default), 2 = 250 mA, 3 = 100 mA");
+MODULE_PARM_DESC(min_level, "Thermal step that always applies: 0 = none, 1 = 500 mA (default), 2 = 250 mA, 3 = 100 mA, 4 = receiver off");
 
 enum p9412_state {
 	P9412_OFF,		/* USB, 5 V output, temperature or fault */
@@ -208,7 +210,7 @@ struct p9412 {
 	struct mutex lock;	/* protects the following */
 	enum p9412_state state;
 	bool allowed;		/* by the charger */
-	bool watch;		/* monitor, fixed for one session */
+	bool watch;		/* monitor; only switched off between sessions */
 	u16 events;
 	u64 since;		/* start of the state */
 	u64 hold;		/* stay off until then */
@@ -391,12 +393,13 @@ static void p9412_off(struct p9412 *r, u8 reason, unsigned int hold_ms)
 	if (r->state == P9412_OFF)
 		return;
 
-	/* first tell the charger, then cut the power */
+	/*
+	 * First tell the charger, then cut the power. While only watching, there
+	 * are no words to the pad, but Android's rule still holds that the receiver
+	 * is off next to USB (b/202526678), and so do our limits.
+	 */
 	p9412_offline(r, P9412_OFF);
-	if (r->watch)
-		return;
-
-	if (!p9412_read8(r, P9412_MODE_REG, &mode)) {
+	if (!r->watch && !p9412_read8(r, P9412_MODE_REG, &mode)) {
 		p9412_send_ept(r, reason);
 		/* no more load modulation; fails when the power is gone already */
 		regmap_write(r->regmap, P9412_CMFET_REG, P9412_CMFET_ALL_OFF);
@@ -602,8 +605,11 @@ static unsigned int p9412_online(struct p9412 *r, u16 events, u64 now)
 
 	l->level = p9412_level(r);
 	if (l->level >= P9412_LEVELS) {
-		dev_info(r->dev, "battery at %d.%d degrees, wireless charging pauses\n",
-			 r->batt_temp / 10, abs(r->batt_temp % 10));
+		if (r->batt_level >= P9412_LEVELS)
+			dev_info(r->dev, "battery at %d.%d degrees, wireless charging pauses\n",
+				 r->batt_temp / 10, abs(r->batt_temp % 10));
+		else
+			dev_info(r->dev, "receiver switched off with min_level\n");
 		p9412_off(r, P9412_EPT_UNKNOWN, P9412_HOLD_MS);
 		return P9412_HOLD_MS;
 	}
@@ -634,8 +640,13 @@ static unsigned int p9412_step(struct p9412 *r)
 
 	/* a packet of the pad counts as soon as we are online */
 	r->events = r->state < P9412_ONLINE ? events & P9412_INT_PPRCVD : 0;
-	if (r->state <= P9412_FIELD)
+	if (r->state <= P9412_FIELD) {
 		r->watch = READ_ONCE(monitor);
+	} else if (READ_ONCE(monitor) && !r->watch) {
+		/* the switch has to work while charging, too */
+		p9412_off(r, P9412_EPT_UNKNOWN, 0);
+		return P9412_BOOT_MS;
+	}
 
 	if (!r->allowed || r->ops->otg(r)) {
 		p9412_off(r, P9412_EPT_RESTART, 0);

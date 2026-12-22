@@ -1818,6 +1818,7 @@ static struct bcm_device_data cyw4373a0_device_data = {
  */
 static struct bcm_device_data bcm4389_device_data = {
 	.drive_rts_on_open = true,
+	.no_uart_clock_set = true,	/* Android sends only the baud rate, also for 4 Mbaud */
 	.bdaddr_from_chosen = true,
 	.wie_android = true,
 };

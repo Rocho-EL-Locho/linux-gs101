@@ -312,6 +312,34 @@
 	};
 };
 
+/*
+ * ST21NFCD, lines as in Google's gs101-whitefin-nfc.dtsi. The bus is shared
+ * with the camera PMIC and the flash LED. The supply ldo31m is always on (see
+ * there); the clock runs only while NFC is in use. The secure elements are
+ * left out on purpose, as is the idle output of the chip (gpp26-2, only used
+ * for statistics on Android) and its clock request (gpp26-4).
+ */
+&hsi2c_7 {
+	nfc@8 {
+		compatible = "st,st21nfcd";
+		reg = <0x08>;
+		interrupts-extended = <&gpa8 0 IRQ_TYPE_LEVEL_HIGH>;
+		reset-gpios = <&gpp24 2 GPIO_ACTIVE_LOW>;
+		clocks = <&clkout>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&nfc_rst>;
+	};
+};
+
+&pinctrl_peric1 {
+	/* no function here, the driver takes the level over from the bootloader */
+	nfc_rst: nfc-rst-pins {
+		samsung,pins = "gpp24-2";
+		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+		samsung,pin-pud-pdn = <GS101_PIN_PULL_UP>;
+	};
+};
+
 &decon0 {
 	/* 5e.3 Schritt 4: Bootbild 1:1 hinter der SysMMU (iommu-addresses oben) */
 	memory-region = <&cont_splash_mem>;

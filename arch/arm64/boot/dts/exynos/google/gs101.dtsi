@@ -2443,6 +2443,12 @@
 			ranges = <0x0 0x17460000 0x10000>;
 			google,pmu-intr-gen-syscon = <&pmu_intr_gen>;
 
+			clkout: clkout {
+				compatible = "google,gs101-clkout";
+				#clock-cells = <0>;
+				clocks = <&ext_24_5m>;
+			};
+
 			poweroff: syscon-poweroff {
 				compatible = "syscon-poweroff";
 				offset = <0x3e9c>; /* PAD_CTRL_PWR_HOLD */

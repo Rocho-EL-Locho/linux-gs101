@@ -5,6 +5,7 @@
  * Copyright (C) 2014-2015  STMicroelectronics SAS. All rights reserved.
  */
 
+#include <linux/clk.h>
 #include <linux/module.h>
 #include <linux/nfc.h>
 #include <net/nfc/nci.h>
@@ -38,6 +39,28 @@ static int st_nci_init(struct nci_dev *ndev)
 			sizeof(struct nci_mode_set_cmd), (__u8 *)&cmd);
 }
 
+/*
+ * As on Android, the reset and the initialisation run without the reference
+ * clock; it is on from here until the chip is closed.
+ */
+static int st_nci_post_setup(struct nci_dev *ndev)
+{
+	struct st_nci_info *info = nci_get_drvdata(ndev);
+	int r;
+
+	if (!info->ndlc->raw_nci || info->clk_on)
+		return 0;
+
+	r = clk_prepare_enable(info->clk);
+	if (r) {
+		dev_err(info->ndlc->dev, "failed to enable clock: %d\n", r);
+		return r;
+	}
+	info->clk_on = true;
+
+	return 0;
+}
+
 static int st_nci_open(struct nci_dev *ndev)
 {
 	struct st_nci_info *info = nci_get_drvdata(ndev);
@@ -61,6 +84,11 @@ static int st_nci_close(struct nci_dev *ndev)
 		return 0;
 
 	ndlc_close(info->ndlc);
+
+	if (info->clk_on) {
+		clk_disable_unprepare(info->clk);
+		info->clk_on = false;
+	}
 
 	clear_bit(ST_NCI_RUNNING, &info->flags);
 
@@ -128,6 +156,7 @@ static const struct nci_driver_ops st_nci_prop_ops[] = {
 
 static const struct nci_ops st_nci_ops = {
 	.init = st_nci_init,
+	.post_setup = st_nci_post_setup,
 	.open = st_nci_open,
 	.close = st_nci_close,
 	.send = st_nci_send,
@@ -154,6 +183,13 @@ int st_nci_probe(struct llt_ndlc *ndlc, int phy_headroom,
 			sizeof(struct st_nci_info), GFP_KERNEL);
 	if (!info)
 		return -ENOMEM;
+
+	if (ndlc->raw_nci) {
+		info->clk = devm_clk_get_optional(ndlc->dev, NULL);
+		if (IS_ERR(info->clk))
+			return dev_err_probe(ndlc->dev, PTR_ERR(info->clk),
+					     "failed to get clock\n");
+	}
 
 	protocols = NFC_PROTO_JEWEL_MASK
 		| NFC_PROTO_MIFARE_MASK

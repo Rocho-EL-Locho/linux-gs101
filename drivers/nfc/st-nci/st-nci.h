@@ -117,6 +117,9 @@ struct st_nci_info {
 	struct llt_ndlc *ndlc;
 	unsigned long flags;
 
+	struct clk *clk;	/* raw NCI: reference clock, may be NULL */
+	bool clk_on;
+
 	struct st_nci_se_info se_info;
 };
 

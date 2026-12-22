@@ -422,9 +422,12 @@ static int st_nci_i2c_probe(struct i2c_client *client)
 	if (r && r != -ENODEV)
 		return dev_err_probe(dev, r, "failed to enable vdd-io\n");
 
-	r = PTR_ERR_OR_ZERO(devm_clk_get_optional_enabled(dev, NULL));
-	if (r)
-		return dev_err_probe(dev, r, "failed to enable clock\n");
+	/* raw NCI: st_nci_probe() takes the clock, for the time it is needed */
+	if (!phy->raw_nci) {
+		r = PTR_ERR_OR_ZERO(devm_clk_get_optional_enabled(dev, NULL));
+		if (r)
+			return dev_err_probe(dev, r, "failed to enable clock\n");
+	}
 
 	/* Get RESET GPIO */
 	phy->gpiod_reset = devm_gpiod_get(dev, "reset",

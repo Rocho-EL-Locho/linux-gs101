@@ -1,5 +1,16 @@
 # Changelog
 
+## 7.3.9-r331 (2026-12-22)
+
+- Video codec (`gs101-mfc`): new driver for the Samsung MFC v14 of the Tensor gs101, as two stateful V4L2 mem2mem
+  devices. It decodes H.264, HEVC, VP9 (both also 10 bit), VP8, MPEG-2, MPEG-4 and H.263 and encodes H.264, HEVC, VP8
+  and VP9. Register programming, clock levels and encoder defaults follow Android on the Pixel 6.
+- Measured on a Pixel 6: 1080p60 H.264 takes 70 mW on top of idle instead of about 1 W in software; 2160p60 H.264 and
+  HEVC decode faster than real time; recording 1080p30 takes 110 mW instead of 430 mW.
+- Needs the firmware `mfc/gs101-mfc.bin` from the stock Android image (not redistributable; `oriole-android-parts`
+  1.3.0 packs it as `firmware-google-oriole-video`). Without it the devices show up, but no stream starts.
+- `gs101-mif` takes the codec into account when it chooses the memory clock.
+
 ## 7.3.9-r329 (2026-12-20)
 
 - Memory frequency (gs101-mif): keep looking for the ACPM clock after the first minute, every 10 s without a limit.

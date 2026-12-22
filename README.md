@@ -16,7 +16,8 @@ fixes, one commit per change. Issues and questions go to the [main project](http
   from the gs101 SoC tree of postmarketOS (`tensor-master`, commit e8f42849).
 - Drivers written or reworked for the Pixel 6, among others: display (`drivers/gpu/drm/gs101`, panel S6E3FC3),
   GPU support for the Mali-G78 in panfrost, the AoC audio and sensor hub (`drivers/soc/google`), cameras
-  (`drivers/media/platform/samsung/gs101-csis`, IMX355, IMX386, S5KGN1), charging and fuel gauge (MAX77759,
+  (`drivers/media/platform/samsung/gs101-csis`, IMX355, IMX386, S5KGN1), hardware video codec
+  (`drivers/media/platform/samsung/gs101-mfc`), charging and fuel gauge (MAX77759,
   battery model), suspend to RAM (`soc/samsung` gs101 sleep, power domains, CPU idle), PCIe for Wi-Fi and modem,
   Bluetooth (BCM4389), haptics (CS40L25), fingerprint sensor (Goodix behind Trusty), thermal control, flashlight.
 - The Wi-Fi driver (Broadcom bcmdhd) and the modem driver (cpif) are built out of tree and are not part of this

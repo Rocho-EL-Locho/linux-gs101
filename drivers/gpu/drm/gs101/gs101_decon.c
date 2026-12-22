@@ -108,16 +108,8 @@ static const char * const gs101_decon_state_name[] = {
 /* Phase 5f: CRC of the frames sent, ring for debugfs "crc" */
 #define GS101_CRC_RING		64
 
-enum gs101_crc_mode {
-	GS101_CRC_OFF,
-	GS101_CRC_ON,		/* start bit stays set (Android's decon_reg_set_start_crc(1)) */
-	GS101_CRC_REARM,	/* start bit off and on again before every frame */
-	GS101_CRC_MODES
-};
-
 struct gs101_crc {
-	enum gs101_crc_mode want;	/* debugfs */
-	bool running;			/* start bit set since the last DECON init */
+	struct gs101_crc_state st;
 	unsigned int n;			/* entries so far */
 	struct {
 		unsigned int frame;	/* frame_dones, like frame_count */
@@ -514,7 +506,7 @@ static ssize_t gs101_crc_write(struct file *file, const char __user *ubuf,
 	if (mode >= GS101_CRC_MODES)
 		return -EINVAL;
 	guard(spinlock_irqsave)(&decon->reg_lock);
-	decon->crc.want = mode;
+	decon->crc.st.want = mode;
 	decon->crc.n = 0;
 	return len;
 }
@@ -530,8 +522,8 @@ static int gs101_crc_show(struct seq_file *s, void *data)
 		return -ENOMEM;
 	scoped_guard(spinlock_irqsave, &decon->reg_lock)
 		memcpy(crc, &decon->crc, sizeof(*crc));
-	seq_printf(s, "# Modus %u (0 aus, 1 an, 2 je Bild neu gestartet), %s, %u Bilder; Bild R G B\n",
-		   crc->want, crc->running ? "läuft" : "steht", crc->n);
+	seq_printf(s, "# Modus %u (0 aus, 1 an, 2 am Bildende neu gestartet), %s, %u Bilder; Bild R G B\n",
+		   crc->st.want, crc->st.running ? "läuft" : "steht", crc->n);
 	i = crc->n > GS101_CRC_RING ? crc->n - GS101_CRC_RING : 0;
 	for (; i < crc->n; i++)
 		seq_printf(s, "%u %08x %08x %08x\n", crc->ring[i % GS101_CRC_RING].frame,
@@ -725,48 +717,44 @@ static void gs101_decon_watchdog(struct work_struct *work)
 	}
 }
 
-/* decon_reg_get_crc_data(); at frame done the domain is on */
-static void gs101_decon_crc_read_locked(struct gs101_decon *decon)
+/*
+ * decon_reg_get_crc_data() and decon_reg_set_start_crc(), at frame done or
+ * before the trigger of a commit: the domain is on. Without a request in
+ * debugfs @act is 0 and no register is touched.
+ */
+static void gs101_decon_crc_do_locked(struct gs101_decon *decon, unsigned int act)
 {
 	void __iomem *dsimif = decon->sub + DSIMIF_OFFSET(0);
 	struct gs101_crc *crc = &decon->crc;
-	unsigned int i = crc->n % GS101_CRC_RING;
 
 	lockdep_assert_held(&decon->reg_lock);
-	crc->ring[i].frame = decon->frame_dones;
-	crc->ring[i].rgb[0] = readl(dsimif + DSIMIF_CRC_DATA_R);
-	crc->ring[i].rgb[1] = readl(dsimif + DSIMIF_CRC_DATA_G);
-	crc->ring[i].rgb[2] = readl(dsimif + DSIMIF_CRC_DATA_B);
-	crc->n++;
+	if (act & GS101_CRC_ACT_READ) {
+		unsigned int i = crc->n % GS101_CRC_RING;
+
+		crc->ring[i].frame = decon->frame_dones;
+		crc->ring[i].rgb[0] = readl(dsimif + DSIMIF_CRC_DATA_R);
+		crc->ring[i].rgb[1] = readl(dsimif + DSIMIF_CRC_DATA_G);
+		crc->ring[i].rgb[2] = readl(dsimif + DSIMIF_CRC_DATA_B);
+		crc->n++;
+	}
+	if (act & GS101_CRC_ACT_STOP)
+		writel(0, dsimif + DSIMIF_CRC_CON);
+	if (act & GS101_CRC_ACT_START)
+		writel(DSIMIF_CRC_START, dsimif + DSIMIF_CRC_CON);
 }
 
-/*
- * decon_reg_set_start_crc() before the start of a frame, DECON powered and set
- * up. Without a request in debugfs no register is touched.
- */
-static void gs101_decon_crc_arm(struct gs101_decon *decon)
+/* After the DECON init no frame is on its way, the next commit starts the CRC again */
+static void gs101_decon_crc_reset(struct gs101_decon *decon)
 {
-	void __iomem *con = decon->sub + DSIMIF_OFFSET(0) + DSIMIF_CRC_CON;
-	struct gs101_crc *crc = &decon->crc;
-	unsigned long flags;
+	struct gs101_crc_state *c = &decon->crc.st;
 
-	spin_lock_irqsave(&decon->reg_lock, flags);
-	if (crc->running && crc->want != GS101_CRC_ON) {
-		writel(0, con);
-		crc->running = false;
-	}
-	if (!crc->running && crc->want != GS101_CRC_OFF) {
-		writel(DSIMIF_CRC_START, con);
-		crc->running = true;
-	}
-	spin_unlock_irqrestore(&decon->reg_lock, flags);
-}
-
-static void gs101_decon_crc_stop(struct gs101_decon *decon)
-{
 	guard(spinlock_irqsave)(&decon->reg_lock);
-	writel(0, decon->sub + DSIMIF_OFFSET(0) + DSIMIF_CRC_CON);
-	decon->crc.running = false;
+	/* the DSIMIF can survive the reset (5c) */
+	if (c->running)
+		gs101_decon_crc_do_locked(decon, GS101_CRC_ACT_STOP);
+	c->running = GS101_CRC_OFF;
+	c->busy = false;
+	c->valid = false;
 }
 
 static irqreturn_t gs101_decon_irq(int irq, void *data)
@@ -813,10 +801,9 @@ static irqreturn_t gs101_decon_irq(int irq, void *data)
 	if (done) {
 		decon->frame_dones++;
 		gs101_decon_note_done(decon);
-		if (decon->crc.running)
-			gs101_decon_crc_read_locked(decon);
 		WRITE_ONCE(decon->frame_active, false);
 	}
+	gs101_decon_crc_do_locked(decon, gs101_crc_irq(&decon->crc.st, start, done));
 	if (gs101_flip_now(decon->flip_start, start && own, done, decon->started))
 		gs101_decon_finish_locked(decon, decon->flip_start ? GS101_FLIP_START :
 					  GS101_FLIP_DONE);
@@ -1102,9 +1089,7 @@ static void gs101_decon_einrichten(struct gs101_decon *decon,
 			decon->init_errors++;
 		WRITE_ONCE(decon->state, ret ? GS101_DECON_ERROR : GS101_DECON_ON);
 		gs101_plan_default(&decon->plan);	/* the init sequence wrote it */
-		/* the DSIMIF can survive the reset (5c): the next frame starts the CRC again */
-		if (READ_ONCE(decon->crc.running))
-			gs101_decon_crc_stop(decon);
+		gs101_decon_crc_reset(decon);
 		if (!ret)
 			gs101_decon_fifo_setup(decon);
 		if (decon->inits == 1 || ret)
@@ -1358,7 +1343,8 @@ static void gs101_decon_atomic_flush(struct drm_crtc *crtc,
 	gs101_decon_write_plan(decon, &plan);
 	gs101_dpp_idle(decon->dpp, plan.channels);
 	decon->need = to_gs101_crtc_state(crtc->state)->need;
-	gs101_decon_crc_arm(decon);
+	scoped_guard(spinlock_irqsave, &decon->reg_lock)
+		gs101_decon_crc_do_locked(decon, gs101_crc_arm(&decon->crc.st));
 	/*
 	 * 5e.1 steps 3 and 5, like Android's decon_atomic_flush →
 	 * decon_seamless_mode_set before decon_reg_start: if the frame rate of

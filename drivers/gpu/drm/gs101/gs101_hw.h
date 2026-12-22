@@ -87,6 +87,28 @@ enum gs101_hiber_try {
 	GS101_HIBER_TRY_SKIP,		/* blocked, DECON not running: nothing */
 };
 
+/* Phase 5f: CRC of the frames sent, debugfs "crc" */
+enum gs101_crc_mode {
+	GS101_CRC_OFF,
+	GS101_CRC_ON,		/* start bit stays set (Android's decon_reg_set_start_crc(1)) */
+	GS101_CRC_REARM,	/* start bit off and on again between two frames */
+	GS101_CRC_MODES
+};
+
+struct gs101_crc_state {
+	enum gs101_crc_mode want;	/* debugfs */
+	enum gs101_crc_mode running;	/* as the start bit was last written for */
+	bool busy;			/* a frame is being sent */
+	bool valid;			/* the CRC started before the frame did */
+};
+
+/* What to do with the registers, in this order */
+#define GS101_CRC_ACT_READ	BIT(0)
+#define GS101_CRC_ACT_STOP	BIT(1)
+#define GS101_CRC_ACT_START	BIT(2)
+
+unsigned int gs101_crc_arm(struct gs101_crc_state *c);
+unsigned int gs101_crc_irq(struct gs101_crc_state *c, bool start, bool done);
 enum gs101_wd_action gs101_watchdog_action(bool frame_active, unsigned int retries);
 bool gs101_flip_now(bool at_start, bool own_start, bool done, bool started);
 bool gs101_done_stops_watchdog(bool event_pending);

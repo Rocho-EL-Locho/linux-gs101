@@ -115,6 +115,56 @@ static void gs101_test_flip_now(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, gs101_done_stops_watchdog(true));
 }
 
+/* Phase 5f: when is the CRC of the DSIMIF started, read and thrown away? */
+static void gs101_test_crc(struct kunit *test)
+{
+	const unsigned int again = GS101_CRC_ACT_STOP | GS101_CRC_ACT_START;
+	struct gs101_crc_state c = {};
+
+	/* without a request no register is touched, whatever comes */
+	KUNIT_EXPECT_EQ(test, gs101_crc_arm(&c), 0U);
+	KUNIT_EXPECT_EQ(test, gs101_crc_irq(&c, true, false), 0U);
+	KUNIT_EXPECT_EQ(test, gs101_crc_irq(&c, false, true), 0U);
+	KUNIT_EXPECT_EQ(test, gs101_crc_irq(&c, true, true), 0U);
+
+	/* requested while a frame is sent: no value for that one */
+	gs101_crc_irq(&c, true, false);
+	c.want = GS101_CRC_REARM;
+	KUNIT_EXPECT_EQ(test, gs101_crc_arm(&c), 0U);
+	KUNIT_EXPECT_EQ(test, gs101_crc_irq(&c, false, true), GS101_CRC_ACT_START);
+	/* flip at frame start: the next commit comes before the end of the frame */
+	for (int i = 0; i < 3; i++) {
+		KUNIT_EXPECT_EQ(test, gs101_crc_irq(&c, true, false), 0U);
+		KUNIT_EXPECT_EQ(test, gs101_crc_arm(&c), 0U);
+		KUNIT_EXPECT_EQ(test, gs101_crc_irq(&c, false, true), GS101_CRC_ACT_READ | again);
+	}
+	/* commit with nothing on the way */
+	KUNIT_EXPECT_EQ(test, gs101_crc_arm(&c), again);
+	/* late IRQ, start and end of the same frame */
+	KUNIT_EXPECT_EQ(test, gs101_crc_irq(&c, true, true), GS101_CRC_ACT_READ | again);
+	/* end of one frame and start of the next: read, but the next value is worth nothing */
+	gs101_crc_irq(&c, true, false);
+	KUNIT_EXPECT_EQ(test, gs101_crc_irq(&c, true, true), GS101_CRC_ACT_READ);
+	KUNIT_EXPECT_EQ(test, gs101_crc_arm(&c), 0U);
+	KUNIT_EXPECT_EQ(test, gs101_crc_irq(&c, false, true), again);
+	gs101_crc_irq(&c, true, false);
+	KUNIT_EXPECT_EQ(test, gs101_crc_irq(&c, false, true), GS101_CRC_ACT_READ | again);
+
+	/* other mode: the frame on its way still belongs to the old one */
+	gs101_crc_irq(&c, true, false);
+	c.want = GS101_CRC_ON;
+	KUNIT_EXPECT_EQ(test, gs101_crc_irq(&c, false, true), again);
+	/* once started, a steady mode only reads */
+	KUNIT_EXPECT_EQ(test, gs101_crc_arm(&c), 0U);
+	gs101_crc_irq(&c, true, false);
+	KUNIT_EXPECT_EQ(test, gs101_crc_irq(&c, true, true), GS101_CRC_ACT_READ);
+	KUNIT_EXPECT_EQ(test, gs101_crc_irq(&c, false, true), GS101_CRC_ACT_READ);
+	c.want = GS101_CRC_OFF;
+	KUNIT_EXPECT_EQ(test, gs101_crc_arm(&c), GS101_CRC_ACT_STOP);
+	KUNIT_EXPECT_EQ(test, gs101_crc_arm(&c), 0U);
+	KUNIT_EXPECT_EQ(test, gs101_crc_irq(&c, true, true), 0U);
+}
+
 /* 5e.1 step 3: modes 60/90 Hz and seamless switch like decon_check_modeset */
 static void gs101_test_mode_seamless(struct kunit *test)
 {
@@ -555,6 +605,7 @@ static struct kunit_case gs101_hw_cases[] = {
 	KUNIT_CASE(gs101_test_dpp_addr_in_frame),
 	KUNIT_CASE(gs101_test_watchdog),
 	KUNIT_CASE(gs101_test_flip_now),
+	KUNIT_CASE(gs101_test_crc),
 	KUNIT_CASE(gs101_test_mode_seamless),
 	KUNIT_CASE(gs101_test_rate_act),
 	KUNIT_CASE(gs101_test_idle),

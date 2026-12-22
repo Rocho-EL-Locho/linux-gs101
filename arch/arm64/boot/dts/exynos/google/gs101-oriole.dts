@@ -71,6 +71,12 @@
 	 * Currents in percent of design capacity, temperature in tenths of a degree.
 	 */
 	pmic@66 {
+		/*
+		 * Charging current per thermal level (µA), from Google's
+		 * gs101-oriole-charging.dtsi; level 0 = no limit, 4 = off
+		 */
+		#cooling-cells = <2>;
+		google,thermal-mitigation = <4600000 3680000 2300000 1000000>;
 		google,fuel-gauge = <&fuel_gauge>;
 		google,chg-battery-capacity = <4520>;
 		google,chg-temp-limits = <0 100 200 420 460 480 550>;

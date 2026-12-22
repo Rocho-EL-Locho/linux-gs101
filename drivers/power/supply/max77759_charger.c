@@ -28,6 +28,7 @@
 #include <linux/workqueue.h>
 
 #include "max77759_msc.h"
+#include "max77759_cooling.h"
 #include "max77759_limit.h"
 
 /* Default values for Fast Charge Current & Float Voltage */
@@ -120,6 +121,7 @@ struct max77759_charger {
 	struct delayed_work msc_work;
 	struct alarm msc_alarm;
 	struct max77759_limit limit;	/* charge_control_*_threshold */
+	struct max77759_cooling cooling;	/* limit by the thermal framework */
 	struct power_supply *fg;	/* Messchip: Temperatur, Spannung, Strom */
 	struct power_supply *usb_psy;	/* BC1.2 supply "usb" (maxim_bc12.c) */
 	int eingang_ua;			/* input limit, 0 = no supply */
@@ -848,7 +850,7 @@ static void msc_work_item(struct work_struct *work)
 	struct max77759_msc *m = &chg->msc;
 	enum max77759_chgr_mode mode_alt;
 	bool voll_alt;
-	int ret, warte, vi_alt;
+	int ret, warte, vi_alt, cc_ua;
 	bool rest;
 
 	guard(mutex)(&chg->msc_lock);
@@ -909,10 +911,14 @@ static void msc_work_item(struct work_struct *work)
 
 	/* charge limit: the battery rests, the input stays on and powers the phone */
 	rest = max77759_limit_rests(&chg->limit, chg->soc);
+	/* case temperature: less current, at the last level none */
+	cc_ua = max77759_cooling_current(&chg->cooling, m->cc_ua);
+	if (m->cc_ua && !cc_ua)
+		rest = true;
 	if (rest && !chg->neu)
 		warte = MSC_RUHE_MS;
 
-	ret = msc_setzen(chg, m->fv_uv, chg->voll || rest ? 0 : m->cc_ua);
+	ret = msc_setzen(chg, m->fv_uv, chg->voll || rest ? 0 : cc_ua);
 	if (!ret && rest)
 		ret = msc_check_rest(chg, mode_alt);
 	if (ret)
@@ -1008,6 +1014,7 @@ static int msc_stand_show(struct seq_file *s, void *unused)
 	seq_printf(s, "Alterung: -%d mV\n", m->aafv_uv / 1000);
 	seq_printf(s, "Limit: %d/%d %%%s\n", chg->limit.start, chg->limit.end,
 		   chg->limit.paused ? ", paused" : "");
+	seq_printf(s, "Thermal level: %lu of %d\n", chg->cooling.state, chg->cooling.levels);
 	seq_printf(s, "Gesetzt: %d mV, %d mA%s\n", chg->fv_mv, chg->cc_ua / 1000,
 		   chg->voll ? ", voll" : "");
 	return 0;
@@ -1062,6 +1069,7 @@ static int msc_probe(struct max77759_charger *chg)
 	ret = devm_max77759_limit_init(dev, &chg->limit, &chg->msc_work);
 	if (ret)
 		return ret;
+	devm_max77759_cooling_init(dev, &chg->cooling, &chg->msc_work);
 	d = debugfs_create_dir("max77759-lader", NULL);
 	debugfs_create_file("stand", 0400, d, chg, &msc_stand_fops);
 	return devm_add_action_or_reset(dev, msc_debugfs_weg, d);

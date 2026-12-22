@@ -16,6 +16,7 @@ struct chg_mock {
 	u8 reg[0x100];
 	int fail;		/* register accesses until one fails, 0 = never */
 	bool dead;		/* all of them fail */
+	atomic_t started;	/* times psy_work has been started */
 
 	struct power_supply *usb, *wlc;
 	int usb_online, usb_ua;
@@ -146,6 +147,18 @@ static void chg_no_work(struct work_struct *work)
 {
 }
 
+static void chg_psy_started(struct work_struct *work)
+{
+	atomic_inc(&container_of(work, struct chg_mock, chg.psy_work.work)->started);
+}
+
+/* has psy_work been queued since the last call, whether it has run already or not? */
+static bool chg_queued(struct chg_mock *m)
+{
+	flush_delayed_work(&m->chg.psy_work);
+	return atomic_xchg(&m->started, 0);
+}
+
 static void chg_cancel(void *data)
 {
 	struct chg_mock *m = data;
@@ -181,7 +194,7 @@ static struct chg_mock *chg_new(struct kunit *test, bool receiver)
 	mutex_init(&chg->lock);
 	mutex_init(&chg->msc_lock);
 	mutex_init(&chg->retry_lock);
-	INIT_DELAYED_WORK(&chg->psy_work, chg_no_work);
+	INIT_DELAYED_WORK(&chg->psy_work, chg_psy_started);
 	INIT_DELAYED_WORK(&chg->msc_work, chg_no_work);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, chg_cancel, m), 0);
 	chg->msc_an = true;
@@ -371,10 +384,11 @@ static void chg_test_otg(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, chg_mode(m), MAX77759_CHGR_MODE_OFF);
 
 	/* nor right afterwards */
+	chg_queued(m);
 	chg_steps(m, 5);
 	KUNIT_EXPECT_EQ(test, m->wlc_allowed, 0);
 	KUNIT_EXPECT_EQ(test, chg_mode(m), MAX77759_CHGR_MODE_OFF);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&m->chg.psy_work));
+	KUNIT_EXPECT_TRUE(test, chg_queued(m));
 
 	/* the pause is over, no 5 V any more */
 	m->chg.otg_end = jiffies;
@@ -404,12 +418,12 @@ static void chg_test_otg_error(struct kunit *test)
 		chg_pad(m, 700000);
 		chg_steps(m, 10);
 		KUNIT_ASSERT_EQ(test, chg_insel(m), MAX77759_CHGR_REG_CHG_CNFG_12_WCINSEL);
-		cancel_delayed_work(&m->chg.psy_work);
+		chg_queued(m);
 
 		m->fail = i;
 		ret = enable_chgin_otg(&m->rdev);
 		m->fail = 0;
-		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&m->chg.psy_work));
+		KUNIT_EXPECT_TRUE(test, chg_queued(m));
 		KUNIT_EXPECT_EQ(test, charger_set_mode(&m->chg, MAX77759_CHGR_MODE_CHG_BUCK_ON),
 				-EBUSY);
 		if (!ret)
@@ -432,26 +446,24 @@ static void chg_test_dead_bus(struct kunit *test)
 	chg_usb(m, 0);
 	m->dead = true;
 	for (i = 0; i < 10; i++) {
-		cancel_delayed_work(&m->chg.psy_work);
 		psy_work_item(&m->chg.psy_work.work);
-		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&m->chg.psy_work));
+		KUNIT_EXPECT_TRUE(test, chg_queued(m));
 	}
 	KUNIT_EXPECT_EQ(test, chg_mode(m), MAX77759_CHGR_MODE_CHG_BUCK_ON);
 	m->dead = false;
-	cancel_delayed_work(&m->chg.psy_work);
+	chg_queued(m);
 	psy_work_item(&m->chg.psy_work.work);
 	KUNIT_EXPECT_EQ(test, chg_mode(m), MAX77759_CHGR_MODE_OFF);
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&m->chg.psy_work));
+	KUNIT_EXPECT_FALSE(test, chg_queued(m));
 
 	/* off, no receiver: gives up as before */
 	chg_usb(m, 3000000);
 	m->dead = true;
 	for (i = 0; i <= MAX_NUM_RETRIES; i++) {
-		KUNIT_EXPECT_EQ(test, delayed_work_pending(&m->chg.psy_work), i > 0);
-		cancel_delayed_work(&m->chg.psy_work);
+		KUNIT_EXPECT_EQ(test, chg_queued(m), i > 0);
 		psy_work_item(&m->chg.psy_work.work);
 	}
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&m->chg.psy_work));
+	KUNIT_EXPECT_FALSE(test, chg_queued(m));
 }
 
 static void chg_test_dead_bus_wireless(struct kunit *test)
@@ -459,13 +471,26 @@ static void chg_test_dead_bus_wireless(struct kunit *test)
 	struct chg_mock *m = chg_new(test, true);
 	int i;
 
-	chg_pad(m, 700000);
-	chg_steps(m, 10);
+	/* nothing is on, but nothing else would allow the receiver again either */
+	chg_step(m);
+	KUNIT_EXPECT_EQ(test, m->wlc_allowed, 1);
+	chg_queued(m);
 	m->dead = true;
 	for (i = 0; i < 10; i++) {
-		cancel_delayed_work(&m->chg.psy_work);
 		psy_work_item(&m->chg.psy_work.work);
-		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&m->chg.psy_work));
+		KUNIT_EXPECT_TRUE(test, chg_queued(m));
+	}
+	KUNIT_EXPECT_EQ(test, chg_mode(m), MAX77759_CHGR_MODE_OFF);
+	KUNIT_EXPECT_EQ(test, m->wlc_allowed, 0);
+	m->dead = false;
+
+	chg_pad(m, 700000);
+	chg_steps(m, 10);
+	chg_queued(m);
+	m->dead = true;
+	for (i = 0; i < 10; i++) {
+		psy_work_item(&m->chg.psy_work.work);
+		KUNIT_EXPECT_TRUE(test, chg_queued(m));
 	}
 	KUNIT_EXPECT_EQ(test, m->wlc_allowed, 0);
 

@@ -415,6 +415,63 @@ static void gs101_test_plan_two(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_WIN, 0x5008), 0x06000600U);
 }
 
+static void gs101_test_win_test(struct kunit *test)
+{
+	struct gs101_vmodel *m = vmodel_new(test);
+	struct gs101_seq_op *ops = m->ops;
+	struct gs101_plan_plane p[GS101_PLANES];
+	struct gs101_plan pl, def;
+	struct gs101_win_test t;
+
+	gs101_plan_default(&def);
+	pl = def;
+	KUNIT_ASSERT_EQ(test, gs101_win_test_parse("off\n", &t), 0);
+	KUNIT_EXPECT_FALSE(test, gs101_win_test_apply(&t, &pl));
+	KUNIT_EXPECT_TRUE(test, gs101_plan_same_windows(&pl, &def));
+
+	KUNIT_ASSERT_EQ(test, gs101_win_test_parse("user\n", &t), 0);
+	KUNIT_EXPECT_TRUE(test, gs101_win_test_apply(&t, &pl));
+	KUNIT_EXPECT_EQ(test, pl.win[0].func0, 0x00FF0D02U);
+	KUNIT_EXPECT_EQ(test, pl.win[0].func1, 0x06000600U);
+	KUNIT_EXPECT_FALSE(test, pl.win[1].on);
+
+	/* colour below: window 4, no channel of its own to be set up */
+	pl = def;
+	KUNIT_ASSERT_EQ(test, gs101_win_test_parse("below 100 200 300 400 12ab34\n", &t), 0);
+	KUNIT_EXPECT_TRUE(test, gs101_win_test_apply(&t, &pl));
+	KUNIT_EXPECT_EQ(test, pl.channels, BIT(GS101_CH_UI));
+	vmodel_run(test, m, ops, gs101_plan_seq(&pl, ops, GS101_PLAN_OPS));
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_WINCON, 0x5000), 0x01U);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_WIN, 0x5008), 0x060B060BU);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_WINCON, 0x4000), 0x13U);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_WIN, 0x4008), 0x06000600U);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_WIN, 0x400C), 200U << 16 | 100);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_WIN, 0x4010), 599U << 16 | 399);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_WIN, 0x4014), 0x00FF0012U);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_WIN, 0x4018), 0x00AB0034U);
+
+	/* colour on top: the surface moves to window 4 */
+	pl = def;
+	KUNIT_ASSERT_EQ(test, gs101_win_test_parse("above 0 0 1080 2400 0", &t), 0);
+	KUNIT_EXPECT_TRUE(test, gs101_win_test_apply(&t, &pl));
+	vmodel_run(test, m, ops, gs101_plan_seq(&pl, ops, GS101_PLAN_OPS));
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_WINCON, 0x5000), 0x13U);
+	KUNIT_EXPECT_EQ(test, *vreg(m, GS101_RG_WINCON, 0x4000), 0x01U);
+
+	/* with two planes in use there is no window for it */
+	plan_planes(p);
+	KUNIT_ASSERT_EQ(test, plan(p, &pl), 0);
+	KUNIT_EXPECT_FALSE(test, gs101_win_test_apply(&t, &pl));
+
+	KUNIT_EXPECT_EQ(test, gs101_win_test_parse("", &t), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_win_test_parse("above", &t), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_win_test_parse("off 1", &t), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_win_test_parse("above 1 0 1080 2400 0", &t), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_win_test_parse("above 0 0 1 0 0", &t), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_win_test_parse("above 0 0 1 1 1000000", &t), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gs101_win_test_parse("above 0 0 1 1 0 9", &t), -EINVAL);
+}
+
 static void gs101_test_plan_limits(struct kunit *test)
 {
 	struct gs101_plan_plane p[GS101_PLANES];
@@ -525,6 +582,7 @@ static struct kunit_case gs101_vg_cases[] = {
 	KUNIT_CASE(gs101_test_plan_alone),
 	KUNIT_CASE(gs101_test_plan_two),
 	KUNIT_CASE(gs101_test_plan_limits),
+	KUNIT_CASE(gs101_test_win_test),
 	KUNIT_CASE(gs101_test_bts),
 	{ }
 };

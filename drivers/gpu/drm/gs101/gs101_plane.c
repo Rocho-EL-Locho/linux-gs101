@@ -191,7 +191,12 @@ int gs101_planes_init(struct drm_device *drm, struct gs101_plane *planes,
 		drm_plane_helper_add(plane, &gs101_plane_helper_funcs);
 		if (n == 1)
 			break;
-		ret = drm_plane_create_zpos_property(plane, i, 0, GS101_PLANES - 1);
+		ret = drm_plane_create_zpos_property(plane, i, 0, GS101_PLANES - 1) ?:
+		      drm_plane_create_alpha_property(plane) ?:
+		      drm_plane_create_blend_mode_property(plane,
+							   BIT(DRM_MODE_BLEND_PIXEL_NONE) |
+							   BIT(DRM_MODE_BLEND_PREMULTI) |
+							   BIT(DRM_MODE_BLEND_COVERAGE));
 		if (ret)
 			return ret;
 	}

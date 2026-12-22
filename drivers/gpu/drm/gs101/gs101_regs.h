@@ -311,6 +311,18 @@
 #define  WIN_CHMAP(ch)			(((ch) & 0x7) << 4)
 #define  WIN_MAPCOLOR_EN		BIT(1)
 /* WIN_COLORMAP_0: A[23:16] R[9:0]; WIN_COLORMAP_1: G[25:16] B[9:0] */
+#define  WIN_COLORMAP_AR(a, r)		((u32)(a) << 16 | (r))
+#define  WIN_COLORMAP_GB(g, b)		((u32)(g) << 16 | (b))
+
+/*
+ * CRC over what the DSIMIF hands to the DSIM (behind the DSC), relative to
+ * DSIMIF_OFFSET (cal_9845/regs-decon.h:764-767, decon_reg.c:2293-2309)
+ */
+#define DSIMIF_CRC_CON			0x0080
+#define  DSIMIF_CRC_START		BIT(0)
+#define DSIMIF_CRC_DATA_R		0x0084
+#define DSIMIF_CRC_DATA_G		0x0088
+#define DSIMIF_CRC_DATA_B		0x008C
 
 /* DPU_DMA */
 #define RDMA_MST_SECURITY		0x0200

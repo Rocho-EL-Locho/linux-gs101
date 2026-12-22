@@ -53,6 +53,31 @@ struct gs101_plan {
 
 #define GS101_PLAN_OPS		(GS101_PLANES * 8)
 
+/*
+ * Window test (debugfs "fenster-test"): a second window without a second DMA.
+ * The colour window has no memory access (WIN_MAPCOLOR_EN), like Android's
+ * decon_set_color_map().
+ */
+enum gs101_win_test_mode {
+	GS101_WIN_TEST_OFF,
+	GS101_WIN_TEST_USER,	/* surface alone, but USER_DEFINED instead of COPY */
+	GS101_WIN_TEST_BELOW,	/* colour below the surface, visible where it is transparent */
+	GS101_WIN_TEST_ABOVE,	/* colour on top of the surface */
+};
+
+struct gs101_win_test {
+	enum gs101_win_test_mode mode;
+	u32 x;
+	u32 y;
+	u32 w;
+	u32 h;
+	u32 rgb;		/* 0xRRGGBB */
+};
+
+int gs101_win_test_parse(const char *buf, struct gs101_win_test *t);
+/* false = plan unchanged (off, or no window free) */
+bool gs101_win_test_apply(const struct gs101_win_test *t, struct gs101_plan *plan);
+
 int gs101_plan_make(const struct gs101_plan_plane *p, u32 mode_w, u32 mode_h,
 		    struct gs101_plan *plan, const char **why);
 void gs101_plan_default(struct gs101_plan *plan);

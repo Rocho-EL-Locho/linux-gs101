@@ -9,6 +9,7 @@
  */
 #include <linux/array_size.h>
 #include <linux/errno.h>
+#include <linux/kernel.h>
 #include <linux/math.h>
 #include <linux/string.h>
 #include <drm/drm_blend.h>
@@ -144,6 +145,83 @@ void gs101_plan_default(struct gs101_plan *plan)
 	plan->channels = BIT(GS101_CH_UI);
 	plan->plane_ch[0] = GS101_CH_UI;
 	plan->plane_ch[1] = -1;
+}
+
+/* "off", "user", "below X Y W H RRGGBB" or "above X Y W H RRGGBB" */
+int gs101_win_test_parse(const char *buf, struct gs101_win_test *t)
+{
+	char mode[8], extra;
+	int n;
+
+	memset(t, 0, sizeof(*t));
+	n = sscanf(buf, "%7s %u %u %u %u %x %c", mode, &t->x, &t->y, &t->w, &t->h,
+		   &t->rgb, &extra);
+	if (n == 1 && !strcmp(mode, "off")) {
+		t->mode = GS101_WIN_TEST_OFF;
+		return 0;
+	}
+	if (n == 1 && !strcmp(mode, "user")) {
+		t->mode = GS101_WIN_TEST_USER;
+		return 0;
+	}
+	if (n != 6)
+		return -EINVAL;
+	if (!strcmp(mode, "below"))
+		t->mode = GS101_WIN_TEST_BELOW;
+	else if (!strcmp(mode, "above"))
+		t->mode = GS101_WIN_TEST_ABOVE;
+	else
+		return -EINVAL;
+	if (!t->w || !t->h || t->rgb > 0xffffff ||
+	    (u64)t->x + t->w > GS101_MODE_W || (u64)t->y + t->h > GS101_MODE_H)
+		return -EINVAL;
+	return 0;
+}
+
+bool gs101_win_test_apply(const struct gs101_win_test *t, struct gs101_plan *plan)
+{
+	const u32 func0 = WIN_ALPHA0(0xff) | WIN_FUNC_USER_DEFINED | WIN_ALPHA_MULT_SRC_AF;
+	const u32 none = WIN_COEF(WIN_COEF_PLANE_ALPHA0, WIN_COEF_ZERO,
+				  WIN_COEF_PLANE_ALPHA0, WIN_COEF_ZERO);
+	const u32 premulti = WIN_COEF(WIN_COEF_PLANE_ALPHA0, WIN_COEF_1_M_ALPHA_MULT,
+				      WIN_COEF_PLANE_ALPHA0, WIN_COEF_1_M_ALPHA_MULT);
+	struct gs101_win surface = plan->win[0];
+	const struct gs101_win color = {
+		.on = true,
+		/* like Android the channel of the plane that is not used */
+		.ch = GS101_CH_VG,
+		.func0 = func0,
+		.func1 = none,
+		.start = gs101_win_pos(t->x, t->y),
+		.end = gs101_win_pos(t->x + t->w - 1, t->y + t->h - 1),
+		/* 8 bits per colour (decon_reg_set_win_mapcolor(), in_bpc 8) */
+		.color0 = WIN_COLORMAP_AR(0xff, t->rgb >> 16 & 0xff),
+		.color1 = WIN_COLORMAP_GB(t->rgb >> 8 & 0xff, t->rgb & 0xff),
+		.color = true,
+	};
+
+	if (t->mode == GS101_WIN_TEST_OFF || !surface.on || plan->win[1].on ||
+	    surface.ch != GS101_CH_UI)
+		return false;
+
+	surface.func0 = func0;
+	switch (t->mode) {
+	case GS101_WIN_TEST_BELOW:
+		surface.func1 = premulti;
+		plan->win[0] = surface;
+		plan->win[1] = color;
+		break;
+	case GS101_WIN_TEST_ABOVE:
+		surface.func1 = none;
+		plan->win[0] = color;
+		plan->win[1] = surface;
+		break;
+	default:
+		surface.func1 = none;
+		plan->win[0] = surface;
+		break;
+	}
+	return true;
 }
 
 static bool gs101_win_same(const struct gs101_win *a, const struct gs101_win *b)

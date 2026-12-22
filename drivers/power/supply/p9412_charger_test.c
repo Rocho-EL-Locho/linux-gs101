@@ -152,13 +152,15 @@ static void test_restore_params(void *unused)
 /* charging allowed and no fixed thermal step, unless a test wants something else */
 static struct p9412_mock *mock_new(struct kunit *test)
 {
-	struct device *dev = kunit_device_register(test, "p9412");
 	struct p9412_mock *m;
+	struct device *dev;
 	int i;
 
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	/* before the device, so that it outlives the supply and its work */
 	m = kunit_kzalloc(test, sizeof(*m), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, m);
+	dev = kunit_device_register(test, "p9412");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 
 	m->r.dev = dev;
 	m->r.ops = &mock_ops;

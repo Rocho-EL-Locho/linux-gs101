@@ -176,14 +176,16 @@ static void chg_voltage(struct chg_mock *m, int chgin, int wcin)
 
 static struct chg_mock *chg_new(struct kunit *test, bool receiver)
 {
-	struct device *dev = kunit_device_register(test, "max77759-charger");
 	struct power_supply_config cfg = { };
 	struct max77759_charger *chg;
 	struct chg_mock *m;
+	struct device *dev;
 
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	/* before the device, so that it outlives the supplies and their work */
 	m = kunit_kzalloc(test, sizeof(*m), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, m);
+	dev = kunit_device_register(test, "max77759-charger");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	m->test = test;
 	m->wlc_allowed = -1;
 	m->reg[MAX77759_CHGR_REG_CHG_CNFG_12] = MAX77759_CHGR_REG_CHG_CNFG_12_CHGINSEL;

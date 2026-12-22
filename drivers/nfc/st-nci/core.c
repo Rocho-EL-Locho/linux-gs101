@@ -198,7 +198,9 @@ void st_nci_remove(struct nci_dev *ndev)
 {
 	struct st_nci_info *info = nci_get_drvdata(ndev);
 
-	ndlc_close(info->ndlc);
+	/* a raw NCI chip still has to answer when the core closes it */
+	if (!info->ndlc->raw_nci)
+		ndlc_close(info->ndlc);
 
 	nci_unregister_device(ndev);
 	nci_free_device(ndev);

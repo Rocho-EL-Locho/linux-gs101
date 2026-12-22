@@ -31,6 +31,10 @@
 #define ST_NCI_I2C_MIN_SIZE 4   /* PCB(1) + NCI Packet header(3) */
 #define ST_NCI_NCI_HDR_SIZE 3   /* raw NCI: MT/PBF/GID + OID + len */
 #define ST_NCI_IDLE_BYTE 0x7e   /* raw NCI: nothing to send */
+#define ST_NCI_MAX_BAD_READS 50 /* raw NCI: then give up until reopened */
+
+/* flags, raw NCI only */
+#define ST_NCI_I2C_IRQ_ON 0
 #define ST_NCI_I2C_MAX_SIZE 250 /* req 4.2.1 */
 
 enum st_nci_i2c_proto {
@@ -47,12 +51,56 @@ struct st_nci_i2c_phy {
 
 	bool irq_active;
 	bool raw_nci;
+	unsigned long flags;
+	unsigned int bad_reads;
 	struct mutex raw_lock;	/* one raw frame at a time on the bus */
 
 	struct gpio_desc *gpiod_reset;
 
 	struct st_nci_se_status se_status;
 };
+
+static void st_nci_i2c_set_running(struct st_nci_i2c_phy *phy, bool running)
+{
+	if (gpiod_is_active_low(phy->gpiod_reset))
+		running = !running;
+
+	gpiod_set_value_cansleep(phy->gpiod_reset, running);
+}
+
+/*
+ * Two pulses with the times of Android's st21nfc driver: the first one only
+ * takes the chip out of its quick boot mode. The interrupt goes on last; its
+ * first cause is the CORE_RESET_NTF that ends the reset.
+ */
+static int st_nci_i2c_enable_raw(void *phy_id)
+{
+	struct st_nci_i2c_phy *phy = phy_id;
+
+	st_nci_i2c_set_running(phy, false);
+	msleep(20);
+	st_nci_i2c_set_running(phy, true);
+	usleep_range(10000, 11000);
+	st_nci_i2c_set_running(phy, false);
+	msleep(20);
+	st_nci_i2c_set_running(phy, true);
+
+	phy->bad_reads = 0;
+	if (!test_and_set_bit(ST_NCI_I2C_IRQ_ON, &phy->flags))
+		enable_irq(phy->i2c_dev->irq);
+
+	return 0;
+}
+
+/* The chip keeps running, as on Android; only the interrupt goes off. */
+static void st_nci_i2c_disable_raw(void *phy_id)
+{
+	struct st_nci_i2c_phy *phy = phy_id;
+
+	if (test_and_clear_bit(ST_NCI_I2C_IRQ_ON, &phy->flags))
+		disable_irq_nosync(phy->i2c_dev->irq);
+	synchronize_irq(phy->i2c_dev->irq);
+}
 
 static int st_nci_i2c_enable(void *phy_id)
 {
@@ -230,9 +278,6 @@ static int st_nci_i2c_read(struct st_nci_i2c_phy *phy,
 	u8 buf[ST_NCI_I2C_MAX_SIZE];
 	struct i2c_client *client = phy->i2c_dev;
 
-	if (phy->raw_nci)
-		return st_nci_i2c_read_raw(phy, skb);
-
 	r = i2c_master_recv(client, buf, ST_NCI_I2C_MIN_SIZE);
 	if (r < 0) {  /* Retry, chip was in standby */
 		usleep_range(1000, 4000);
@@ -310,6 +355,35 @@ static const struct nfc_phy_ops i2c_phy_ops = {
 	.disable = st_nci_i2c_disable,
 };
 
+static const struct nfc_phy_ops i2c_raw_phy_ops = {
+	.write = st_nci_i2c_write,
+	.enable = st_nci_i2c_enable_raw,
+	.disable = st_nci_i2c_disable_raw,
+};
+
+static irqreturn_t st_nci_irq_raw_thread_fn(int irq, void *phy_id)
+{
+	struct st_nci_i2c_phy *phy = phy_id;
+	struct sk_buff *skb = NULL;
+	int r;
+
+	r = st_nci_i2c_read_raw(phy, &skb);
+	if (!r) {
+		phy->bad_reads = 0;
+		ndlc_recv(phy->ndlc, skb);
+		return IRQ_HANDLED;
+	}
+
+	/* the interrupt is level triggered, do not spin on a dead chip */
+	if (++phy->bad_reads >= ST_NCI_MAX_BAD_READS &&
+	    test_and_clear_bit(ST_NCI_I2C_IRQ_ON, &phy->flags)) {
+		nfc_err(&phy->i2c_dev->dev, "no valid frame (%d), giving up\n", r);
+		disable_irq_nosync(irq);
+	}
+
+	return IRQ_HANDLED;
+}
+
 static const struct acpi_gpio_params reset_gpios = { 1, 0, false };
 
 static const struct acpi_gpio_mapping acpi_st_nci_gpios[] = {
@@ -353,10 +427,28 @@ static int st_nci_i2c_probe(struct i2c_client *client)
 		return dev_err_probe(dev, r, "failed to enable clock\n");
 
 	/* Get RESET GPIO */
-	phy->gpiod_reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	phy->gpiod_reset = devm_gpiod_get(dev, "reset",
+					  phy->raw_nci ? GPIOD_ASIS :
+							 GPIOD_OUT_HIGH);
 	if (IS_ERR(phy->gpiod_reset)) {
 		nfc_err(dev, "Unable to get RESET GPIO\n");
 		return -ENODEV;
+	}
+
+	if (phy->raw_nci) {
+		/* running from the start, without a glitch on the line */
+		r = !gpiod_is_active_low(phy->gpiod_reset);
+		r = gpiod_direction_output(phy->gpiod_reset, r);
+		if (r)
+			return dev_err_probe(dev, r, "failed to set reset\n");
+
+		/* off until the chip is opened, which registering it allows */
+		r = devm_request_threaded_irq(dev, client->irq, NULL,
+					      st_nci_irq_raw_thread_fn,
+					      IRQF_ONESHOT | IRQF_NO_AUTOEN,
+					      ST_NCI_DRIVER_NAME, phy);
+		if (r)
+			return dev_err_probe(dev, r, "failed to request IRQ\n");
 	}
 
 	phy->se_status.is_ese_present =
@@ -364,7 +456,8 @@ static int st_nci_i2c_probe(struct i2c_client *client)
 	phy->se_status.is_uicc_present =
 				device_property_read_bool(dev, "uicc-present");
 
-	r = ndlc_probe(phy, &i2c_phy_ops, &client->dev,
+	r = ndlc_probe(phy, phy->raw_nci ? &i2c_raw_phy_ops : &i2c_phy_ops,
+			&client->dev,
 			phy->raw_nci ? ST_NCI_RAW_FRAME_HEADROOM :
 				       ST_NCI_FRAME_HEADROOM,
 			ST_NCI_FRAME_TAILROOM,
@@ -373,6 +466,9 @@ static int st_nci_i2c_probe(struct i2c_client *client)
 		nfc_err(&client->dev, "Unable to register ndlc layer\n");
 		return r;
 	}
+
+	if (phy->raw_nci)
+		return 0;
 
 	phy->irq_active = true;
 	r = devm_request_threaded_irq(&client->dev, client->irq, NULL,

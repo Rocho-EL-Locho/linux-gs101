@@ -6,6 +6,7 @@
  */
 
 #include <linux/sched.h>
+#include <net/nfc/nci.h>
 #include <net/nfc/nci_core.h>
 
 #include "st-nci.h"
@@ -43,8 +44,94 @@ do {                                                             \
 			16, 1, skb->data, skb->len, 0);          \
 } while (0)
 
+/* raw NCI: CORE_RESET_NTF and its first payload byte, the reset trigger */
+#define NCI_BOOT_NTF_LEN		4
+#define NCI_BOOT_TRIGGER_POWER_ON	0x01
+#define NCI_BOOT_TIMEOUT		500
+
+/* Only without interrupts, or a frame could still come in. */
+static void ndlc_stop_raw(struct llt_ndlc *ndlc)
+{
+	cancel_work_sync(&ndlc->sm_work);
+	skb_queue_purge(&ndlc->rcv_q);
+	skb_queue_purge(&ndlc->send_q);
+}
+
+/*
+ * The chip reports the end of a hardware reset with a CORE_RESET_NTF. Take it
+ * here: in the NCI core it would complete the CORE_RESET_CMD that follows
+ * before the chip has answered, and every later request one answer too early.
+ */
+static int ndlc_open_raw(struct llt_ndlc *ndlc)
+{
+	int r;
+
+	ndlc_stop_raw(ndlc);
+
+	reinit_completion(&ndlc->boot_done);
+	WRITE_ONCE(ndlc->boot_wait, true);
+	ndlc->powered = 1;
+
+	r = ndlc->ops->enable(ndlc->phy_id);
+	if (r)
+		goto err;
+
+	if (!wait_for_completion_timeout(&ndlc->boot_done,
+					 msecs_to_jiffies(NCI_BOOT_TIMEOUT))) {
+		dev_err(ndlc->dev, "no answer after reset\n");
+		r = -ETIMEDOUT;
+		goto err;
+	}
+
+	/*
+	 * Any other trigger is a fault, or the chip is in its loader and waits
+	 * for a firmware. Leave it alone, this driver has none to offer.
+	 */
+	if (ndlc->boot_trigger != NCI_BOOT_TRIGGER_POWER_ON) {
+		dev_err(ndlc->dev, "not in NFC mode after reset (0x%02x)\n",
+			ndlc->boot_trigger);
+		r = -EIO;
+		goto err;
+	}
+
+	return 0;
+
+err:
+	WRITE_ONCE(ndlc->boot_wait, false);
+	ndlc->powered = 0;
+	ndlc->ops->disable(ndlc->phy_id);
+	ndlc_stop_raw(ndlc);
+	return r;
+}
+
+static void ndlc_close_raw(struct llt_ndlc *ndlc)
+{
+	if (!ndlc->powered)
+		return;
+
+	ndlc->powered = 0;
+	ndlc->ops->disable(ndlc->phy_id);
+	ndlc_stop_raw(ndlc);
+}
+
+static bool ndlc_boot_ntf(struct llt_ndlc *ndlc, struct sk_buff *skb)
+{
+	if (!READ_ONCE(ndlc->boot_wait) || skb->len < NCI_BOOT_NTF_LEN ||
+	    nci_mt(skb->data) != NCI_MT_NTF_PKT ||
+	    nci_opcode(skb->data) != NCI_OP_CORE_RESET_NTF)
+		return false;
+
+	ndlc->boot_trigger = skb->data[NCI_CTRL_HDR_SIZE];
+	WRITE_ONCE(ndlc->boot_wait, false);
+	complete(&ndlc->boot_done);
+	return true;
+}
+
 int ndlc_open(struct llt_ndlc *ndlc)
 {
+	if (ndlc->raw_nci)
+		return ndlc_open_raw(ndlc);
+
 	/* toggle reset pin */
 	ndlc->ops->enable(ndlc->phy_id);
 	ndlc->powered = 1;
@@ -56,15 +143,19 @@ void ndlc_close(struct llt_ndlc *ndlc)
 {
 	struct nci_mode_set_cmd cmd;
 
+	if (ndlc->raw_nci) {
+		ndlc_close_raw(ndlc);
+		return;
+	}
+
 	cmd.cmd_type = ST_NCI_SET_NFC_MODE;
 	cmd.mode = 0;
 
 	/* toggle reset pin */
 	ndlc->ops->enable(ndlc->phy_id);
 
-	if (!ndlc->raw_nci)
-		nci_prop_cmd(ndlc->ndev, ST_NCI_CORE_PROP,
-			     sizeof(struct nci_mode_set_cmd), (__u8 *)&cmd);
+	nci_prop_cmd(ndlc->ndev, ST_NCI_CORE_PROP,
+		     sizeof(struct nci_mode_set_cmd), (__u8 *)&cmd);
 
 	ndlc->powered = 0;
 	ndlc->ops->disable(ndlc->phy_id);
@@ -169,7 +260,10 @@ static void llt_ndlc_rcv_queue(struct llt_ndlc *ndlc)
 
 	while ((skb = skb_dequeue(&ndlc->rcv_q)) != NULL) {
 		if (ndlc->raw_nci) {
-			nci_recv_frame(ndlc->ndev, skb);
+			if (ndlc_boot_ntf(ndlc, skb))
+				kfree_skb(skb);
+			else
+				nci_recv_frame(ndlc->ndev, skb);
 			continue;
 		}
 		pcb = skb->data[0];
@@ -283,6 +377,7 @@ int ndlc_probe(void *phy_id, const struct nfc_phy_ops *phy_ops,
 	ndlc->dev = dev;
 	ndlc->powered = 0;
 	ndlc->raw_nci = raw_nci;
+	init_completion(&ndlc->boot_done);
 
 	*ndlc_id = ndlc;
 

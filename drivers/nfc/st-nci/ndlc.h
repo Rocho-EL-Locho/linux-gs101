@@ -8,6 +8,7 @@
 #ifndef __LOCAL_NDLC_H_
 #define __LOCAL_NDLC_H_
 
+#include <linux/completion.h>
 #include <linux/skbuff.h>
 #include <net/nfc/nfc.h>
 
@@ -41,6 +42,11 @@ struct llt_ndlc {
 	int powered;
 	/* ST21NFCD: raw NCI on the wire, no NDLC PCB / ACK timers */
 	bool raw_nci;
+
+	/* raw NCI: the CORE_RESET_NTF after a hardware reset */
+	struct completion boot_done;
+	bool boot_wait;
+	u8 boot_trigger;
 };
 
 int ndlc_open(struct llt_ndlc *ndlc);

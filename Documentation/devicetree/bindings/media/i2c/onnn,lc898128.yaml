@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/i2c/onnn,lc898128.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: ON Semiconductor LC898128 optical image stabilizer
+
+maintainers:
+  - Rocho-EL-Locho <222026832+Rocho-EL-Locho@users.noreply.github.com>
+
+description:
+  Controller for the lens shift of a camera module, with its own gyroscope. It
+  boots its firmware and the calibration of the module from internal flash. The
+  image sensor refers to it with lens-focus, as it shifts the same lens.
+
+properties:
+  compatible:
+    const: onnn,lc898128
+
+  reg:
+    maxItems: 1
+
+  ldo1-supply:
+    description: First supply of the camera module to be switched on
+
+  ldo2-supply:
+    description: Second supply, off before the first
+
+  ldo3-supply:
+    description: Third supply, off before the second
+
+required:
+  - compatible
+  - reg
+  - ldo1-supply
+  - ldo2-supply
+  - ldo3-supply
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        stabilizer@24 {
+            compatible = "onnn,lc898128";
+            reg = <0x24>;
+            ldo1-supply = <&cam_ldo1>;
+            ldo2-supply = <&cam_ldo2>;
+            ldo3-supply = <&cam_ldo3>;
+        };
+    };
+...

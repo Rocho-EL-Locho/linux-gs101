@@ -45,7 +45,14 @@ const struct gs101_vg_fmt *gs101_vg_format(u32 fourcc)
 	return NULL;
 }
 
-/* dpp_reg_set_csc_params(): hardwired matrix, limited range is the default */
+/*
+ * dpp_reg_set_csc_params(): hardwired matrix, limited range is the default.
+ * Limited range is exact. Full range is as on Android and not quite right: the
+ * hardware takes Y as it is, but still scales Cb and Cr by 219/224 as in limited
+ * range (Cr to R 1.371 instead of 1.402, so also in Android's own table,
+ * exynos_dpp_coef.h:315-320). Greys are exact, the most saturated colours up to
+ * 5 of 255 steps too dull.
+ */
 u32 gs101_vg_csc(unsigned int drm_encoding, unsigned int drm_range)
 {
 	u32 type;

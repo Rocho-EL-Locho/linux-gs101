@@ -70,7 +70,7 @@
 	 * Lishen, detected in the pack EEPROM; Coslight (ID 2) has the same values.
 	 * Currents in percent of design capacity, temperature in tenths of a degree.
 	 */
-	pmic@66 {
+	charger: pmic@66 {
 		/*
 		 * Charging current per thermal level (µA), from Google's
 		 * gs101-oriole-charging.dtsi; level 0 = no limit, 4 = off
@@ -135,9 +135,9 @@
 
 /*
  * Thermistors at the sub-PMIC (local), channels as on Android; channel 3 is not
- * connected. Android's names are in the comments. No trip points and no
- * polling: a value is only read when somebody asks. Kill switch: status
- * "disabled" on s2mpg11_ntc.
+ * connected. Android's names are in the comments. Only quiet-thermal has trip
+ * points and is polled, the others are read when somebody asks. Kill switch:
+ * status "disabled" on s2mpg11_ntc.
  */
 &s2mpg11 {
 	s2mpg11_ntc: thermal-sensor {
@@ -153,9 +153,54 @@
 			thermal-sensors = <&s2mpg11_ntc 0>;
 		};
 
+		/*
+		 * quiet_therm sits away from the heat sources and stands for the
+		 * case. Charge slower when it gets warm, and stop when it gets
+		 * hot; the phone then runs from the cable. The temperatures are
+		 * our own choice, Android calculates its value from several
+		 * sensors. Off with max77759_lader.cooling=0.
+		 */
 		quiet-thermal {
-			/* quiet_therm */
+			polling-delay-passive = <10000>;
+			polling-delay = <30000>;
 			thermal-sensors = <&s2mpg11_ntc 1>;
+
+			trips {
+				case_warm: case-warm {
+					temperature = <40000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				case_hot: case-hot {
+					temperature = <43000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				case_too_hot: case-too-hot {
+					temperature = <46000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&case_warm>;
+					cooling-device = <&charger 2 2>;
+				};
+
+				map1 {
+					trip = <&case_hot>;
+					cooling-device = <&charger 3 3>;
+				};
+
+				map2 {
+					trip = <&case_too_hot>;
+					cooling-device = <&charger 4 4>;
+				};
+			};
 		};
 
 		qi-thermal {

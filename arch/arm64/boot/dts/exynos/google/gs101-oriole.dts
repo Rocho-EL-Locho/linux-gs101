@@ -156,9 +156,17 @@
 		/*
 		 * quiet_therm sits away from the heat sources and stands for the
 		 * case. Charge slower when it gets warm, and stop when it gets
-		 * hot; the phone then runs from the cable. The temperatures are
-		 * our own choice, Android calculates its value from several
-		 * sensors. Off with max77759_lader.cooling=0.
+		 * hot; the phone then runs from the cable. Off with
+		 * max77759_lader.cooling=0.
+		 *
+		 * The chip's own zones only act near 90 degrees, so a steady load
+		 * heats up the case and the battery without ever reaching them.
+		 * Therefore slow down GPU, big and mid cores here as well, one
+		 * step per poll while it still gets warmer, and all cores when it
+		 * is too hot.
+		 *
+		 * The temperatures and steps are our own choice, Android calculates
+		 * its value from several sensors.
 		 */
 		quiet-thermal {
 			polling-delay-passive = <10000>;
@@ -199,6 +207,24 @@
 				map2 {
 					trip = <&case_too_hot>;
 					cooling-device = <&charger 4 4>;
+				};
+
+				/* big, mid cores and GPU: down to 1277, 1024 and 400 MHz */
+				map3 {
+					trip = <&case_hot>;
+					cooling-device = <&cpu6 0 12>, <&cpu7 0 12>,
+							 <&cpu4 0 8>, <&cpu5 0 8>,
+							 <&gpu 0 6>;
+				};
+
+				/* big, mid, little cores and GPU: down to 1106, 799, 930 and 251 MHz */
+				map4 {
+					trip = <&case_too_hot>;
+					cooling-device = <&cpu6 12 13>, <&cpu7 12 13>,
+							 <&cpu4 8 10>, <&cpu5 8 10>,
+							 <&cpu0 4 7>, <&cpu1 4 7>,
+							 <&cpu2 4 7>, <&cpu3 4 7>,
+							 <&gpu 6 9>;
 				};
 			};
 		};

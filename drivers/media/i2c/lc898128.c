@@ -13,12 +13,18 @@
  *    320 ms after power-on, no firmware download
  *  - before every command wait until bit 24 of the status register is clear
  *  - only changed values are written, in the order servo, state, still/movie,
- *    shift correction, standby
- *  - before power-off the chip is put into standby, no further access
+ *    shift correction
  *
  * Unlike there, the state after power-on is taken as unknown and everything is
  * written once: the supplies are shared, so the chip may have kept its power
- * and still be in the standby of the last use.
+ * since the last use.
+ *
+ * Also unlike there, the chip is never put into its own standby (register
+ * 0xf01f). It does not answer in it: the next read of the status register holds
+ * the bus, and with it the sensor and the focus lens, until the power goes. The
+ * HAL sends the command right before it cuts the power of all three. Here the
+ * other two may hold the supplies longer, or a camera starts again before they
+ * are off. Switching the servo off is enough.
  *
  * The internal flash also holds the factory calibration (gyro gain, hall,
  * servo filters). It is written through the 0xc000/0xd000 window and a few
@@ -51,9 +57,6 @@
 #define  LC898128_SCENE_STILL		0x00000003
 #define LC898128_REG_FOCUS		0xf01a	/* AK7377 DAC / 4 */
 #define LC898128_REG_SHIFT_CORR		0xf01c
-#define LC898128_REG_STANDBY		0xf01f
-#define  LC898128_STANDBY_OFF		0x00000000
-#define  LC898128_STANDBY_ON		0x00000003
 #define LC898128_REG_STATUS		0xf100
 #define  LC898128_STATUS_BUSY		BIT(24)
 
@@ -85,14 +88,13 @@ static const char * const lc898128_mode_menu[] = {
 static const char * const lc898128_supplies[] = { "ldo1", "ldo2", "ldo3" };
 
 /* Mode registers in the order in which they are written */
-enum { SERVO, STATE, SCENE, SHIFT_CORR, STANDBY, NUM_MODE_REGS };
+enum { SERVO, STATE, SCENE, SHIFT_CORR, NUM_MODE_REGS };
 
 static const u16 lc898128_mode_regs[NUM_MODE_REGS] = {
 	[SERVO]		= LC898128_REG_SERVO,
 	[STATE]		= LC898128_REG_STATE,
 	[SCENE]		= LC898128_REG_SCENE,
 	[SHIFT_CORR]	= LC898128_REG_SHIFT_CORR,
-	[STANDBY]	= LC898128_REG_STANDBY,
 };
 
 struct lc898128 {
@@ -159,7 +161,7 @@ static int lc898128_wait_ready(struct lc898128 *ois)
 /*
  * The only place that writes to the chip. Everything that is not listed is
  * refused: 0xc000/0xd000 is the window to the internal flash, other 0xf0xx
- * commands store calibration data.
+ * commands store calibration data, 0xf01f is the standby that blocks the bus.
  */
 static int lc898128_write(struct lc898128 *ois, u16 reg, u32 val)
 {
@@ -173,7 +175,6 @@ static int lc898128_write(struct lc898128 *ois, u16 reg, u32 val)
 	case LC898128_REG_SCENE:
 	case LC898128_REG_FOCUS:
 	case LC898128_REG_SHIFT_CORR:
-	case LC898128_REG_STANDBY:
 		break;
 	default:
 		dev_WARN_ONCE(&client->dev, 1, "write to 0x%04x refused\n", reg);
@@ -224,10 +225,7 @@ static int lc898128_apply_mode(struct lc898128 *ois, enum lc898128_mode mode)
 	if (active)
 		ret = ret ?: lc898128_set_reg(ois, SCENE, mode == LC898128_MODE_MOVIE ?
 					      LC898128_SCENE_MOVIE : LC898128_SCENE_STILL);
-	ret = ret ?: lc898128_set_reg(ois, SHIFT_CORR, 1);
-	if (mode == LC898128_MODE_STANDBY)
-		ret = ret ?: lc898128_set_reg(ois, STANDBY, LC898128_STANDBY_ON);
-	return ret;
+	return ret ?: lc898128_set_reg(ois, SHIFT_CORR, 1);
 }
 
 static int lc898128_apply_focus(struct lc898128 *ois)
@@ -244,8 +242,8 @@ static int lc898128_apply_focus(struct lc898128 *ois)
 }
 
 /*
- * Leave standby first. The focus position comes before the mode, the chip needs
- * it for the shift correction.
+ * The focus position comes before the mode, the chip needs it for the shift
+ * correction.
  */
 static int lc898128_apply(struct lc898128 *ois)
 {
@@ -255,9 +253,7 @@ static int lc898128_apply(struct lc898128 *ois)
 		return ois->failed ? -EIO : 0;	/* boot_work catches up */
 	if (ois->want_mode == LC898128_MODE_STANDBY)
 		return lc898128_apply_mode(ois, ois->want_mode);
-	return lc898128_set_reg(ois, STANDBY, LC898128_STANDBY_OFF) ?:
-	       lc898128_apply_focus(ois) ?:
-	       lc898128_apply_mode(ois, ois->want_mode);
+	return lc898128_apply_focus(ois) ?: lc898128_apply_mode(ois, ois->want_mode);
 }
 
 static void lc898128_boot_work(struct work_struct *work)
@@ -388,7 +384,7 @@ static int lc898128_power_off(struct device *dev)
 	cancel_delayed_work_sync(&ois->boot_work);
 
 	mutex_lock(&ois->lock);
-	/* Already in standby unless the system suspends while streaming */
+	/* The servo is already off unless the system suspends while streaming */
 	if (ois->ready)
 		lc898128_apply_mode(ois, LC898128_MODE_STANDBY);
 	ois->ready = false;

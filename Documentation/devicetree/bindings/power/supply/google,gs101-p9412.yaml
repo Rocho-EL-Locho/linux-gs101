@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/google,gs101-p9412.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Renesas P9412 wireless power receiver of the Google Pixel 6
+
+maintainers:
+  - Rocho-EL-Locho <222026832+Rocho-EL-Locho@users.noreply.github.com>
+
+description:
+  Qi receiver (BPP and EPP) that feeds the WCIN input of the MAX77759 charger.
+  It runs from the field of the charging pad and does not answer on I2C without
+  one. Local to the Pixel 6, not submitted upstream.
+
+allOf:
+  - $ref: power-supply.yaml#
+
+properties:
+  compatible:
+    const: google,gs101-p9412
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  enable-gpios:
+    maxItems: 1
+    description: Enables the chip (QI_EN_L).
+
+  vbus-gpios:
+    maxItems: 1
+    description:
+      Enables the supply path of the receiver. It has to be off while USB is in
+      use.
+
+  dc-switch-gpios:
+    maxItems: 1
+    description:
+      Switch from the receiver to the 2:1 converter of the high power mode. Always
+      off as long as this mode is not supported.
+
+  usb-otg-supply:
+    description:
+      Regulator for the 5 V output on USB-C. It is never switched from here, its
+      state blocks wireless charging.
+
+  wakeup-source: true
+
+  google,fuel-gauge:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Fuel gauge with the battery temperature and the state of charge.
+
+  google,q-factor:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 255
+    description:
+      Reference quality factor of the coil for the foreign object detection of the
+      pad. Without it the default of the chip is used.
+
+  google,fod-bpp:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 16
+    maxItems: 16
+    description:
+      Gain and offset pairs for the received power reported to a BPP pad (foreign
+      object detection).
+
+  google,fod-epp:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 16
+    maxItems: 16
+    description: The same for an EPP pad.
+
+  google,thermal-limits-microamp:
+    minItems: 4
+    maxItems: 4
+    description:
+      Input current limits of the thermal steps, highest first. After the last one
+      the power transfer ends.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - enable-gpios
+  - vbus-gpios
+  - dc-switch-gpios
+  - google,fuel-gauge
+  - google,fod-bpp
+  - google,fod-epp
+  - google,thermal-limits-microamp
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        wireless-power@3c {
+            compatible = "google,gs101-p9412";
+            reg = <0x3c>;
+            interrupts-extended = <&gpa9 7 IRQ_TYPE_LEVEL_LOW>;
+            wakeup-source;
+            enable-gpios = <&gpp27 3 GPIO_ACTIVE_LOW>;
+            vbus-gpios = <&s2mpg10_gpio 2 GPIO_ACTIVE_HIGH>;
+            dc-switch-gpios = <&s2mpg10_gpio 0 GPIO_ACTIVE_HIGH>;
+            usb-otg-supply = <&usb_otg_vbus>;
+            google,fuel-gauge = <&fuel_gauge>;
+            google,q-factor = <67>;
+            google,fod-bpp = [97 36 91 2e 97 10 9b 05 9f f3 9f ee 19 06 01 3c];
+            google,fod-epp = [8a 6d 86 56 8e 3b 8b 3e 8c 33 91 0b 20 13 01 50];
+            google,thermal-limits-microamp = <1100000 500000 250000 100000>;
+        };
+    };

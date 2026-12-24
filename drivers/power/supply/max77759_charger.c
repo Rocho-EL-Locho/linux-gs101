@@ -20,6 +20,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/power/p9412.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
@@ -27,6 +28,7 @@
 #include <linux/string_choices.h>
 #include <linux/workqueue.h>
 
+#include "max77759_input.h"
 #include "max77759_msc.h"
 #include "max77759_cooling.h"
 #include "max77759_limit.h"
@@ -37,6 +39,16 @@
 
 #define MAX_NUM_RETRIES				3
 #define PSY_WORK_RETRY_DELAY_MS			10
+#define PSY_WORK_SLOW_RETRY_MS			5000
+
+/*
+ * After the converter in the charger has been switched off, the external one
+ * may keep 5 V on USB-C (max20339-otg.c). Do not go back to wireless charging
+ * before the receiver and tcpm know about it.
+ */
+#define OTG_HOLD_MS				2000
+
+#define INSEL_UNKNOWN				0xff
 
 /*
  * Charging as on Android (Pixel 6, local): multi-step per the table of the
@@ -62,6 +74,7 @@ MODULE_PARM_DESC(aafv, "Endspannung mit den Ladezyklen senken (Androids Akkuscho
 #define FOREACH_IRQ(S)			\
 	S(AICL),			\
 	S(CHGIN),			\
+	S(WCIN),			\
 	S(CHG),				\
 	S(INLIM),			\
 	S(BAT_OILO),			\
@@ -113,6 +126,15 @@ struct max77759_charger {
 	int irqs[NUM_IRQS];
 	struct mutex lock; /* protects the state below */
 	enum max77759_chgr_mode mode;
+	/*
+	 * Input in use; written by psy_work. Once a wireless receiver has
+	 * appeared, the chip only charges with a source.
+	 */
+	enum max77759_source source;
+	u8 insel;
+	int wlc_ua;			/* wireless limit on its way up */
+	bool wlc_there;			/* receiver has appeared */
+	unsigned long otg_end;		/* jiffies */
 
 	/* Charging as on Android; everything under msc_lock */
 	bool msc_an;
@@ -141,10 +163,20 @@ static inline int unlock_prot_regs(struct max77759_charger *chg, bool unlock)
 				  ? MAX77759_CHGR_REG_CHG_CNFG_06_CHGPROT : 0);
 }
 
+static bool source_wireless(struct max77759_charger *chg)
+{
+	return READ_ONCE(chg->source) == MAX77759_SOURCE_WIRELESS;
+}
+
 static int charger_input_valid(struct max77759_charger *chg)
 {
 	u32 val;
 	int ret;
+
+	if (source_wireless(chg)) {
+		ret = max77759_wcin_details(chg->regmap);
+		return ret < 0 ? ret : ret == MAX77759_CHGR_CHGIN_DTLS_VBUS_VALID;
+	}
 
 	ret = regmap_read(chg->regmap, MAX77759_CHGR_REG_CHG_INT_OK, &val);
 	if (ret)
@@ -173,7 +205,8 @@ static int get_online(struct max77759_charger *chg)
 
 	guard(mutex)(&chg->lock);
 
-	return (val & MAX77759_CHGR_REG_CHG_DETAILS_02_CHGIN_STS) &&
+	return (val & (source_wireless(chg) ? MAX77759_CHGR_REG_CHG_DETAILS_02_WCIN_STS :
+					      MAX77759_CHGR_REG_CHG_DETAILS_02_CHGIN_STS)) &&
 		(chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON ||
 		 chg->mode == MAX77759_CHGR_MODE_BUCK_ON);
 }
@@ -254,7 +287,9 @@ static int get_chg_health(struct max77759_charger *chg)
 	if (ret)
 		return ret;
 
-	switch (FIELD_GET(MAX77759_CHGR_REG_CHG_DETAILS_00_CHGIN_DTLS, val)) {
+	val = source_wireless(chg) ? FIELD_GET(MAX77759_CHGR_REG_CHG_DETAILS_00_WCIN_DTLS, val) :
+				     FIELD_GET(MAX77759_CHGR_REG_CHG_DETAILS_00_CHGIN_DTLS, val);
+	switch (val) {
 	case MAX77759_CHGR_CHGIN_DTLS_VBUS_UNDERVOLTAGE:
 	case MAX77759_CHGR_CHGIN_DTLS_VBUS_MARGINAL_VOLTAGE:
 		return POWER_SUPPLY_HEALTH_UNDERVOLTAGE;
@@ -388,6 +423,9 @@ static int get_input_current_limit(struct max77759_charger *chg)
 	u32 regval, val;
 	int ret;
 
+	if (source_wireless(chg))
+		return max77759_wcin_get_ilim(chg->regmap);
+
 	ret = regmap_read(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_09, &regval);
 	if (ret)
 		return ret;
@@ -518,7 +556,31 @@ static int charger_set_mode(struct max77759_charger *chg,
 	if (chg->mode == MAX77759_CHGR_MODE_OTG_BOOST_ON)
 		return mode == MAX77759_CHGR_MODE_OFF ? 0 : -EBUSY;
 
+	/* the 5 V output has taken over from wireless charging, psy_work comes later */
+	if (mode != MAX77759_CHGR_MODE_OFF && chg->wlc_there &&
+	    chg->source == MAX77759_SOURCE_NONE)
+		return -EBUSY;
+
 	return __charger_set_mode(chg, mode);
+}
+
+/* Changing the input is only allowed in mode 0 */
+static int charger_select_input(struct max77759_charger *chg, u8 insel)
+{
+	int ret;
+
+	lockdep_assert_held(&chg->lock);
+
+	if (chg->insel == insel)
+		return 0;
+
+	ret = __charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
+	if (ret)
+		return ret;
+	ret = max77759_input_select(chg->regmap, insel);
+	/* after an error nobody knows which one is selected: write it next time */
+	chg->insel = ret ? INSEL_UNKNOWN : insel;
+	return ret;
 }
 
 static int enable_chgin_otg(struct regulator_dev *rdev)
@@ -527,6 +589,18 @@ static int enable_chgin_otg(struct regulator_dev *rdev)
 	int ret;
 
 	guard(mutex)(&chg->lock);
+
+	/* no wireless charging next to the 5 V output */
+	if (chg->wlc_there) {
+		/* waits for the lock; also puts things right when the following fails */
+		mod_delayed_work(system_percpu_wq, &chg->psy_work, 0);
+		ret = charger_select_input(chg, MAX77759_CHGR_REG_CHG_CNFG_12_CHGINSEL);
+		/* even after an error: no charging before the input has been chosen again */
+		if (source_wireless(chg))
+			WRITE_ONCE(chg->source, MAX77759_SOURCE_NONE);
+		if (ret)
+			return ret;
+	}
 
 	/* gs101_otg_bypass_enable(): 5,0 V */
 	ret = regmap_write(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_11, 0);
@@ -551,6 +625,12 @@ static int disable_chgin_otg(struct regulator_dev *rdev)
 	struct max77759_charger *chg = rdev_get_drvdata(rdev);
 
 	guard(mutex)(&chg->lock);
+
+	/* psy_work comes back by itself at the end of this time */
+	if (chg->wlc_there) {
+		chg->otg_end = jiffies + msecs_to_jiffies(OTG_HOLD_MS);
+		mod_delayed_work(system_percpu_wq, &chg->psy_work, 0);
+	}
 
 	return __charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
 }
@@ -586,6 +666,17 @@ static irqreturn_t irq_handler(int irq, void *data)
 	power_supply_changed(chg->psy);
 
 	return IRQ_HANDLED;
+}
+
+/* Voltage came or went: with a wireless receiver, the input has to be chosen again */
+static irqreturn_t input_irq_handler(int irq, void *data)
+{
+	struct max77759_charger *chg = data;
+
+	if (READ_ONCE(chg->wlc_there))
+		mod_delayed_work(system_percpu_wq, &chg->psy_work, 0);
+
+	return irq_handler(irq, data);
 }
 
 /* evaluate "done" right away, the next step sees everything else */
@@ -636,6 +727,8 @@ static int max77759_init_irqhandler(struct max77759_charger *chg)
 			thread_fn = bat_oilo_irq_handler;
 		else if (i == CHG_STA_DONE)
 			thread_fn = done_irq_handler;
+		else if (i == CHGIN || i == WCIN)
+			thread_fn = input_irq_handler;
 		else
 			thread_fn = irq_handler;
 
@@ -706,11 +799,15 @@ static int max77759_charger_init(struct max77759_charger *chg)
 			goto relock;
 	}
 
-	/* Disable wireless charging input */
+	/* Disable wireless charging input until there is a receiver (psy_work) */
 	ret = regmap_update_bits(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_12,
 				 MAX77759_CHGR_REG_CHG_CNFG_12_WCINSEL, 0);
+	if (!ret)
+		ret = regmap_read(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_12, &regval);
 	if (ret)
 		goto relock;
+	chg->insel = regval & (MAX77759_CHGR_REG_CHG_CNFG_12_WCINSEL |
+			       MAX77759_CHGR_REG_CHG_CNFG_12_CHGINSEL);
 
 	ret = regmap_update_bits(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_18,
 				 MAX77759_CHGR_REG_CHG_CNFG_18_WDTEN, 0);
@@ -887,8 +984,9 @@ static void msc_work_item(struct work_struct *work)
 		chg->limit.paused = false;
 		WRITE_ONCE(chg->voll, false);
 		chg->neu = ret == -EAGAIN;
-		dev_info(chg->dev, "Laden: Eingang %d mA, %d Zyklen, Endspannung -%d mV\n",
-			 chg->eingang_ua / 1000, ret ? -1 : chg->zyklen, abzug / 1000);
+		dev_info(chg->dev, "Laden: Eingang %d mA%s, %d Zyklen, Endspannung -%d mV\n",
+			 chg->eingang_ua / 1000, source_wireless(chg) ? " kabellos" : "",
+			 ret ? -1 : chg->zyklen, abzug / 1000);
 	}
 
 	vi_alt = m->vbatt_idx;
@@ -943,7 +1041,9 @@ static void msc_work_item(struct work_struct *work)
 /* Input changed: limit in µA, 0 = supply gone */
 static void msc_eingang(struct max77759_charger *chg, int grenze_ua)
 {
-	guard(mutex)(&chg->msc_lock);
+	const bool nur_grenze = grenze_ua && chg->eingang_ua && source_wireless(chg);
+
+	lockdep_assert_held(&chg->msc_lock);
 
 	if (grenze_ua == chg->eingang_ua)
 		return;
@@ -955,7 +1055,9 @@ static void msc_eingang(struct max77759_charger *chg, int grenze_ua)
 		chg->neu = true;
 	}
 	chg->eingang_ua = grenze_ua;
-	mod_delayed_work(system_freezable_wq, &chg->msc_work, 0);
+	/* the wireless limit changes often (ramp), the steps of the table do not depend on it */
+	if (!nur_grenze)
+		mod_delayed_work(system_freezable_wq, &chg->msc_work, 0);
 }
 
 /*
@@ -974,7 +1076,8 @@ static int max77759_charger_suspend(struct device *dev)
 	struct max77759_charger *chg = dev_get_drvdata(dev);
 	u32 val;
 
-	if (chg->msc_an && chg->eingang_ua && chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON &&
+	/* also when switching off has failed and psy_work has not made up for it yet */
+	if (chg->msc_an && chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON &&
 	    !regmap_read(chg->regmap, MAX77759_CHGR_REG_CHG_DETAILS_01, &val) &&
 	    msc_art(FIELD_GET(MAX77759_CHGR_REG_CHG_DETAILS_01_CHG_DTLS, val)) != MSC_ART_KEINE)
 		alarm_start_timer(&chg->msc_alarm, ms_to_ktime(MSC_SCHLAF_MS), true);
@@ -1003,7 +1106,8 @@ static int msc_stand_show(struct seq_file *s, void *unused)
 
 	guard(mutex)(&chg->msc_lock);
 
-	seq_printf(s, "Eingang: %d mA\n", chg->eingang_ua / 1000);
+	seq_printf(s, "Eingang: %d mA%s\n", chg->eingang_ua / 1000,
+		   source_wireless(chg) ? " kabellos" : "");
 	seq_printf(s, "Chip: Modus 0x%x, Zustand %u\n", chg->mode, chg->dtls);
 	seq_printf(s, "Akku: %d,%d Grad, %d mV, %d mA, %d %%, %d Zyklen\n", chg->temp / 10,
 		   abs(chg->temp % 10), chg->vbatt / 1000, chg->ibatt / 1000, chg->soc, chg->zyklen);
@@ -1087,12 +1191,16 @@ static void bc12_grenze(struct max77759_charger *chg, union power_supply_propval
 		grenze->intval = 0;
 }
 
-static void psy_work_item(struct work_struct *work)
+/* Limit of the USB supply in µA, 0 = none */
+static int usb_grenze(struct max77759_charger *chg, int *ua)
 {
-	struct max77759_charger *chg =
-		container_of(work, struct max77759_charger, psy_work.work);
 	union power_supply_propval current_limit, online;
 	int ret;
+
+	*ua = 0;
+	/* the wireless receiver may appear before tcpm */
+	if (!chg->tcpm_psy)
+		return 0;
 
 	ret = power_supply_get_property(chg->tcpm_psy,
 					POWER_SUPPLY_PROP_CURRENT_MAX,
@@ -1101,7 +1209,7 @@ static void psy_work_item(struct work_struct *work)
 		dev_err(chg->dev,
 			"Failed to get CURRENT_MAX psy property, ret=%d\n",
 			ret);
-		goto err;
+		return ret;
 	}
 
 	ret = power_supply_get_property(chg->tcpm_psy, POWER_SUPPLY_PROP_ONLINE,
@@ -1110,28 +1218,165 @@ static void psy_work_item(struct work_struct *work)
 		dev_err(chg->dev,
 			"Failed to get ONLINE psy property, ret=%d\n",
 			ret);
-		goto err;
+		return ret;
 	}
 
 	bc12_grenze(chg, &current_limit);
 
-	if (online.intval && current_limit.intval) {
-		ret = set_input_current_limit(chg, current_limit.intval);
-		if (ret) {
-			dev_err(chg->dev,
-				"Unable to set current limit, ret=%d\n", ret);
-			goto err;
-		}
+	if (online.intval)
+		*ua = current_limit.intval;
+	return 0;
+}
 
-		if (chg->msc_an)
-			msc_eingang(chg, current_limit.intval);
-		else
-			charger_set_mode(chg, MAX77759_CHGR_MODE_CHG_BUCK_ON);
-	} else if (chg->msc_an) {
-		msc_eingang(chg, 0);
-	} else {
-		charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
+/* What the choice of the input depends on, apart from USB; only with a receiver */
+static int wireless_state(struct max77759_charger *chg, struct power_supply *wlc,
+			  struct max77759_input_state *st)
+{
+	union power_supply_propval online, limit;
+	u32 val;
+	int ret;
+
+	scoped_guard(mutex, &chg->lock) {
+		st->otg = chg->mode == MAX77759_CHGR_MODE_OTG_BOOST_ON;
+		/* wireless charging needs the table with the battery temperature */
+		st->wlc_present = chg->msc_an && !time_before(jiffies, chg->otg_end);
 	}
+
+	ret = regmap_read(chg->regmap, MAX77759_CHGR_REG_CHG_DETAILS_00, &val);
+	if (ret)
+		return ret;
+	st->chgin_valid = FIELD_GET(MAX77759_CHGR_REG_CHG_DETAILS_00_CHGIN_DTLS, val) >=
+			  MAX77759_CHGR_CHGIN_DTLS_VBUS_OVERVOLTAGE;
+	st->wcin_valid = FIELD_GET(MAX77759_CHGR_REG_CHG_DETAILS_00_WCIN_DTLS, val) ==
+			 MAX77759_CHGR_CHGIN_DTLS_VBUS_VALID;
+
+	if (!power_supply_get_property(wlc, POWER_SUPPLY_PROP_ONLINE, &online) &&
+	    !power_supply_get_property(wlc, POWER_SUPPLY_PROP_CURRENT_MAX, &limit)) {
+		st->wlc_online = online.intval;
+		st->wlc_ua = limit.intval;
+	}
+	return 0;
+}
+
+/*
+ * Apply the chosen input. A change of the source always goes through mode 0 and
+ * starts a new charging session.
+ */
+static int input_apply(struct max77759_charger *chg, const struct max77759_input *in)
+{
+	const bool wireless = in->source == MAX77759_SOURCE_WIRELESS;
+	int ret, ua = in->ua;
+
+	guard(mutex)(&chg->msc_lock);
+
+	if (in->source != chg->source || !ua) {
+		if (chg->msc_an)
+			msc_eingang(chg, 0);
+		/* also when an earlier attempt has failed on the bus */
+		ret = charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
+		if (ret)
+			return ret;
+	}
+
+	scoped_guard(mutex, &chg->lock) {
+		/* with 5 V on, enable_chgin_otg() has selected the input */
+		if (chg->mode == MAX77759_CHGR_MODE_OTG_BOOST_ON) {
+			if (wireless)
+				return -EBUSY;
+		} else if (chg->wlc_there) {
+			ret = charger_select_input(chg, in->insel);
+			if (ret) {
+				WRITE_ONCE(chg->source, MAX77759_SOURCE_NONE);
+				return ret;
+			}
+		}
+		if (chg->source != in->source) {
+			WRITE_ONCE(chg->source, in->source);
+			chg->wlc_ua = 0;
+		}
+	}
+	if (!ua)
+		return 0;
+
+	if (wireless) {
+		ua = max77759_input_ramp(chg->wlc_ua, ua);
+		ret = max77759_wcin_set_ilim(chg->regmap, ua);
+		if (!ret)
+			chg->wlc_ua = ua;
+	} else {
+		ret = set_input_current_limit(chg, ua);
+	}
+	if (ret) {
+		dev_err(chg->dev, "Unable to set current limit, ret=%d\n", ret);
+		return ret;
+	}
+
+	if (chg->msc_an)
+		msc_eingang(chg, ua);
+	else
+		charger_set_mode(chg, MAX77759_CHGR_MODE_CHG_BUCK_ON);
+	return 0;
+}
+
+/*
+ * May psy_work give up after an error? Not while the chip could still charge:
+ * without an input msc_work does not watch the battery any more. And not with a
+ * wireless receiver: it has been switched off, so no pad can start this again.
+ */
+static bool psy_work_may_stop(struct max77759_charger *chg)
+{
+	guard(mutex)(&chg->lock);
+
+	return !chg->wlc_there && (chg->mode == MAX77759_CHGR_MODE_OFF ||
+				   chg->mode == MAX77759_CHGR_MODE_OTG_BOOST_ON);
+}
+
+static void psy_work_item(struct work_struct *work)
+{
+	struct max77759_charger *chg =
+		container_of(work, struct max77759_charger, psy_work.work);
+	struct power_supply *wlc = NULL;
+	struct max77759_input_state st = { };
+	struct max77759_input in, off;
+	int ret;
+
+	ret = usb_grenze(chg, &st.usb_ua);
+
+	if (READ_ONCE(chg->wlc_there))
+		wlc = power_supply_get_by_name(P9412_PSY_NAME);
+	if (wlc && !ret)
+		ret = wireless_state(chg, wlc, &st);
+
+	/* after an error: no input, receiver off */
+	if (ret)
+		st = (struct max77759_input_state) { };
+	max77759_input_choose(&st, &in);
+
+	if (wlc) {
+		union power_supply_propval allowed = { .intval = in.wlc_allowed };
+
+		/* USB: first stop charging from the receiver, then switch it off, then use USB */
+		if (!in.wlc_allowed && source_wireless(chg)) {
+			off = in;
+			off.source = MAX77759_SOURCE_NONE;
+			off.ua = 0;
+			input_apply(chg, &off);
+		}
+		power_supply_set_property(wlc, POWER_SUPPLY_PROP_ONLINE, &allowed);
+		power_supply_put(wlc);
+	}
+
+	if (ret)
+		goto err;
+	ret = input_apply(chg, &in);
+	if (ret)
+		goto err;
+
+	/* next step of the ramp or end of the pause after the 5 V output */
+	if (in.source == MAX77759_SOURCE_WIRELESS && chg->wlc_ua < in.ua)
+		schedule_delayed_work(&chg->psy_work, msecs_to_jiffies(MAX77759_RAMP_MS));
+	else if (wlc && chg->msc_an && !st.otg && !st.wlc_present)
+		schedule_delayed_work(&chg->psy_work, msecs_to_jiffies(OTG_HOLD_MS));
 
 	scoped_guard(mutex, &chg->retry_lock) {
 		if (chg->psy_work_retry_cnt)
@@ -1144,13 +1389,17 @@ static void psy_work_item(struct work_struct *work)
 	return;
 
 err:
-	if (chg->msc_an)
-		msc_eingang(chg, 0);
-	else
-		charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
+	off = (struct max77759_input) { .insel = MAX77759_CHGR_REG_CHG_CNFG_12_CHGINSEL };
+	input_apply(chg, &off);
 	scoped_guard(mutex, &chg->retry_lock) {
 		if (chg->psy_work_retry_cnt >= MAX_NUM_RETRIES) {
-			dev_err(chg->dev, "chg psy work failed, giving up\n");
+			if (psy_work_may_stop(chg)) {
+				dev_err(chg->dev, "chg psy work failed, giving up\n");
+				return;
+			}
+			dev_err_ratelimited(chg->dev, "chg psy work failed, trying again later\n");
+			schedule_delayed_work(&chg->psy_work,
+					      msecs_to_jiffies(PSY_WORK_SLOW_RETRY_MS));
 			return;
 		}
 
@@ -1178,6 +1427,8 @@ static int psy_changed(struct notifier_block *nb, unsigned long evt, void *data)
 			return NOTIFY_OK;
 	} else if (strnstr(psy->desc->name, psy_name, strlen(psy_name))) {
 		chg->tcpm_psy = psy;
+	} else if (!strcmp(psy->desc->name, P9412_PSY_NAME)) {
+		WRITE_ONCE(chg->wlc_there, true);
 	} else {
 		return NOTIFY_OK;
 	}
@@ -1245,6 +1496,11 @@ static int max77759_charger_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret,
 				     "Failed to initialize max77759 charger\n");
 
+	/* before the regulator: switching the 5 V output starts it */
+	ret = devm_delayed_work_autocancel(dev, &chg->psy_work, psy_work_item);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to initialize psy work\n");
+
 	chgin_otg_reg_cfg.dev = dev;
 	chgin_otg_reg_cfg.driver_data = chg;
 	chgin_otg_reg_cfg.of_node = dev_of_node(dev);
@@ -1253,10 +1509,6 @@ static int max77759_charger_probe(struct platform_device *pdev)
 	if (IS_ERR(chg->chgin_otg_rdev))
 		return dev_err_probe(dev, PTR_ERR(chg->chgin_otg_rdev),
 				     "Failed to register chgin otg regulator\n");
-
-	ret = devm_delayed_work_autocancel(dev, &chg->psy_work, psy_work_item);
-	if (ret)
-		return dev_err_probe(dev, ret, "Failed to initialize psy work\n");
 
 	chg->nb.notifier_call = psy_changed;
 	ret = power_supply_reg_notifier(&chg->nb);
@@ -1293,3 +1545,7 @@ module_platform_driver(max77759_charger_driver);
 MODULE_AUTHOR("Amit Sunil Dhamne <amitsd@google.com>");
 MODULE_DESCRIPTION("Maxim MAX77759 charger driver");
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_CHARGER_MAX77759_KUNIT_TEST)
+#include "max77759_charger_test.c"
+#endif

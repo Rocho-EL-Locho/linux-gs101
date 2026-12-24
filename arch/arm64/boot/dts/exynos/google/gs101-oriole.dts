@@ -369,3 +369,4 @@
 #include "gs101-oriole-audio.dtsi"
 #include "gs101-oriole-camera.dtsi"
 #include "gs101-oriole-modem.dtsi"
+#include "gs101-oriole-wireless.dtsi"

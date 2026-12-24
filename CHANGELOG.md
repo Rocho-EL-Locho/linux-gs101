@@ -1,5 +1,15 @@
 # Changelog
 
+## 7.3.10-r338 (2026-12-24)
+
+- GPU: new devfreq governor `gs101_quickstep` with the level table of Android. A level is left for the next one only at the load
+  Android asks for, and only after several quiet samples for the one below. Before, `simple_ondemand` jumped to 848 MHz at 45 %
+  load. With the camera open the GPU runs at 498 instead of 848 MHz and needs about a third less; swiping is as smooth as
+  before. Back at runtime: `echo simple_ondemand > /sys/class/devfreq/1c500000.gpu/governor`.
+- Camera: the CSIS capture device takes the line pitch from user space (`bytesperline`). The GPU can import the raw frames of
+  libcamera now instead of having them copied.
+- WiFi: bcmdhd-gs101 1.4 without the interface `aware_nmi0`, which kept the hotspot button of Plasma from working.
+
 ## 7.3.10-r337 (2026-12-24)
 
 - Camera: optical image stabilizer of the main camera (new driver `lc898128`). In the hand the picture moves about 15 % as

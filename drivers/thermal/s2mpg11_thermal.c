@@ -23,6 +23,7 @@
 #include <linux/thermal.h>
 
 #define S2MPG11_NTC_CHANNELS		8
+#define S2MPG11_POWER_METER		BIT(0)		/* in METER_CTRL1 */
 #define S2MPG11_NTC_RATE		GENMASK(7, 5)	/* in METER_CTRL1 */
 #define S2MPG11_NTC_RATE_0P15625HZ	1
 #define S2MPG11_NTC_HIGH		GENMASK(3, 0)	/* upper bits of a value */
@@ -161,10 +162,17 @@ static int s2mpg11_ntc_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "thresholds not off, sensors stay off\n");
 
-	ret = regmap_update_bits(ntc->meter, S2MPG11_METER_CTRL1, S2MPG11_NTC_RATE,
+	/*
+	 * The power meter in the same block runs since the bootloader and has no
+	 * user here. It disturbs the thermistors: twice in 205 s one measurement
+	 * of all channels drops to 0.29 of the voltage, which reads as 43 degrees
+	 * too much for 6.4 s. So switch it off.
+	 */
+	ret = regmap_update_bits(ntc->meter, S2MPG11_METER_CTRL1,
+				 S2MPG11_NTC_RATE | S2MPG11_POWER_METER,
 				 FIELD_PREP(S2MPG11_NTC_RATE, S2MPG11_NTC_RATE_0P15625HZ));
 	if (ret)
-		return dev_err_probe(dev, ret, "cannot set the sampling rate\n");
+		return dev_err_probe(dev, ret, "cannot set up the meter\n");
 
 	ret = devm_add_action_or_reset(dev, s2mpg11_ntc_off, ntc);
 	if (ret)

@@ -1,5 +1,12 @@
 # Changelog
 
+## 7.3.11-r339 (unreleased)
+
+- Update to Linux 7.3.11 (361 stable fixes).
+- Battery: the battery model also starts when the boot waits longer than a minute for the PIN. Before, the driver gave up on the
+  EEPROM of the pack after 60 s. Until the next boot it then saved no learned values, and the charger took the battery for worn
+  out (cycles counted a hundred times too high) and stopped 60 mV too early.
+
 ## 7.3.10-r338 (2026-12-24)
 
 - GPU: new devfreq governor `gs101_quickstep` with the level table of Android. A level is left for the next one only at the load

@@ -3,7 +3,9 @@
 
 #include <linux/clk.h>
 #include <linux/devfreq.h>
+#include <linux/devfreq-governor.h>
 #include <linux/devfreq_cooling.h>
+#include <linux/math64.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -163,6 +165,110 @@ static struct devfreq_dev_profile panfrost_devfreq_profile = {
 	.get_dev_status = panfrost_devfreq_get_dev_status,
 };
 
+/*
+ * Local (Pixel 6): governor like Android's "quickstep", with its table for this
+ * GPU (gpu_dvfs_table_v2 in gs101-gpu.dtsi). simple_ondemand with the thresholds
+ * below goes to the highest level at a load of 45 percent, and that level needs
+ * a much higher voltage. This one goes up when the load exceeds the limit of
+ * the level, by two levels if it does so clearly, and down one level after
+ * enough polls below the lower limit.
+ */
+#define GS101_GOV_QUICKSTEP	"gs101_quickstep"
+#define GS101_POLLING_MS	20
+
+static const struct gs101_gpu_level {
+	unsigned long freq;
+	u8 down;		/* load in percent */
+	u8 up;
+	u8 hysteresis;		/* polls */
+} gs101_gpu_levels[] = {
+	{ 848000000, 78, 100, 1 },
+	{ 762000000, 78,  99, 1 },
+	{ 701000000, 73,  98, 1 },
+	{ 572000000, 78,  96, 2 },
+	{ 510000000, 78,  95, 3 },
+	{ 471000000, 75,  95, 5 },
+	{ 400000000, 72,  92, 4 },
+	{ 351000000, 70,  90, 4 },
+	{ 302000000, 60,  90, 3 },
+	{ 251000000, 50,  80, 2 },
+	{ 202000000, 45,  67, 1 },
+	{ 151000000,  0,  70, 1 },
+};
+
+static int gs101_quickstep_target(struct devfreq *df, unsigned long *freq)
+{
+	struct panfrost_devfreq *pfdevfreq =
+		container_of(df->data, struct panfrost_devfreq, gov_data);
+	const unsigned int lowest = ARRAY_SIZE(gs101_gpu_levels) - 1;
+	const struct gs101_gpu_level *cur;
+	struct devfreq_dev_status *stat = &df->last_status;
+	unsigned int level = 0, util;
+	int err;
+
+	err = devfreq_update_stats(df);
+	if (err)
+		return err;
+
+	while (level < lowest && stat->current_frequency < gs101_gpu_levels[level].freq)
+		level++;
+	cur = &gs101_gpu_levels[level];
+
+	/* Right after switching on there is nothing to go by */
+	if (!stat->total_time) {
+		*freq = cur->freq;
+		return 0;
+	}
+	util = div64_ul((u64)stat->busy_time * 100, stat->total_time);
+
+	if (level && util > cur->up) {
+		level -= level > 1 && util > (100 + cur->up) / 2 ? 2 : 1;
+		pfdevfreq->gs101_hysteresis = gs101_gpu_levels[level].hysteresis;
+	} else if (level < lowest && util < cur->down) {
+		if (pfdevfreq->gs101_hysteresis > 1) {
+			pfdevfreq->gs101_hysteresis--;
+		} else {
+			level++;
+			pfdevfreq->gs101_hysteresis = gs101_gpu_levels[level].hysteresis;
+		}
+	} else {
+		pfdevfreq->gs101_hysteresis = cur->hysteresis;
+	}
+
+	*freq = gs101_gpu_levels[level].freq;
+	return 0;
+}
+
+static int gs101_quickstep_handler(struct devfreq *df, unsigned int event, void *data)
+{
+	switch (event) {
+	case DEVFREQ_GOV_START:
+		devfreq_monitor_start(df);
+		break;
+	case DEVFREQ_GOV_STOP:
+		devfreq_monitor_stop(df);
+		break;
+	case DEVFREQ_GOV_UPDATE_INTERVAL:
+		devfreq_update_interval(df, data);
+		break;
+	case DEVFREQ_GOV_SUSPEND:
+		devfreq_monitor_suspend(df);
+		break;
+	case DEVFREQ_GOV_RESUME:
+		devfreq_monitor_resume(df);
+		break;
+	}
+
+	return 0;
+}
+
+static struct devfreq_governor gs101_quickstep = {
+	.name = GS101_GOV_QUICKSTEP,
+	.attrs = DEVFREQ_GOV_ATTR_POLLING_INTERVAL | DEVFREQ_GOV_ATTR_TIMER,
+	.get_target_freq = gs101_quickstep_target,
+	.event_handler = gs101_quickstep_handler,
+};
+
 static int panfrost_read_speedbin(struct device *dev)
 {
 	u32 val;
@@ -290,9 +396,19 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 	pfdevfreq->gov_data.upthreshold = 45;
 	pfdevfreq->gov_data.downdifferential = 5;
 
+	if (gs101) {
+		ret = devm_devfreq_add_governor(dev, &gs101_quickstep);
+		if (ret) {
+			DRM_DEV_ERROR(dev, "Couldn't add the GPU governor\n");
+			return ret;
+		}
+		panfrost_devfreq_profile.polling_ms = GS101_POLLING_MS;
+	}
+
 	pfdevfreq->gs101_an = true;
 	devfreq = devm_devfreq_add_device(dev, &panfrost_devfreq_profile,
-					  DEVFREQ_GOV_SIMPLE_ONDEMAND,
+					  gs101 ? GS101_GOV_QUICKSTEP
+						: DEVFREQ_GOV_SIMPLE_ONDEMAND,
 					  &pfdevfreq->gov_data);
 	if (IS_ERR(devfreq)) {
 		DRM_DEV_ERROR(dev, "Couldn't initialize GPU devfreq\n");

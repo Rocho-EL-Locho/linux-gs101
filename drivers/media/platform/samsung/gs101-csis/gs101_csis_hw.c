@@ -170,6 +170,18 @@ u32 gs101_csis_dma_stride(u32 width)
 	return ALIGN(DIV_ROUND_UP(width * 10, 8), 16);
 }
 
+/*
+ * Line pitch for a video format: what user space asks for in bytesperline, for
+ * example because the GPU can only read lines aligned to 64 bytes in place. At
+ * least the packed line, at most a page more.
+ */
+u32 gs101_csis_video_stride(u32 width, u32 wanted)
+{
+	const u32 shortest = gs101_csis_dma_stride(width);
+
+	return ALIGN(clamp_t(u32, wanted, shortest, shortest + SZ_4K), 16);
+}
+
 u32 gs101_csis_dma_ctrl(bool enable)
 {
 	if (!enable)
@@ -320,11 +332,13 @@ u32 gs101_csis_pd_sizeimage(const struct v4l2_pix_format *pix, u32 pd_width, u32
 int gs101_csis_video_fmt_check(const struct v4l2_mbus_framefmt *mf,
 			       const struct v4l2_pix_format *pix)
 {
-	u32 pixfmt, stride = gs101_csis_dma_stride(mf->width);
+	u32 pixfmt;
 
+	/* The DMA writes at the pitch of the video format, see gs101_csis_video_stride() */
 	if (gs101_csis_fmt_info(mf->code, &pixfmt) || pixfmt != pix->pixelformat ||
 	    mf->width != pix->width || mf->height != pix->height ||
-	    stride != pix->bytesperline || (u64)stride * mf->height > pix->sizeimage)
+	    pix->bytesperline != gs101_csis_video_stride(mf->width, pix->bytesperline) ||
+	    (u64)pix->bytesperline * mf->height > pix->sizeimage)
 		return -EPIPE;
 	return 0;
 }

@@ -195,10 +195,9 @@ static irqreturn_t gs101_csis_dma_irq(int irq, void *data)
 
 /* Caller holds c->lock, domain on. Set up and arm the channel. */
 static int gs101_csis_dma_program(struct gs101_csis *c, u32 width, u32 height,
-				  dma_addr_t addr)
+				  u32 stride, dma_addr_t addr)
 {
 	unsigned int inst = READ_ONCE(wdma);	/* einmal lesen (Review K.3 M1) */
-	u32 stride = gs101_csis_dma_stride(width);
 	struct gs101_csis_wr route[2];
 	void __iomem *b;
 	unsigned long flags;
@@ -299,14 +298,14 @@ int gs101_csis_dma_arm(struct gs101_csis *c, u32 width, u32 height)
 	memset(c->buf + fsize, GS101_CSIS_CANARY, GS101_CSIS_BUF_SIZE - fsize);
 	c->blob.size = 0;
 	c->dma_stream = false;
-	return gs101_csis_dma_program(c, width, height, c->buf_dma);
+	return gs101_csis_dma_program(c, width, height, gs101_csis_dma_stride(width), c->buf_dma);
 }
 
 /* Continuous mode into vb2 buffers from addr. Caller holds c->lock, domain on. */
 int gs101_csis_dma_arm_stream(struct gs101_csis *c, u32 width, u32 height, dma_addr_t addr)
 {
 	c->dma_stream = true;
-	return gs101_csis_dma_program(c, width, height, addr);
+	return gs101_csis_dma_program(c, width, height, c->vfmt.bytesperline, addr);
 }
 
 /*

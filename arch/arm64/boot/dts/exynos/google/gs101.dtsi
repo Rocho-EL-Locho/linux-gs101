@@ -2855,11 +2855,22 @@
 
 		dpp0: dpp@1c0b0000 {
 			compatible = "google,gs101-dpp";
-			reg = <0x1c0b0000 0x1000>, <0x1c0d0000 0x1000>;
-			reg-names = "dma", "dpp";
+			/*
+			 * Local (phase 5f): channel L0 (surface) and the video
+			 * channel L1 with its HDR block. Android has a node per
+			 * channel; here one device, because both share domain,
+			 * clocks and the way off. Without the *1 regions the
+			 * driver works with L0 alone.
+			 */
+			reg = <0x1c0b0000 0x1000>, <0x1c0d0000 0x1000>,
+			      <0x1c0b1000 0x1000>, <0x1c0d1000 0x1000>,
+			      <0x1c0e1000 0x1000>;
+			reg-names = "dma", "dpp", "dma1", "dpp1", "hdr1";
 			interrupts = <GIC_SPI 354 IRQ_TYPE_LEVEL_HIGH 0>,
-				     <GIC_SPI 361 IRQ_TYPE_LEVEL_HIGH 0>;
-			interrupt-names = "dma", "dpp";
+				     <GIC_SPI 361 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 355 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 362 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupt-names = "dma", "dpp", "dma1", "dpp1";
 			clocks = <&cmu_dpu CLK_GOUT_DPU_PCLK>,
 				 <&cmu_dpu CLK_GOUT_DPU_CLK_DPU_BUSP_CLK>,
 				 <&cmu_dpu CLK_GOUT_DPU_CLK_DPU_BUSD_CLK>,

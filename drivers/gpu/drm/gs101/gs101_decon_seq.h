@@ -32,6 +32,12 @@ struct gs101_dpp_frame {
 #define GS101_DPP_COMMIT_OPS	16
 
 int gs101_decon_init_seq(struct gs101_seq_op *ops, size_t max);
+/* gs101_drm.decon_fifo */
+#define GS101_FIFO_SRAM		BIT(0)
+#define GS101_FIFO_URGENT	BIT(1)
+#define GS101_FIFO_DTA		BIT(2)
+#define GS101_DECON_FIFO_OPS	7
+int gs101_decon_fifo_seq(unsigned int set, struct gs101_seq_op *ops, size_t max);
 int gs101_decon_irq_seq(struct gs101_seq_op *ops, size_t max);
 int gs101_decon_start_seq(struct gs101_seq_op *ops, size_t max);
 int gs101_decon_stop_seq(bool instant, struct gs101_seq_op *ops, size_t max);

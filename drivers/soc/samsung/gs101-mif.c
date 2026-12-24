@@ -198,6 +198,12 @@ void gs101_mif_anfordern(enum gs101_mif_quelle quelle, unsigned long khz)
 }
 EXPORT_SYMBOL_GPL(gs101_mif_anfordern);
 
+void gs101_mif_flush(void)
+{
+	flush_work(&mif_setz_work);
+}
+EXPORT_SYMBOL_GPL(gs101_mif_flush);
+
 /* highest load of a core since the last sample, in percent */
 static unsigned int mif_auslastung(void)
 {
@@ -365,14 +371,15 @@ static struct notifier_block mif_reboot_nb = { .notifier_call = mif_reboot };
 
 static int mif_stand_get(char *buf, const struct kernel_param *kp)
 {
-	unsigned long flags, c, g;
+	unsigned long flags, c, g, d;
 
 	spin_lock_irqsave(&mif_lock, flags);
 	c = mif_anf[GS101_MIF_CPU];
 	g = mif_anf[GS101_MIF_GPU];
+	d = mif_anf[GS101_MIF_DPU];
 	spin_unlock_irqrestore(&mif_lock, flags);
-	return sysfs_emit(buf, "ist %lu kHz, cpu %lu, gpu %lu, int %lu%s%s%s\n", mif_ist, c, g,
-			  int_ist, mif_clk ? "" : ", Takt fehlt",
+	return sysfs_emit(buf, "ist %lu kHz, cpu %lu, gpu %lu, int %lu, dpu %lu%s%s%s\n", mif_ist,
+			  c, g, int_ist, d, mif_clk ? "" : ", Takt fehlt",
 			  mif_clk && !int_clk ? ", INT fehlt" : "",
 			  mif_schlaf ? ", Schlaf" : "");
 }

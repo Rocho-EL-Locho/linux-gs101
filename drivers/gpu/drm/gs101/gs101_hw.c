@@ -61,6 +61,52 @@ bool gs101_flip_now(bool at_start, bool own_start, bool done, bool started)
 }
 
 /*
+ * Phase 5f: start the CRC as requested, before the trigger of a commit and at
+ * the end of a frame. With the flip at frame start the commit usually comes
+ * while the frame before is still being sent: then its end does it.
+ */
+unsigned int gs101_crc_arm(struct gs101_crc_state *c)
+{
+	unsigned int act = 0;
+
+	if (c->busy)
+		return 0;
+	c->valid = c->want != GS101_CRC_OFF;
+	if (c->running == c->want && c->want != GS101_CRC_REARM)
+		return 0;
+	if (c->running != GS101_CRC_OFF)
+		act |= GS101_CRC_ACT_STOP;
+	if (c->want != GS101_CRC_OFF)
+		act |= GS101_CRC_ACT_START;
+	c->running = c->want;
+	return act;
+}
+
+/*
+ * Phase 5f: frame start and frame done in the DECON IRQ. If both come at once
+ * while a frame was being sent, the done belongs to that one and the next is
+ * already on its way: too late to restart the CRC for it, its value is dropped.
+ */
+unsigned int gs101_crc_irq(struct gs101_crc_state *c, bool start, bool done)
+{
+	bool next = start && done && c->busy;
+	unsigned int act = 0;
+
+	if (start)
+		c->busy = true;
+	if (!done)
+		return 0;
+	if (c->valid && c->running == c->want && c->want != GS101_CRC_OFF)
+		act = GS101_CRC_ACT_READ;
+	c->busy = next;
+	if (next) {
+		c->valid = c->want == GS101_CRC_ON && c->running == GS101_CRC_ON;
+		return act;
+	}
+	return act | gs101_crc_arm(c);
+}
+
+/*
  * Frame done clears the watchdog only if no flip event is pending:
  * with the flip at frame start the next commit already triggers while
  * the frame is still running - the watchdog then belongs to it.
@@ -312,11 +358,15 @@ enum gs101_hiber_try gs101_hiber_try(bool enabled, int block_cnt,
 	return GS101_HIBER_TRY_ENTER;
 }
 
-/* Shadow update for DECON (global + compression) and the bootloader window */
+/*
+ * Shadow update for DECON (global + compression) and all six windows like
+ * Android (decon_reg_all_win_shadow_update_req, cal_9845/decon_reg.c:
+ * 2011-2018) - up to r331 only window 5. Both planes thus change in the same
+ * frame, and a window that was switched off really goes away.
+ */
 u32 gs101_shd_up_req(void)
 {
-	return SHD_REG_UP_REQ_GLOBAL | SHD_REG_UP_REQ_CMP |
-	       SHD_REG_UP_REQ_WIN(GS101_BOOT_WIN);
+	return SHD_REG_UP_REQ_GLOBAL | SHD_REG_UP_REQ_CMP | SHD_REG_UP_REQ_WINS;
 }
 
 /*

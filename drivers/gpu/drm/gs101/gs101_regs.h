@@ -289,4 +289,107 @@
 #define SYSREG_DISP_MEMCLK		0x0108
 #define SYSREG_DISP_BLK_SIZE		0x1000
 
+/*
+ * Phase 5f: second window and video channel DPP L1 (cal_9845/regs-decon.h,
+ * regs-dpp.h, regs-hdr.h of Android). Only L1/L3/L5 have CSC, scaler and the
+ * large HDR block.
+ */
+#define SHD_REG_UP_REQ_WINS		GENMASK(5, 0)	/* SHD_REG_UP_REQ_FOR_DECON */
+#define WIN_SECURE_CON			0x0000
+/* WIN_FUNC_CON_0: alpha1[31:24] alpha0[23:16] func[11:8] mult_src_sel[1:0] */
+#define  WIN_ALPHA0(v)			((u32)(v) << 16)
+#define  WIN_FUNC_USER_DEFINED		(0xDU << 8)
+#define  WIN_ALPHA_MULT_SRC_AF		2
+/* WIN_FUNC_CON_1: factor of foreground/background colour (D) and alpha (A) */
+#define  WIN_COEF(fgd, bgd, fga, bga)	((u32)(fgd) << 24 | (bgd) << 16 | (fga) << 8 | (bga))
+#define  WIN_COEF_ZERO			0x0	/* enum decon_win_alpha_coef */
+#define  WIN_COEF_ONE			0x1
+#define  WIN_COEF_PLANE_ALPHA0		0x6
+#define  WIN_COEF_ALPHA_MULT		0xA
+#define  WIN_COEF_1_M_ALPHA_MULT	0xB
+/* WINCON */
+#define  WIN_CHMAP(ch)			(((ch) & 0x7) << 4)
+#define  WIN_MAPCOLOR_EN		BIT(1)
+/* WIN_COLORMAP_0: A[23:16] R[9:0]; WIN_COLORMAP_1: G[25:16] B[9:0] */
+#define  WIN_COLORMAP_AR(a, r)		((u32)(a) << 16 | (r))
+#define  WIN_COLORMAP_GB(g, b)		((u32)(g) << 16 | (b))
+
+/*
+ * CRC over what the DSIMIF hands to the DSIM (behind the DSC), relative to
+ * DSIMIF_OFFSET (cal_9845/regs-decon.h:764-767, decon_reg.c:2293-2309)
+ */
+#define DSIMIF_CRC_CON			0x0080
+#define  DSIMIF_CRC_START		BIT(0)
+#define DSIMIF_CRC_DATA_R		0x0084
+#define DSIMIF_CRC_DATA_G		0x0088
+#define DSIMIF_CRC_DATA_B		0x008C
+
+/* DPU_DMA */
+#define RDMA_MST_SECURITY		0x0200
+#define RDMA_SLV_SECURITY		0x0204
+#define RDMA_CONFIG_ERR_STATUS		0x0740
+/* RDMA_IRQ status; masks 15 bits lower, enable in bit 0 */
+#define  IDMA_IRQ_AXI_ADDR_ERR		BIT(26)
+#define  IDMA_IRQ_LB_CONFLICT		BIT(25)
+#define  IDMA_IRQ_MO_CONFLICT		BIT(24)
+#define  IDMA_IRQ_FBC_ERR		BIT(23)
+#define  IDMA_IRQ_RECOVERY		BIT(22)
+#define  IDMA_IRQ_CONFIG_ERR		BIT(21)
+#define  IDMA_IRQ_READ_SLAVE_ERR	BIT(19)
+#define  IDMA_IRQ_DEADLOCK		BIT(17)
+#define  IDMA_IRQ_FRAME_DONE		BIT(16)
+/* what must never happen; recovery (22) alone is only counted, as on Android */
+#define  IDMA_IRQ_ERRORS		(IDMA_IRQ_AXI_ADDR_ERR | IDMA_IRQ_LB_CONFLICT | \
+					 IDMA_IRQ_MO_CONFLICT | IDMA_IRQ_FBC_ERR | \
+					 IDMA_IRQ_CONFIG_ERR | IDMA_IRQ_READ_SLAVE_ERR | \
+					 IDMA_IRQ_DEADLOCK)
+#define  IDMA_IRQ_ENABLE		BIT(0)
+#define RDMA_IN_REQ_DEST		0x0308
+#define  IDMA_REQ_DEST_SEL_MASK		GENMASK(1, 0)	/* 0 = memory, 3 = test pattern */
+#define GLB_TEST_PATTERN0_3		0x0F20	/* only in the block of L0/L2/L4 */
+#define GLB_TEST_PATTERN0_2		0x0F24
+#define GLB_TEST_PATTERN0_1		0x0F28
+#define GLB_TEST_PATTERN0_0		0x0F2C
+#define  IDMA_IMG_FORMAT_NV21		24
+#define  IDMA_IMG_FORMAT_NV12		25
+#define  IDMA_IMG_FORMAT_YUV420_P010	29
+#define  IDMA_ROT(v)			((v) << 4)
+
+/* DPP: common */
+#define DPP_COM_SHD_OFFSET		0x0100
+#define DPP_SCL_SHD_OFFSET		0x0400
+#define DPP_COM_CFG_ERROR_STATUS	0x001C
+#define  DPP_IRQ_CFG_ERR		BIT(1)
+#define  DPP_IRQ_FRAME_DONE		BIT(0)
+#define DPP_COM_TZPC			0x0034
+#define  DPP_BPC_MODE_10BPC		BIT(6)
+#define  DPP_IMG_FORMAT_YUV420_8P	2
+#define  DPP_IMG_FORMAT_YUV420_P010	3
+#define DPP_COM_CSC_CON			0x0040
+#define  DPP_CSC_TYPE(v)		((v) << 2)	/* 0 = 601, 1 = 709, 2 = 2020, 3 = P3 */
+#define  DPP_CSC_RANGE_FULL		BIT(1)
+#define  DPP_CSC_MODE_CUSTOMIZED	BIT(0)		/* never set: hardwired matrices */
+
+/* DPP: scaler */
+#define DPP_SCL_SCALED_IMG_SIZE		0x0200
+#define DPP_SCL_MAIN_H_RATIO		0x0204
+#define DPP_SCL_MAIN_V_RATIO		0x0208
+/* @n phase 0-8, @s tap 0-7 (h) or 0-3 (v), @x 0 = luma, 1 = chroma */
+#define DPP_H_COEF(n, s, x)		(0x2A0 + (n) * 0x4 + (s) * 0x24 + (x) * 0x1B0)
+#define DPP_V_COEF(n, s, x)		(0x210 + (n) * 0x4 + (s) * 0x24 + (x) * 0x1B0)
+
+/* HDR block of L1 (0x1C0E1000); never read 0x0 (version), Android does not either */
+#define HDR_COM_CTRL			0x0004
+#define  HDR_COM_CTRL_EN		BIT(0)
+#define HDR_MOD_CTRL			0x0008
+#define  HDR_MOD_OEN			BIT(0)
+#define  HDR_MOD_EEN			BIT(1)
+#define  HDR_MOD_GEN			BIT(2)
+#define  HDR_MOD_TEN			BIT(5)
+/* two points per register, the even one in the low half */
+#define HDR_OETF_POSX(n)		(0x000C + (n) * 0x4)
+#define HDR_OETF_POSY(n)		(0x0050 + (n) * 0x4)
+#define HDR_EOTF_POSX(n)		(0x0094 + (n) * 0x4)
+#define HDR_EOTF_POSY(n)		(0x0198 + (n) * 0x4)	/* one point each */
+
 #endif

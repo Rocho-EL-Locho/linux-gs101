@@ -166,6 +166,7 @@
 
 #define M5_EEPROM_VERSUCHE	60
 #define M5_EEPROM_ABSTAND_MS	1000
+#define M5_EEPROM_ABSTAND_LANG_MS	10000
 
 /* Reihenfolge = "maxim,fg-params" = struct max_m5_custom_parameters */
 enum m5_param {
@@ -376,6 +377,7 @@ struct max77759_fg_model {
 	struct mutex lock;	/* Erkennung und EEPROM-Stand */
 	struct delayed_work work;
 	int versuche;
+	int versuche_eeprom;
 	bool fertig;
 	enum m5_quelle quelle;
 	int batt_id;
@@ -971,10 +973,19 @@ static void m5_erkennen(struct work_struct *work)
 	mutex_lock(&m->lock);
 
 	ret = m5_eeprom_lesen(m->dev, &m->eeprom);
-	if (ret == -EPROBE_DEFER && ++m->versuche < M5_EEPROM_VERSUCHE) {
+	/*
+	 * at24 is a module on the root file system, and an encrypted one waits
+	 * for the PIN as long as the user takes. Only a battery ID set by hand
+	 * can do without the EEPROM.
+	 */
+	if (ret == -EPROBE_DEFER &&
+	    (++m->versuche_eeprom < M5_EEPROM_VERSUCHE || m->batt_id_zwang < 0)) {
+		bool lang = m->versuche_eeprom >= M5_EEPROM_VERSUCHE;
+
 		mutex_unlock(&m->lock);
 		queue_delayed_work(system_freezable_wq, &m->work,
-				   msecs_to_jiffies(M5_EEPROM_ABSTAND_MS));
+				   msecs_to_jiffies(lang ? M5_EEPROM_ABSTAND_LANG_MS :
+							   M5_EEPROM_ABSTAND_MS));
 		return;
 	}
 	m->eeprom.fehler = ret;
@@ -1071,8 +1082,8 @@ static int m5_modell_show(struct seq_file *s, void *unused)
 	mutex_lock(&m->lock);
 
 	if (!m->fertig) {
-		seq_printf(s, "Erkennung: läuft (wartet auf das Pack-EEPROM, Versuch %d/%d)\n",
-			   m->versuche, M5_EEPROM_VERSUCHE);
+		seq_printf(s, "Erkennung: läuft (wartet auf das Pack-EEPROM, Versuch %d)\n",
+			   m->versuche_eeprom);
 	} else {
 		seq_puts(s, "Erkennung: fertig\n");
 		if (m->eeprom.fehler)

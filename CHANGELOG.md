@@ -1,6 +1,6 @@
 # Changelog
 
-## 7.3.11-r339 (unreleased)
+## 7.3.11-r339 (2026-12-24)
 
 - Update to Linux 7.3.11 (361 stable fixes).
 - Boot: accept the bootconfig of the Pixel bootloader again. 7.3.11 rejects any data after a null character, and this bootloader leaves

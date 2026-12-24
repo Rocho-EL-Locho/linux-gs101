@@ -164,7 +164,7 @@ static void gs101_csis_video_adjust(struct gs101_csis *c, struct v4l2_pix_format
 
 	gs101_csis_fmt_adjust(&code, &pix->width, &pix->height);
 	gs101_csis_fmt_info(code, &pix->pixelformat);
-	pix->bytesperline = gs101_csis_dma_stride(pix->width);
+	pix->bytesperline = gs101_csis_video_stride(pix->width, pix->bytesperline);
 	mutex_lock(&c->lock);
 	gs101_csis_sensor_pd(c, pix->width, pix->height, pd_w, pd_h);
 	mutex_unlock(&c->lock);

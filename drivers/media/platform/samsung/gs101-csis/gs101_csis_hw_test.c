@@ -371,8 +371,24 @@ static void video_fmt_passt(struct kunit *test)
 	pix.sizeimage--;				/* Videoformat zu klein */
 	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), -EPIPE);
 	pix.sizeimage++;
-	pix.bytesperline = 2448;			/* DMA-Zeilenabstand weicht ab */
+	pix.bytesperline = 2448;			/* wider lines, but no room for them */
 	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), -EPIPE);
+	pix.sizeimage = 2448 * 1096;
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), 0);
+	pix.bytesperline = 2440;			/* not aligned to 16 */
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), -EPIPE);
+	pix.bytesperline = 2416;			/* shorter than the packed line */
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_fmt_check(&mf, &pix), -EPIPE);
+}
+
+static void video_stride(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_stride(4080, 0), 5104U);
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_stride(4080, 5100), 5104U);
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_stride(4080, 5120), 5120U);
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_stride(1640, 2304), 2304U);
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_stride(1640, 2100), 2112U);
+	KUNIT_EXPECT_EQ(test, gs101_csis_video_stride(1640, U32_MAX), 2064U + SZ_4K);
 }
 
 static void mbus_gleich(struct kunit *test)
@@ -427,6 +443,7 @@ static struct kunit_case gs101_csis_hw_cases[] = {
 	KUNIT_CASE(bus_bedarf),
 	KUNIT_CASE(buf_size_mit_schutzzone),
 	KUNIT_CASE(video_fmt_passt),
+	KUNIT_CASE(video_stride),
 	KUNIT_CASE(mbus_gleich),
 	KUNIT_CASE(ring_start_behaelt_ersten),
 	KUNIT_CASE(ring_zweites_fs_verwirft_startbild),

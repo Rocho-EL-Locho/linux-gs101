@@ -61,6 +61,7 @@ u32 gs101_csis_isp_config(u32 old, u32 vc, u32 dataformat);
 u32 gs101_csis_isp_resol(u32 width, u32 height);
 u32 gs101_csis_ebuf_size(u32 width, u32 height);
 u32 gs101_csis_dma_stride(u32 width);
+u32 gs101_csis_video_stride(u32 width, u32 wanted);
 u32 gs101_csis_dma_ctrl(bool enable);
 u32 gs101_csis_phy_cmn_ctrl(unsigned int lanes, bool on);
 u32 gs101_csis_cmu_user_mux(u32 old);

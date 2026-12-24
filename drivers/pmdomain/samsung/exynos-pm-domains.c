@@ -878,11 +878,18 @@ static int exynos_pd_probe(struct platform_device *pdev)
 	if (hsi0_immer_an && on && !strcmp(pd->pd.name, "hsi0"))
 		pd->pd.flags |= GENPD_FLAG_ALWAYS_ON;
 
-	pm_genpd_init(&pd->pd, NULL, !on);
-	ret = of_genpd_add_provider_simple(np, &pd->pd);
+	ret = pm_genpd_init(&pd->pd, NULL, !on);
+	if (ret)
+		return ret;
 
-	if (ret == 0 && of_parse_phandle_with_args(np, "power-domains",
-				      "#power-domain-cells", 0, &parent) == 0) {
+	ret = of_genpd_add_provider_simple(np, &pd->pd);
+	if (ret) {
+		pm_genpd_remove(&pd->pd);
+		return ret;
+	}
+
+	if (of_parse_phandle_with_args(np, "power-domains",
+				       "#power-domain-cells", 0, &parent) == 0) {
 		child.np = np;
 		child.args_count = 0;
 
@@ -896,7 +903,7 @@ static int exynos_pd_probe(struct platform_device *pdev)
 	}
 
 	pm_runtime_enable(dev);
-	return ret;
+	return 0;
 }
 
 static struct platform_driver exynos_pd_driver = {

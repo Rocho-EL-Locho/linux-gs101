@@ -343,7 +343,9 @@ static int max17042_get_property_ohne_sperre(struct power_supply *psy,
 		if (ret < 0)
 			return ret;
 
-		val->intval = data;
+		/* Same unit if the battery model gave up: the charger derives the aging from it */
+		val->intval = chip->chip_type == MAXIM_DEVICE_TYPE_MAX77759 ?
+			      DIV_ROUND_CLOSEST(data, 100) : data;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 		ret = regmap_read(map, MAX17042_MinMaxVolt, &data);

@@ -939,6 +939,19 @@ config VIDEO_AK7377
 	  Asahi Kasei AK7377 VCM driver for the focus lens of the Google
 	  Pixel 6 main camera. Local, not for upstream.
 
+config VIDEO_LC898128
+	tristate "LC898128 optical image stabilizer (Pixel 6 main camera)"
+	depends on I2C && VIDEO_DEV
+	default VIDEO_AK7377
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	help
+	  ON Semiconductor LC898128, which stabilizes the main camera of the
+	  Google Pixel 6. Selects its operating mode and never writes its
+	  internal flash. The main camera needs this driver to show up, as
+	  its device tree node refers to the stabilizer. Local, not for
+	  upstream.
+
 config VIDEO_AK7375
 	tristate "AK7375 lens voice coil support"
 	help

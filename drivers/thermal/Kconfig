@@ -501,6 +501,19 @@ config UNIPHIER_THERMAL
 	  thermal framework. The driver supports CPU thermal zone temperature
 	  reporting and a couple of trip points.
 
+config S2MPG11_THERMAL
+	tristate "Thermistors at the Samsung S2MPG11 PMIC (Pixel 6)"
+	depends on MFD_SEC_ACPM
+	depends on THERMAL_OF
+	help
+	  Temperatures inside the case of the Pixel 6, measured by the
+	  S2MPG11 sub-PMIC on Google Tensor gs101, among others at the USB
+	  port, the display and the wireless charging coil. The driver only
+	  reads them.
+	  Local (postmarketOS/pixel6), not upstream.
+
+	  If built as a module, it will be called s2mpg11_thermal.
+
 config SPRD_THERMAL
 	tristate "Temperature sensor on Spreadtrum SoCs"
 	depends on ARCH_SPRD || COMPILE_TEST

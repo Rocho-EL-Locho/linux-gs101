@@ -70,7 +70,13 @@
 	 * Lishen, detected in the pack EEPROM; Coslight (ID 2) has the same values.
 	 * Currents in percent of design capacity, temperature in tenths of a degree.
 	 */
-	pmic@66 {
+	charger: pmic@66 {
+		/*
+		 * Charging current per thermal level (µA), from Google's
+		 * gs101-oriole-charging.dtsi; level 0 = no limit, 4 = off
+		 */
+		#cooling-cells = <2>;
+		google,thermal-mitigation = <4600000 3680000 2300000 1000000>;
 		google,fuel-gauge = <&fuel_gauge>;
 		google,chg-battery-capacity = <4520>;
 		google,chg-temp-limits = <0 100 200 420 460 480 550>;
@@ -123,6 +129,129 @@
 				 */
 				regulator-always-on;
 			};
+		};
+	};
+};
+
+/*
+ * Thermistors at the sub-PMIC (local), channels as on Android; channel 3 is not
+ * connected. Android's names are in the comments. Only quiet-thermal has trip
+ * points and is polled, the others are read when somebody asks. Kill switch:
+ * status "disabled" on s2mpg11_ntc.
+ */
+&s2mpg11 {
+	s2mpg11_ntc: thermal-sensor {
+		compatible = "google,gs101-spmic-thermal";
+		#thermal-sensor-cells = <1>;
+	};
+};
+
+/ {
+	thermal-zones {
+		neutral-thermal {
+			/* neutral_therm */
+			thermal-sensors = <&s2mpg11_ntc 0>;
+		};
+
+		/*
+		 * quiet_therm sits away from the heat sources and stands for the
+		 * case. Charge slower when it gets warm, and stop when it gets
+		 * hot; the phone then runs from the cable. Off with
+		 * max77759_lader.cooling=0.
+		 *
+		 * The chip's own zones only act near 90 degrees, so a steady load
+		 * heats up the case and the battery without ever reaching them.
+		 * Therefore slow down GPU, big and mid cores here as well, one
+		 * step per poll while it still gets warmer, and all cores when it
+		 * is too hot.
+		 *
+		 * The temperatures and steps are our own choice, Android calculates
+		 * its value from several sensors.
+		 */
+		quiet-thermal {
+			polling-delay-passive = <10000>;
+			polling-delay = <30000>;
+			thermal-sensors = <&s2mpg11_ntc 1>;
+
+			trips {
+				case_warm: case-warm {
+					temperature = <40000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				case_hot: case-hot {
+					temperature = <43000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				case_too_hot: case-too-hot {
+					temperature = <46000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&case_warm>;
+					cooling-device = <&charger 2 2>;
+				};
+
+				map1 {
+					trip = <&case_hot>;
+					cooling-device = <&charger 3 3>;
+				};
+
+				map2 {
+					trip = <&case_too_hot>;
+					cooling-device = <&charger 4 4>;
+				};
+
+				/* big, mid cores and GPU: down to 1277, 1024 and 400 MHz */
+				map3 {
+					trip = <&case_hot>;
+					cooling-device = <&cpu6 0 12>, <&cpu7 0 12>,
+							 <&cpu4 0 8>, <&cpu5 0 8>,
+							 <&gpu 0 6>;
+				};
+
+				/* big, mid, little cores and GPU: down to 1106, 799, 930 and 251 MHz */
+				map4 {
+					trip = <&case_too_hot>;
+					cooling-device = <&cpu6 12 13>, <&cpu7 12 13>,
+							 <&cpu4 8 10>, <&cpu5 8 10>,
+							 <&cpu0 4 7>, <&cpu1 4 7>,
+							 <&cpu2 4 7>, <&cpu3 4 7>,
+							 <&gpu 6 9>;
+				};
+			};
+		};
+
+		qi-thermal {
+			/* qi_therm */
+			thermal-sensors = <&s2mpg11_ntc 2>;
+		};
+
+		usb-pwr2-thermal {
+			/* usb_pwr_therm2 */
+			thermal-sensors = <&s2mpg11_ntc 4>;
+		};
+
+		disp-thermal {
+			/* disp_therm */
+			thermal-sensors = <&s2mpg11_ntc 5>;
+		};
+
+		usb-pwr-thermal {
+			/* usb_pwr_therm */
+			thermal-sensors = <&s2mpg11_ntc 6>;
+		};
+
+		gnss-tcxo-thermal {
+			/* gnss_tcxo_therm */
+			thermal-sensors = <&s2mpg11_ntc 7>;
 		};
 	};
 };

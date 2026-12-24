@@ -3,6 +3,8 @@
 ## 7.3.11-r339 (unreleased)
 
 - Update to Linux 7.3.11 (361 stable fixes).
+- Boot: accept the bootconfig of the Pixel bootloader again. 7.3.11 rejects any data after a null character, and this bootloader leaves
+  a stray byte at the end of the buffer. Without the bootconfig, neither the running slot nor charging mode is known.
 - Battery: the battery model also starts when the boot waits longer than a minute for the PIN. Before, the driver gave up on the
   EEPROM of the pack after 60 s. Until the next boot it then saved no learned values, and the charger took the battery for worn
   out (cycles counted a hundred times too high) and stopped 60 mV too early.

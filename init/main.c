@@ -418,6 +418,13 @@ static void __init setup_boot_config(void)
 		return;
 	}
 
+	/*
+	 * The Pixel 6 bootloader hands over a buffer filled with nulls up to a
+	 * stray last byte. The parser rejects data after a null, so only give
+	 * it the text before.
+	 */
+	size = strnlen(data, size);
+
 	ret = xbc_init(data, size, &msg, &pos);
 	if (ret < 0) {
 		if (pos < 0)

@@ -1,5 +1,24 @@
 # Changelog
 
+## 7.3.10-r337 (2026-12-24)
+
+- Camera: optical image stabilizer of the main camera (new driver `lc898128`). In the hand the picture moves about 15 % as
+  much from frame to frame as without it.
+- Camera: flash for photos (`leds-lm3644` as a LED flash and V4L2 device). The driver limits current and time and keeps a rest
+  after every flash; the torch stays as it was. Needs libcamera-gs101 r55.
+- Charging: charge limit through the standard property `charge_control_end_threshold`, for example 80 %. The phone then runs
+  from the cable.
+- Temperature: the seven thermistors in the case (`s2mpg11_thermal`) are thermal zones. From 40 degrees at the case the phone
+  charges slower, from 43 GPU and CPU slow down step by step as well, from 46 it stops charging. Before, only the zones inside
+  the chip acted, near 90 degrees, and a steady load heated up the whole phone.
+- The driver of the thermistors switches off the power meter of the S2MPG11, which the bootloader leaves on. It made all
+  thermistors read 43 degrees too much for 6.4 s, twice in 205 s.
+- Wireless charging: driver for the P9412 receiver, but it only watches for now (`p9412_charger.monitor`), because it was not
+  tried on a charging pad yet. The USB-C port shares the 5 V regulator with it.
+- Display (`gs101-drm`): show videos directly on a plane of the display controller instead of composing them on the GPU. Off by
+  default (`gs101_drm.video_ebene=1` switches it on), needs a patched KWin.
+- New options in the config: `CONFIG_CHARGER_P9412=m`, `CONFIG_S2MPG11_THERMAL=m`.
+
 ## 7.3.10-r335 (2026-12-22)
 
 - Bluetooth runs at 4 Mbaud like on Android instead of 3 (`samsung_tty`, `hci_bcm`, device tree). Switching it on takes about

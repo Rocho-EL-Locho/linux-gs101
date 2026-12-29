@@ -29,3 +29,12 @@ config NFC_ST_NCI_SPI
 
 	  If you choose to build a module, it'll be called st-nci_spi.
 	  Say N if unsure.
+
+config NFC_ST_NCI_KUNIT_TEST
+	bool "KUnit tests for the raw NCI path of st-nci" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && NFC_ST_NCI_I2C=y && NFC=y && NFC_NCI=y
+	depends on OF_OVERLAY && COMMON_CLK && GPIOLIB && PM_SLEEP
+	default KUNIT_ALL_TESTS
+	help
+	  Runs the driver against a model of the ST21NFCD. Only for
+	  development.

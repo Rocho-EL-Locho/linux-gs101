@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	st_nci_test_bus: st-nci-test-bus {
+		compatible = "test,st-nci-bus";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		#clock-cells = <0>;
+		#gpio-cells = <2>;
+		#interrupt-cells = <2>;
+		gpio-controller;
+		interrupt-controller;
+
+		nfc@8 {
+			compatible = "st,st21nfcd";
+			reg = <0x08>;
+			interrupts-extended = <&st_nci_test_bus 0 4>;
+			reset-gpios = <&st_nci_test_bus 0 1>;
+			clocks = <&st_nci_test_bus>;
+		};
+	};
+};

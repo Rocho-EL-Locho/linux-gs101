@@ -11,3 +11,5 @@ obj-$(CONFIG_NFC_ST_NCI_I2C) += st-nci_i2c.o
 
 st-nci_spi-objs = spi.o
 obj-$(CONFIG_NFC_ST_NCI_SPI) += st-nci_spi.o
+
+obj-$(CONFIG_NFC_ST_NCI_KUNIT_TEST) += st_nci_test.o st_nci_test_overlay.dtbo.o

@@ -265,6 +265,25 @@ static const struct nci_ops st_nci_ops = {
 };
 
 /*
+ * Without the secure elements: the driver does not serve them for ST21NFCD,
+ * and the NCI core would ask for them each time the chip is switched on. It
+ * expects a single answer to that. With a second one, it takes every answer
+ * after it for the one to the request before.
+ */
+static const struct nci_ops st_nci_raw_ops = {
+	.init = st_nci_init,
+	.post_setup = st_nci_post_setup,
+	.open = st_nci_open,
+	.close = st_nci_close,
+	.send = st_nci_send,
+	.get_rfprotocol = st_nci_get_rfprotocol,
+	.core_ops = st_nci_core_ops,
+	.n_core_ops = ARRAY_SIZE(st_nci_core_ops),
+	.prop_ops = st_nci_prop_ops,
+	.n_prop_ops = ARRAY_SIZE(st_nci_prop_ops),
+};
+
+/*
  * Setting the chip up again takes some 100 ms. Do not hold up the wakeup of
  * the system for that.
  */
@@ -359,7 +378,8 @@ int st_nci_probe(struct llt_ndlc *ndlc, int phy_headroom,
 		| NFC_PROTO_NFC_DEP_MASK;
 
 	BUILD_BUG_ON(ARRAY_SIZE(st_nci_prop_ops) > NCI_MAX_PROPRIETARY_CMD);
-	ndlc->ndev = nci_allocate_device(&st_nci_ops, protocols,
+	ndlc->ndev = nci_allocate_device(ndlc->raw_nci ? &st_nci_raw_ops :
+							  &st_nci_ops, protocols,
 					phy_headroom, phy_tailroom);
 	if (!ndlc->ndev) {
 		pr_err("Cannot allocate nfc ndev\n");

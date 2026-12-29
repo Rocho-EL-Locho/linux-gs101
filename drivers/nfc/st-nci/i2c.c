@@ -201,6 +201,26 @@ static int st_nci_i2c_write(void *phy_id, struct sk_buff *skb)
 }
 
 /*
+ * Every part of a frame is tried again if the chip does not answer, not only
+ * the first one: what is left of a dropped frame would be taken for the next.
+ */
+static int st_nci_i2c_recv_raw(struct st_nci_i2c_phy *phy, u8 *buf, int len)
+{
+	int i, r;
+
+	for (i = 0; i < 3; i++) {
+		if (i)
+			usleep_range(4000, 5000);
+
+		r = i2c_master_recv(phy->i2c_dev, buf, len);
+		if (r >= 0)
+			break;
+	}
+
+	return r == len ? 0 : -EREMOTEIO;
+}
+
+/*
  * Reads a raw NCI frame and returns it in a newly allocated sk_buff.
  *
  * With nothing to send the chip answers a read with idle bytes (0x7e), and it
@@ -215,20 +235,15 @@ static int st_nci_i2c_write(void *phy_id, struct sk_buff *skb)
 static int st_nci_i2c_read_raw(struct st_nci_i2c_phy *phy,
 			       struct sk_buff **skb)
 {
-	struct i2c_client *client = phy->i2c_dev;
 	u8 hdr[ST_NCI_NCI_HDR_SIZE];
 	int idle, len, r;
 
 	/* no command between the header and the payload */
 	guard(mutex)(&phy->raw_lock);
 
-	r = i2c_master_recv(client, hdr, sizeof(hdr));
-	if (r < 0) {  /* Retry, chip was in standby */
-		usleep_range(4000, 5000);
-		r = i2c_master_recv(client, hdr, sizeof(hdr));
-	}
-	if (r != sizeof(hdr))
-		return -EREMOTEIO;
+	r = st_nci_i2c_recv_raw(phy, hdr, sizeof(hdr));
+	if (r)
+		return r;
 
 	for (idle = 0; idle < sizeof(hdr); idle++)
 		if (hdr[idle] != ST_NCI_IDLE_BYTE)
@@ -239,9 +254,9 @@ static int st_nci_i2c_read_raw(struct st_nci_i2c_phy *phy,
 
 	if (idle) {
 		memmove(hdr, hdr + idle, sizeof(hdr) - idle);
-		r = i2c_master_recv(client, hdr + sizeof(hdr) - idle, idle);
-		if (r != idle)
-			return -EREMOTEIO;
+		r = st_nci_i2c_recv_raw(phy, hdr + sizeof(hdr) - idle, idle);
+		if (r)
+			return r;
 	}
 
 	len = hdr[2];
@@ -253,14 +268,13 @@ static int st_nci_i2c_read_raw(struct st_nci_i2c_phy *phy,
 	if (!len)
 		return 0;
 
-	r = i2c_master_recv(client, skb_put(*skb, len), len);
-	if (r != len) {
+	r = st_nci_i2c_recv_raw(phy, skb_put(*skb, len), len);
+	if (r) {
 		kfree_skb(*skb);
 		*skb = NULL;
-		return -EREMOTEIO;
 	}
 
-	return 0;
+	return r;
 }
 
 /*

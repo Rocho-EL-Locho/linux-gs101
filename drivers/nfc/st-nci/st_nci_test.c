@@ -73,6 +73,7 @@ struct chip {
 	/* set by the tests */
 	unsigned int idle;		/* idle bytes in front of a frame */
 	unsigned int naks;		/* transfers that are not answered */
+	unsigned int nak_inside;	/* the same, but only within a frame */
 	unsigned int delay_us;
 	bool dead, loader, no_mode_reset, tag;
 	bool late_tag;			/* found while the search ends */
@@ -283,6 +284,11 @@ static int chip_msg(struct chip *c, struct i2c_msg *m)
 		return -ENXIO;
 	if (c->naks) {
 		c->naks--;
+		return -ENXIO;
+	}
+	if (c->nak_inside && c->head != c->tail &&
+	    c->inside[c->head % OUT_SIZE]) {
+		c->nak_inside--;
 		return -ENXIO;
 	}
 
@@ -695,6 +701,9 @@ static void standby(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, 0, nfc_dev_up(x->nfc));
 	x->c->naks = 2;			/* woken by the first attempt */
 	read_tag(test);
+	x->c->nak_inside = 2;		/* not even within a frame */
+	read_tag(test);
+	KUNIT_EXPECT_EQ(test, x->c->nak_inside, 0);
 	x->c->naks = 4;			/* away for up to 500 ms */
 	KUNIT_ASSERT_EQ(test, 0, nfc_dev_down(x->nfc));
 	KUNIT_ASSERT_EQ(test, 0, nfc_dev_up(x->nfc));

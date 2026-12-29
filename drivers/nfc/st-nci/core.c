@@ -301,8 +301,8 @@ static void st_nci_resume_work(struct work_struct *work)
 		return;
 	info->resume_up = false;
 
-	/* switched off in the meantime */
-	if (!nfc->dev_up)
+	/* switched off in the meantime, or off and on */
+	if (!nfc->dev_up || test_bit(NCI_UP, &ndev->flags))
 		return;
 
 	r = nfc->ops->dev_up(nfc);

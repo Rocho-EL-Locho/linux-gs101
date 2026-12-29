@@ -306,7 +306,9 @@ void st_nci_suspend(struct nci_dev *ndev)
 			return;
 
 		info->resume_up = true;
+		WRITE_ONCE(nfc->stopping, true);
 		nfc->ops->dev_down(nfc);
+		WRITE_ONCE(nfc->stopping, false);
 
 		ndev->target_active_prot = 0;
 	}

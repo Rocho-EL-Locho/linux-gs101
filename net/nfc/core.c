@@ -157,8 +157,11 @@ int nfc_dev_down(struct nfc_dev *dev)
 		goto error;
 	}
 
-	if (dev->ops->dev_down)
+	if (dev->ops->dev_down) {
+		WRITE_ONCE(dev->stopping, true);
 		dev->ops->dev_down(dev);
+		WRITE_ONCE(dev->stopping, false);
+	}
 
 	dev->dev_up = false;
 
@@ -256,7 +259,9 @@ int nfc_stop_poll(struct nfc_dev *dev)
 		goto error;
 	}
 
+	WRITE_ONCE(dev->stopping, true);
 	dev->ops->stop_poll(dev);
+	WRITE_ONCE(dev->stopping, false);
 	dev->polling = false;
 	dev->rf_mode = NFC_RF_NONE;
 
@@ -748,6 +753,23 @@ struct sk_buff *nfc_alloc_recv_skb(unsigned int size, gfp_t gfp)
 }
 EXPORT_SYMBOL(nfc_alloc_recv_skb);
 
+/*
+ * Drivers report targets from where they receive the frames of the chip.
+ * Whoever ends the search holds the device lock and waits for an answer of
+ * the chip, which is behind this target in the same queue. Do not wait for
+ * the lock then; nobody is interested in the target any more.
+ */
+static bool nfc_lock_for_targets(struct nfc_dev *dev)
+{
+	while (!device_trylock(&dev->dev)) {
+		if (READ_ONCE(dev->stopping))
+			return false;
+		usleep_range(500, 1000);
+	}
+
+	return true;
+}
+
 /**
  * nfc_targets_found - inform that targets were found
  *
@@ -774,7 +796,8 @@ int nfc_targets_found(struct nfc_dev *dev,
 	for (i = 0; i < n_targets; i++)
 		targets[i].idx = dev->target_next_idx++;
 
-	device_lock(&dev->dev);
+	if (!nfc_lock_for_targets(dev))
+		return 0;
 
 	if (dev->polling == false) {
 		device_unlock(&dev->dev);

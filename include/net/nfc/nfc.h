@@ -175,6 +175,7 @@ struct nfc_dev {
 	bool fw_download_in_progress;
 	u8 rf_mode;
 	bool polling;
+	bool stopping;	/* the search ends, targets do not count any more */
 	struct nfc_target *active_target;
 	bool dep_link_up;
 	struct nfc_genl_data genl_data;

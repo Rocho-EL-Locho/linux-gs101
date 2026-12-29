@@ -33,9 +33,10 @@
 #define ST_NCI_IDLE_BYTE 0x7e   /* raw NCI: nothing to send */
 #define ST_NCI_MAX_BAD_READS 50 /* raw NCI: then give up until reopened */
 
+#define ST_NCI_I2C_MAX_SIZE 250 /* req 4.2.1 */
+
 /* flags, raw NCI only */
 #define ST_NCI_I2C_IRQ_ON 0
-#define ST_NCI_I2C_MAX_SIZE 250 /* req 4.2.1 */
 
 enum st_nci_i2c_proto {
 	ST_NCI_I2C_PROTO_NDLC = 0,

@@ -16,6 +16,7 @@
 #define DRIVER_DESC "NCI NFC driver for ST_NCI"
 
 #define ST_NCI_MODE_TIMEOUT	500	/* ms, as in Android's HAL */
+#define ST_NCI_CREDITS_TIMEOUT	200	/* ms */
 
 #define ST_NCI1_X_PROPRIETARY_ISO15693 0x83
 /*
@@ -45,6 +46,8 @@ static int st_nci_init(struct nci_dev *ndev)
  * Closing leaves the chip with its NFC mode off (see ndlc_close_raw()), where
  * it hibernates. Like Android's HAL, switch the mode on after the first
  * CORE_INIT; the chip then resets itself and has to be initialised again.
+ * The HAL sends the command once the chip has reported its credits, which
+ * follows the answer to CORE_INIT.
  * This is the two byte command only: with other payloads the same opcode
  * starts a firmware update, which this driver never does.
  */
@@ -61,6 +64,10 @@ static int st_nci_mode_on(struct nci_dev *ndev)
 	struct st_nci_info *info = nci_get_drvdata(ndev);
 	int r;
 
+	if (!wait_for_completion_timeout(&info->init_done,
+					 msecs_to_jiffies(ST_NCI_CREDITS_TIMEOUT)))
+		dev_dbg(info->ndlc->dev, "no credits after init\n");
+
 	reinit_completion(&info->mode_done);
 	r = nci_prop_cmd(ndev, ST_NCI_RAW_PROP, sizeof(cmd), (const u8 *)&cmd);
 	if (r) {
@@ -69,8 +76,16 @@ static int st_nci_mode_on(struct nci_dev *ndev)
 	}
 
 	if (!wait_for_completion_timeout(&info->mode_done,
-					 msecs_to_jiffies(ST_NCI_MODE_TIMEOUT)))
+					 msecs_to_jiffies(ST_NCI_MODE_TIMEOUT))) {
+		/*
+		 * The HAL only sends CORE_INIT here. The chip may refuse a
+		 * second one without a reset, so ask for the reset, too.
+		 */
 		dev_dbg(info->ndlc->dev, "no reset after setting the mode\n");
+		r = nci_core_reset(ndev);
+		if (r)
+			return r;
+	}
 
 	if (!(ndev->nci_ver & NCI_VER_2_MASK))
 		return nci_core_init(ndev);
@@ -113,6 +128,7 @@ static int st_nci_open(struct nci_dev *ndev)
 	if (test_and_set_bit(ST_NCI_RUNNING, &info->flags))
 		return 0;
 
+	reinit_completion(&info->init_done);
 	r = ndlc_open(info->ndlc);
 	if (r)
 		clear_bit(ST_NCI_RUNNING, &info->flags);
@@ -194,10 +210,23 @@ static int st_nci_core_reset_ntf_packet(struct nci_dev *ndev,
 	return 0;
 }
 
+static int st_nci_core_credits_ntf_packet(struct nci_dev *ndev,
+					  struct sk_buff *skb)
+{
+	struct st_nci_info *info = nci_get_drvdata(ndev);
+
+	complete(&info->init_done);
+	return 0;
+}
+
 static const struct nci_driver_ops st_nci_core_ops[] = {
 	{
 		.opcode = NCI_OP_CORE_RESET_NTF,
 		.ntf = st_nci_core_reset_ntf_packet,
+	},
+	{
+		.opcode = NCI_OP_CORE_CONN_CREDITS_NTF,
+		.ntf = st_nci_core_credits_ntf_packet,
 	},
 };
 
@@ -335,6 +364,7 @@ int st_nci_probe(struct llt_ndlc *ndlc, int phy_headroom,
 		return -ENOMEM;
 	}
 	info->ndlc = ndlc;
+	init_completion(&info->init_done);
 	init_completion(&info->mode_done);
 	INIT_WORK(&info->resume_work, st_nci_resume_work);
 

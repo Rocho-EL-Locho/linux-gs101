@@ -121,6 +121,7 @@ struct st_nci_info {
 	struct clk *clk;	/* raw NCI: reference clock, may be NULL */
 	bool clk_on;
 
+	struct completion init_done;	/* raw NCI: credits after CORE_INIT */
 	struct completion mode_done;	/* raw NCI: reset after mode set */
 
 	struct work_struct resume_work;

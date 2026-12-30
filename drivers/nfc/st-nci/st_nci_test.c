@@ -18,6 +18,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/random.h>
+#include <linux/rfkill.h>
 #include <linux/skbuff.h>
 #include <linux/workqueue.h>
 #include <kunit/of.h>
@@ -893,6 +894,32 @@ static void peer_at_the_end(struct kunit *test)
 	late(test, &x->c->late_peer);
 }
 
+/* the radio is blocked while the system sleeps */
+static void blocked_in_sleep(struct kunit *test)
+{
+	struct ctx *x = test->priv;
+	const struct dev_pm_ops *pm = x->client->driver->pm;
+
+	if (!x->nfc->rfkill)
+		kunit_skip(test, "no rfkill");
+
+	KUNIT_ASSERT_EQ(test, 0, nfc_dev_up(x->nfc));
+	KUNIT_ASSERT_EQ(test, 0, nfc_start_poll(x->nfc, NFC_PROTO_MIFARE_MASK, 0));
+	KUNIT_ASSERT_EQ(test, 0, pm->suspend(x->client));
+	rfkill_set_sw_state(x->nfc->rfkill, true);
+	KUNIT_ASSERT_EQ(test, 0, pm->resume(x->client));
+	msleep(400);
+	KUNIT_EXPECT_FALSE(test, x->c->clk_on);
+	KUNIT_EXPECT_FALSE(test, x->c->mode);
+	KUNIT_EXPECT_FALSE(test, x->c->polling);
+	KUNIT_EXPECT_EQ(test, -ERFKILL, nfc_dev_up(x->nfc));
+
+	rfkill_set_sw_state(x->nfc->rfkill, false);
+	KUNIT_ASSERT_EQ(test, 0, nfc_dev_up(x->nfc));
+	read_tag(test);
+	no_violations(test);
+}
+
 static void unbind_in_use(struct kunit *test)
 {
 	struct ctx *x = test->priv;
@@ -975,6 +1002,7 @@ static struct kunit_case st_nci_test_cases[] = {
 	KUNIT_CASE_SLOW(sleep_and_wake),
 	KUNIT_CASE_SLOW(tag_at_the_end),
 	KUNIT_CASE_SLOW(peer_at_the_end),
+	KUNIT_CASE_SLOW(blocked_in_sleep),
 	KUNIT_CASE_SLOW(unbind_in_use),
 	KUNIT_CASE_SLOW(at_random),
 	{}

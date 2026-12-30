@@ -8,6 +8,7 @@
 #include <linux/clk.h>
 #include <linux/module.h>
 #include <linux/nfc.h>
+#include <linux/rfkill.h>
 #include <net/nfc/nci.h>
 #include <net/nfc/nci_core.h>
 
@@ -302,8 +303,18 @@ static void st_nci_resume_work(struct work_struct *work)
 	info->resume_up = false;
 
 	/* switched off in the meantime, or off and on */
-	if (!nfc->dev_up || test_bit(NCI_UP, &ndev->flags))
+	if (nfc->shutting_down || !nfc->dev_up || test_bit(NCI_UP, &ndev->flags))
 		return;
+
+	/*
+	 * The radio is blocked by now. The core does not switch off a device
+	 * that polls, so this is where it stays off, as after nfc_dev_down().
+	 */
+	if (nfc->rfkill && rfkill_blocked(nfc->rfkill)) {
+		nfc->polling = false;
+		nfc->dev_up = false;
+		return;
+	}
 
 	r = nfc->ops->dev_up(nfc);
 	if (!r && nfc->polling)

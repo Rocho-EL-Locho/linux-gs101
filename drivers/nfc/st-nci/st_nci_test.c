@@ -77,6 +77,7 @@ struct chip {
 	unsigned int delay_us;
 	bool dead, loader, no_mode_reset, tag;
 	bool late_tag;			/* found while the search ends */
+	bool late_peer;			/* found by another device then */
 
 	/* counted */
 	unsigned int resets, boots, irqs, reads, idle_reads, mode_on, mode_off;
@@ -157,6 +158,18 @@ static void chip_tag(struct chip *c)
 	     0x00, 0x00, 0x00, 0x00, 0x00);
 }
 
+static void chip_late(struct chip *c)
+{
+	if (c->late_tag)
+		chip_tag(c);
+	if (c->late_peer) {
+		c->active = true;
+		/* listening, NFC-A, NFC-DEP */
+		PUSH(c, 0x61, 0x05, 0x0b, 0x01, 0x03, 0x05, 0x80, 0xff, 0x01,
+		     0x00, 0x80, 0x00, 0x00, 0x00);
+	}
+}
+
 static void chip_cmd(struct chip *c, const u8 *cmd, int len)
 {
 	lockdep_assert_held(&c->lock);
@@ -177,8 +190,8 @@ static void chip_cmd(struct chip *c, const u8 *cmd, int len)
 
 	switch (cmd[0] << 8 | cmd[1]) {
 	case 0x2000:
-		if (c->polling && c->late_tag)
-			chip_tag(c);
+		if (c->polling)
+			chip_late(c);
 		PUSH(c, 0x40, 0x00, 0x01, 0x00);
 		chip_reset_ntf(c, 0x02);
 		break;
@@ -233,8 +246,8 @@ static void chip_cmd(struct chip *c, const u8 *cmd, int len)
 			chip_tag(c);
 		break;
 	case 0x2106:
-		if (c->polling && !c->active && c->late_tag)
-			chip_tag(c);
+		if (c->polling && !c->active)
+			chip_late(c);
 		PUSH(c, 0x41, 0x06, 0x01, 0x00);
 		if (c->active)
 			chip_push(c, (u8[]){ 0x61, 0x06, 0x02, cmd[3], 0x00 }, 5);
@@ -829,15 +842,15 @@ static void sleep_and_wake(struct kunit *test)
 	no_violations(test);
 }
 
-/* a tag shows up in the moment the search is given up */
-static void tag_at_the_end(struct kunit *test)
+/* something shows up in the moment the search is given up */
+static void late(struct kunit *test, bool *what)
 {
 	struct ctx *x = test->priv;
 	const struct dev_pm_ops *pm = x->client->driver->pm;
 	unsigned long start;
 	int i;
 
-	x->c->late_tag = true;
+	*what = true;
 	KUNIT_ASSERT_EQ(test, 0, nfc_dev_up(x->nfc));
 
 	for (i = 0; i < 3; i++) {
@@ -861,9 +874,23 @@ static void tag_at_the_end(struct kunit *test)
 		KUNIT_EXPECT_TRUE_MSG(test, x->c->polling, "not polling after wakeup");
 		KUNIT_EXPECT_EQ(test, 0, nfc_stop_poll(x->nfc));
 	}
-	x->c->late_tag = false;
+	*what = false;
 	read_tag(test);
 	no_violations(test);
+}
+
+static void tag_at_the_end(struct kunit *test)
+{
+	struct ctx *x = test->priv;
+
+	late(test, &x->c->late_tag);
+}
+
+static void peer_at_the_end(struct kunit *test)
+{
+	struct ctx *x = test->priv;
+
+	late(test, &x->c->late_peer);
 }
 
 static void unbind_in_use(struct kunit *test)
@@ -947,6 +974,7 @@ static struct kunit_case st_nci_test_cases[] = {
 	KUNIT_CASE_SLOW(long_frame),
 	KUNIT_CASE_SLOW(sleep_and_wake),
 	KUNIT_CASE_SLOW(tag_at_the_end),
+	KUNIT_CASE_SLOW(peer_at_the_end),
 	KUNIT_CASE_SLOW(unbind_in_use),
 	KUNIT_CASE_SLOW(at_random),
 	{}

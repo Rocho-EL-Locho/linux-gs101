@@ -668,12 +668,31 @@ int nfc_tm_data_received(struct nfc_dev *dev, struct sk_buff *skb)
 }
 EXPORT_SYMBOL(nfc_tm_data_received);
 
+/*
+ * Drivers report targets, and that another device has activated us, from
+ * where they receive the frames of the chip. Whoever ends the search holds
+ * the device lock and waits for an answer of the chip, which is behind this
+ * report in the same queue. Do not wait for the lock then; nobody is
+ * interested in the report any more.
+ */
+static bool nfc_lock_for_report(struct nfc_dev *dev)
+{
+	while (!device_trylock(&dev->dev)) {
+		if (READ_ONCE(dev->stopping))
+			return false;
+		usleep_range(500, 1000);
+	}
+
+	return true;
+}
+
 int nfc_tm_activated(struct nfc_dev *dev, u32 protocol, u8 comm_mode,
 		     const u8 *gb, size_t gb_len)
 {
 	int rc;
 
-	device_lock(&dev->dev);
+	if (!nfc_lock_for_report(dev))
+		return 0;
 
 	dev->polling = false;
 
@@ -753,23 +772,6 @@ struct sk_buff *nfc_alloc_recv_skb(unsigned int size, gfp_t gfp)
 }
 EXPORT_SYMBOL(nfc_alloc_recv_skb);
 
-/*
- * Drivers report targets from where they receive the frames of the chip.
- * Whoever ends the search holds the device lock and waits for an answer of
- * the chip, which is behind this target in the same queue. Do not wait for
- * the lock then; nobody is interested in the target any more.
- */
-static bool nfc_lock_for_targets(struct nfc_dev *dev)
-{
-	while (!device_trylock(&dev->dev)) {
-		if (READ_ONCE(dev->stopping))
-			return false;
-		usleep_range(500, 1000);
-	}
-
-	return true;
-}
-
 /**
  * nfc_targets_found - inform that targets were found
  *
@@ -796,7 +798,7 @@ int nfc_targets_found(struct nfc_dev *dev,
 	for (i = 0; i < n_targets; i++)
 		targets[i].idx = dev->target_next_idx++;
 
-	if (!nfc_lock_for_targets(dev))
+	if (!nfc_lock_for_report(dev))
 		return 0;
 
 	if (dev->polling == false) {

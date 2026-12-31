@@ -670,15 +670,16 @@ EXPORT_SYMBOL(nfc_tm_data_received);
 
 /*
  * Drivers report targets, and that another device has activated us, from
- * where they receive the frames of the chip. Whoever ends the search holds
- * the device lock and waits for an answer of the chip, which is behind this
- * report in the same queue. Do not wait for the lock then; nobody is
- * interested in the report any more.
+ * where they receive the frames of the chip. Whoever holds the device lock
+ * and waits for an answer of the chip does not get it before this report is
+ * done, the answer is behind it in the same queue. Do not wait for the lock
+ * then. The report is not of interest any more either: the holder ends the
+ * search, gives a target back or is about to start a new search.
  */
 static bool nfc_lock_for_report(struct nfc_dev *dev)
 {
 	while (!device_trylock(&dev->dev)) {
-		if (READ_ONCE(dev->stopping))
+		if (READ_ONCE(dev->stopping) || READ_ONCE(dev->waiting))
 			return false;
 		usleep_range(500, 1000);
 	}

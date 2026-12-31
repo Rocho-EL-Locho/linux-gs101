@@ -80,6 +80,8 @@ void nci_req_complete(struct nci_dev *ndev, int result)
 	if (ndev->req_status == NCI_REQ_PEND) {
 		ndev->req_result = result;
 		ndev->req_status = NCI_REQ_DONE;
+		/* the frames after this answer count again */
+		WRITE_ONCE(ndev->nfc_dev->waiting, false);
 		complete(&ndev->req_completion);
 	}
 }
@@ -105,10 +107,12 @@ static int __nci_request(struct nci_dev *ndev,
 	ndev->req_status = NCI_REQ_PEND;
 
 	reinit_completion(&ndev->req_completion);
+	WRITE_ONCE(ndev->nfc_dev->waiting, true);
 	req(ndev, opt);
 	completion_rc =
 		wait_for_completion_interruptible_timeout(&ndev->req_completion,
 							  timeout);
+	WRITE_ONCE(ndev->nfc_dev->waiting, false);
 
 	pr_debug("wait_for_completion return %ld\n", completion_rc);
 

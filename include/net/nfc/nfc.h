@@ -176,6 +176,7 @@ struct nfc_dev {
 	u8 rf_mode;
 	bool polling;
 	bool stopping;	/* the search ends, targets do not count any more */
+	bool waiting;	/* a driver waits for an answer of the chip */
 	struct nfc_target *active_target;
 	bool dep_link_up;
 	struct nfc_genl_data genl_data;

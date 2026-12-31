@@ -20,6 +20,8 @@ static struct nfc_sock_list raw_sk_list = {
 	.lock = __RW_LOCK_UNLOCKED(raw_sk_list.lock)
 };
 
+static struct workqueue_struct *rawsock_put_wq;
+
 static void nfc_sock_link(struct nfc_sock_list *l, struct sock *sk)
 {
 	write_lock(&l->lock);
@@ -147,6 +149,24 @@ static int rawsock_add_header(struct sk_buff *skb)
 	return 0;
 }
 
+static void rawsock_put_work(struct work_struct *work)
+{
+	sock_put(&container_of(work, struct nfc_rawsock, put_work)->sk);
+}
+
+/*
+ * A data exchange ends where the driver receives the frames of the chip. If
+ * the socket has been closed in the meantime, its reference is the last one,
+ * and rawsock_destruct() deactivates the target: that waits for an answer
+ * which would have to come through the same place. Do it elsewhere.
+ */
+static void rawsock_put_later(struct sock *sk)
+{
+	/* the work that is still queued has a reference, too */
+	if (!queue_work(rawsock_put_wq, &nfc_rawsock(sk)->put_work))
+		sock_put(sk);
+}
+
 static void rawsock_data_exchange_complete(void *context, struct sk_buff *skb,
 					   int err)
 {
@@ -174,7 +194,7 @@ static void rawsock_data_exchange_complete(void *context, struct sk_buff *skb,
 		nfc_rawsock(sk)->tx_work_scheduled = false;
 	spin_unlock_bh(&sk->sk_write_queue.lock);
 
-	sock_put(sk);
+	rawsock_put_later(sk);
 	return;
 
 error_skb:
@@ -182,7 +202,7 @@ error_skb:
 
 error:
 	rawsock_report_error(sk, err);
-	sock_put(sk);
+	rawsock_put_later(sk);
 }
 
 static void rawsock_tx_work(struct work_struct *work)
@@ -361,6 +381,7 @@ static int rawsock_create(struct net *net, struct socket *sock,
 		nfc_sock_link(&raw_sk_list, sk);
 	else {
 		INIT_WORK(&nfc_rawsock(sk)->tx_work, rawsock_tx_work);
+		INIT_WORK(&nfc_rawsock(sk)->put_work, rawsock_put_work);
 		nfc_rawsock(sk)->tx_work_scheduled = false;
 	}
 
@@ -421,7 +442,13 @@ int __init rawsock_init(void)
 {
 	int rc;
 
+	rawsock_put_wq = alloc_workqueue("nfc_rawsock", WQ_UNBOUND, 0);
+	if (!rawsock_put_wq)
+		return -ENOMEM;
+
 	rc = nfc_proto_register(&rawsock_nfc_proto);
+	if (rc)
+		destroy_workqueue(rawsock_put_wq);
 
 	return rc;
 }
@@ -429,4 +456,5 @@ int __init rawsock_init(void)
 void rawsock_exit(void)
 {
 	nfc_proto_unregister(&rawsock_nfc_proto);
+	destroy_workqueue(rawsock_put_wq);
 }

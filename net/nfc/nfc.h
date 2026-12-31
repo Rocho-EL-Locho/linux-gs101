@@ -30,6 +30,7 @@ struct nfc_rawsock {
 	u32 target_idx;
 	struct work_struct tx_work;
 	bool tx_work_scheduled;
+	struct work_struct put_work;
 };
 
 struct nfc_sock_list {

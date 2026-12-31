@@ -19,7 +19,7 @@ fixes, one commit per change. Issues and questions go to the [main project](http
   (`drivers/media/platform/samsung/gs101-csis`, IMX355, IMX386, S5KGN1), hardware video codec
   (`drivers/media/platform/samsung/gs101-mfc`), charging and fuel gauge (MAX77759,
   battery model), suspend to RAM (`soc/samsung` gs101 sleep, power domains, CPU idle), PCIe for Wi-Fi and modem,
-  Bluetooth (BCM4389), haptics (CS40L25), fingerprint sensor (Goodix behind Trusty), thermal control, flashlight.
+  Bluetooth (BCM4389), NFC (ST21NFCD), haptics (CS40L25), fingerprint sensor (Goodix behind Trusty), thermal control, flashlight.
 - The Wi-Fi driver (Broadcom bcmdhd) and the modem driver (cpif) are built out of tree and are not part of this
   repository yet.
 - Kernel messages and some parameter names are still in German; they will be renamed together with the scripts

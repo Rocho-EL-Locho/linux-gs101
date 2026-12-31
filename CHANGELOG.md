@@ -1,5 +1,20 @@
 # Changelog
 
+## 7.3.11-r340 (2026-12-31)
+
+- New: NFC. The driver `st-nci` runs the ST21NFCD of the Pixel 6: the raw NCI path of Kristian Brox from the kernel mailing list, one fix
+  each by Tim auf der Landwehr and Luca Weiss, and on top reset, NFC mode, reference clock and system sleep the way Android does it. The
+  chip is without a clock while nothing searches and off while the phone sleeps. Needs `CONFIG_NFC_ST_NCI_I2C` and `CONFIG_GS101_CLKOUT`,
+  for the use of tags `neard` (our build) and `oriole-nfc` from `oriole-system` 1.13.0.
+- NFC core: four deadlocks and a dead end, all in the code of Linux itself. The receive path waited for answers that only it could take
+  (a tag shows up while the search ends, another device activates us, a program closes its socket after a failed read, a driver waits for
+  the chip): NFC was deaf for 5 to 31 seconds, and with a tag in the case the phone could hang for good on its way to sleep. After a tag
+  that the chip had lost itself, no new search started.
+- KUnit tests with a model of the chip, 17 cases, also run with KASAN and lockdep.
+- Tried on the phone with a bank card: found every time, 120 times stop and start of the search, camera and flashlight on the same bus
+  meanwhile, sleep with the card on the phone. **Not tried yet:** reading and writing NTAG tags, power use over a longer sleep, and the tag
+  that the chip loses itself (only with the model).
+
 ## 7.3.11-r339 (2026-12-24)
 
 - Update to Linux 7.3.11 (361 stable fixes).

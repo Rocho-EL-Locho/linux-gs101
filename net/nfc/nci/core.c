@@ -836,20 +836,20 @@ static int nci_start_poll(struct nfc_dev *nfc_dev,
 	struct nci_rf_discover_param param;
 	int rc;
 
-	if ((atomic_read(&ndev->state) == NCI_DISCOVERY) ||
-	    (atomic_read(&ndev->state) == NCI_W4_ALL_DISCOVERIES)) {
-		pr_err("unable to start poll, since poll is already active\n");
-		return -EBUSY;
-	}
-
 	if (ndev->target_active_prot) {
 		pr_err("there is an active target\n");
 		return -EBUSY;
 	}
 
-	if ((atomic_read(&ndev->state) == NCI_W4_HOST_SELECT) ||
+	/*
+	 * The core does not start a search twice. If there is one, the chip has
+	 * lost a target nobody had activated yet and searches again by itself.
+	 */
+	if ((atomic_read(&ndev->state) == NCI_DISCOVERY) ||
+	    (atomic_read(&ndev->state) == NCI_W4_ALL_DISCOVERIES) ||
+	    (atomic_read(&ndev->state) == NCI_W4_HOST_SELECT) ||
 	    (atomic_read(&ndev->state) == NCI_POLL_ACTIVE)) {
-		pr_debug("target active or w4 select, implicitly deactivate\n");
+		pr_debug("searching, target active or w4 select, implicitly deactivate\n");
 
 		rc = nci_request(ndev, nci_rf_deactivate_req,
 				 (void *)NCI_DEACTIVATE_TYPE_IDLE_MODE,
@@ -977,6 +977,7 @@ static void nci_deactivate_target(struct nfc_dev *nfc_dev,
 {
 	struct nci_dev *ndev = nfc_get_drvdata(nfc_dev);
 	unsigned long nci_mode = NCI_DEACTIVATE_TYPE_IDLE_MODE;
+	int state;
 
 	if (!ndev->target_active_prot) {
 		pr_err("unable to deactivate target, no active target\n");
@@ -991,10 +992,19 @@ static void nci_deactivate_target(struct nfc_dev *nfc_dev,
 		break;
 	}
 
-	if (atomic_read(&ndev->state) == NCI_POLL_ACTIVE) {
-		nci_request(ndev, nci_rf_deactivate_req, (void *)nci_mode,
-			    msecs_to_jiffies(NCI_RF_DEACTIVATE_TIMEOUT));
+	state = atomic_read(&ndev->state);
+	if (state == NCI_DISCOVERY || state == NCI_W4_ALL_DISCOVERIES) {
+		/*
+		 * The chip has lost the target and searches again by itself.
+		 * The core does not know, it would refuse to start a search.
+		 */
+		nci_mode = NCI_DEACTIVATE_TYPE_IDLE_MODE;
+	} else if (state != NCI_POLL_ACTIVE) {
+		return;
 	}
+
+	nci_request(ndev, nci_rf_deactivate_req, (void *)nci_mode,
+		    msecs_to_jiffies(NCI_RF_DEACTIVATE_TIMEOUT));
 }
 
 static int nci_dep_link_up(struct nfc_dev *nfc_dev, struct nfc_target *target,

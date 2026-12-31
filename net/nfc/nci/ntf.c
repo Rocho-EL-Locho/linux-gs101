@@ -955,7 +955,11 @@ static int nci_rf_deactivate_ntf_packet(struct nci_dev *ndev,
 	case NCI_DEACTIVATE_TYPE_DISCOVERY:
 		nci_clear_target_list(ndev);
 		atomic_set(&ndev->state, NCI_DISCOVERY);
-		break;
+		/*
+		 * We never ask for this, the chip has lost the target. It is
+		 * not the answer to a request that may be on its way.
+		 */
+		return 0;
 	}
 
 	nci_req_complete(ndev, NCI_STATUS_OK);

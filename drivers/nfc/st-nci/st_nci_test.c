@@ -13,10 +13,12 @@
 #include <linux/irq_work.h>
 #include <linux/irqdomain.h>
 #include <linux/module.h>
+#include <linux/net.h>
 #include <linux/nfc.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/prandom.h>
 #include <linux/random.h>
 #include <linux/rfkill.h>
 #include <linux/skbuff.h>
@@ -60,6 +62,7 @@ struct chip {
 	struct workqueue_struct *wq;
 	struct work_struct cmd_work;
 	struct delayed_work boot_work;
+	struct delayed_work edge_work;
 
 	raw_spinlock_t lock;		/* everything below */
 	u8 out[OUT_SIZE];
@@ -79,6 +82,9 @@ struct chip {
 	bool dead, loader, no_mode_reset, tag;
 	bool late_tag;			/* found while the search ends */
 	bool late_peer;			/* found by another device then */
+	unsigned int edge_us;		/* tag at the edge: lost up to then, found again */
+	struct rnd_state rnd;
+	bool mute;			/* the tag does not answer */
 
 	/* counted */
 	unsigned int resets, boots, irqs, reads, idle_reads, mode_on, mode_off;
@@ -153,10 +159,31 @@ static void chip_boot_work(struct work_struct *work)
 static void chip_tag(struct chip *c)
 {
 	c->active = true;
+	if (c->edge_us)
+		queue_delayed_work(c->wq, &c->edge_work,
+				   usecs_to_jiffies(prandom_u32_state(&c->rnd) % c->edge_us));
 	/* NFC-A, type 2, UID 04 01 02 03 04 05 06 */
 	PUSH(c, 0x61, 0x05, 0x17, 0x01, 0x01, 0x02, 0x00, 0xff, 0x01, 0x0c,
 	     0x44, 0x00, 0x07, 0x04, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x01,
 	     0x00, 0x00, 0x00, 0x00, 0x00);
+}
+
+/*
+ * The field loses the tag, the chip goes on searching by itself and finds it
+ * again if it is still there.
+ */
+static void chip_edge_work(struct work_struct *work)
+{
+	struct chip *c = container_of(work, struct chip, edge_work.work);
+
+	guard(raw_spinlock_irqsave)(&c->lock);
+	if (!c->active || !c->edge_us)
+		return;
+	/* discovery, link loss */
+	PUSH(c, 0x61, 0x06, 0x02, 0x03, 0x02);
+	c->active = false;
+	if (c->tag)
+		chip_tag(c);
 }
 
 static void chip_late(struct chip *c)
@@ -182,6 +209,8 @@ static void chip_cmd(struct chip *c, const u8 *cmd, int len)
 		u8 d[3 + 17] = { 0x00, 0x00, 17 };
 		int i;
 
+		if (c->mute)
+			return;
 		for (i = 0; i < 16; i++)
 			d[3 + i] = cmd[4] * 4 + i;
 		PUSH(c, 0x60, 0x06, 0x03, 0x01, 0x00, 0x01);
@@ -451,6 +480,8 @@ static void chip_stop(void *data)
 	struct chip *c = data;
 
 	cancel_delayed_work_sync(&c->boot_work);
+	WRITE_ONCE(c->edge_us, 0);
+	cancel_delayed_work_sync(&c->edge_work);
 	cancel_work_sync(&c->cmd_work);
 	irq_work_sync(&c->irq_work);
 	irq_dispose_mapping(irq_find_mapping(c->domain, 0));
@@ -478,6 +509,8 @@ static int chip_probe(struct platform_device *pdev)
 	c->irq_work = IRQ_WORK_INIT_HARD(chip_irq_work);
 	INIT_WORK(&c->cmd_work, chip_cmd_work);
 	INIT_DELAYED_WORK(&c->boot_work, chip_boot_work);
+	INIT_DELAYED_WORK(&c->edge_work, chip_edge_work);
+	prandom_seed_state(&c->rnd, get_random_u64());
 
 	c->wq = alloc_ordered_workqueue("st-nci-model", 0);
 	if (!c->wq)
@@ -610,7 +643,21 @@ static bool wait_tag(struct ctx *x)
 	/* the list may still have the last one, the end of the search counts */
 	for (i = 0; i < 100 && READ_ONCE(x->nfc->polling); i++)
 		msleep(10);
+	/* polling ends first, then the list is filled */
+	guard(device)(&x->nfc->dev);
 	return !x->nfc->polling && x->nfc->n_targets == 1;
+}
+
+/* the index of the tag that was found */
+static int found_tag(struct ctx *x, u32 *idx)
+{
+	bool found = wait_tag(x);
+
+	guard(device)(&x->nfc->dev);
+	if (!found || !x->nfc->targets)
+		return -ENODEV;
+	*idx = x->nfc->targets[0].idx;
+	return 0;
 }
 
 static void data_cb(void *context, struct sk_buff *skb, int err)
@@ -894,6 +941,140 @@ static void peer_at_the_end(struct kunit *test)
 	late(test, &x->c->late_peer);
 }
 
+/* the tag is taken away: the chip loses it and finds it again while it is being given back */
+static void tag_at_the_edge(struct kunit *test)
+{
+	struct ctx *x = test->priv;
+	struct nfc_dev *nfc = x->nfc;
+	unsigned int i, ms, found = 0, busy = 0;
+	u32 idx;
+	unsigned long start;
+	int r;
+
+	KUNIT_ASSERT_EQ(test, 0, nfc_dev_up(nfc));
+	x->c->tag = true;
+	x->c->edge_us = 12000;
+
+	for (i = 0; i < 100; i++) {
+		start = jiffies;
+		r = nfc_start_poll(nfc, NFC_PROTO_MIFARE_MASK, 0);
+		ms = jiffies_to_msecs(jiffies - start);
+		KUNIT_ASSERT_LT_MSG(test, ms, 1000, "round %u: start_poll blocked", i);
+		busy += !!r;
+		if (r || found_tag(x, &idx)) {
+			nfc_stop_poll(nfc);
+			continue;
+		}
+		found++;
+		nfc_activate_target(nfc, idx, NFC_PROTO_MIFARE);
+		usleep_range(500, 500 + get_random_u32_below(14000));
+		start = jiffies;
+		nfc_deactivate_target(nfc, idx, NFC_TARGET_MODE_IDLE);
+		ms = jiffies_to_msecs(jiffies - start);
+		KUNIT_ASSERT_LT_MSG(test, ms, 1000, "round %u: deactivate_target blocked", i);
+	}
+	kunit_info(test, "%u of %u found, search refused %u times\n", found, i, busy);
+	KUNIT_EXPECT_GT(test, found, i * 9 / 10);
+	KUNIT_EXPECT_EQ(test, busy, 0);
+
+	x->c->edge_us = 0;
+	msleep(50);
+	nfc_stop_poll(nfc);
+	KUNIT_ASSERT_EQ(test, 0, nfc_dev_down(nfc));
+	KUNIT_ASSERT_EQ(test, 0, nfc_dev_up(nfc));
+	read_tag(test);
+	no_violations(test);
+}
+
+/* the tag is gone for good: the search has to start again at once */
+static void tag_taken_away(struct kunit *test)
+{
+	struct ctx *x = test->priv;
+	struct nfc_dev *nfc = x->nfc;
+	unsigned long start;
+	int i, r, early = 0;
+	u32 idx;
+
+	KUNIT_ASSERT_EQ(test, 0, nfc_dev_up(nfc));
+
+	for (i = 0; i < 40; i++) {
+		x->c->tag = true;
+		x->c->edge_us = 25000;
+		KUNIT_ASSERT_EQ_MSG(test, 0, nfc_start_poll(nfc, NFC_PROTO_MIFARE_MASK, 0),
+				    "round %d", i);
+		x->c->tag = false;
+		KUNIT_ASSERT_EQ_MSG(test, 0, found_tag(x, &idx), "round %d: tag not found", i);
+		r = nfc_activate_target(nfc, idx, NFC_PROTO_MIFARE);
+		msleep(i % 2 ? 60 : 1);
+		start = jiffies;
+		nfc_deactivate_target(nfc, idx,
+				      i % 3 ? NFC_TARGET_MODE_IDLE : NFC_TARGET_MODE_SLEEP);
+		KUNIT_ASSERT_LT_MSG(test, jiffies_to_msecs(jiffies - start), 1000,
+				    "round %d: deactivate_target blocked", i);
+		if (!r)		/* given back: the field is off */
+			KUNIT_EXPECT_FALSE_MSG(test, READ_ONCE(x->c->polling),
+					       "round %d: still searching", i);
+		else
+			early++;
+	}
+	kunit_info(test, "lost before it was activated: %d of %d\n", early, i);
+
+	x->c->edge_us = 0;
+	read_tag(test);
+	no_violations(test);
+}
+
+/* as neard uses a tag: the socket is closed while the tag still has to answer, and then the tag is gone */
+static void socket_closed_early(struct kunit *test)
+{
+	struct ctx *x = test->priv;
+	struct nfc_dev *nfc = x->nfc;
+	struct sockaddr_nfc addr = { .sa_family = AF_NFC, .nfc_protocol = NFC_PROTO_MIFARE };
+	u8 read[] = { 0x30, 0x04 };
+	struct kvec vec = { read, sizeof(read) };
+	struct msghdr msg = { .msg_flags = MSG_DONTWAIT };
+	struct socket *sock;
+	unsigned long start;
+	int i;
+
+	KUNIT_ASSERT_EQ(test, 0, nfc_dev_up(nfc));
+	addr.dev_idx = nfc->idx;
+
+	for (i = 0; i < 3; i++) {
+		x->c->tag = true;
+		x->c->mute = true;
+		KUNIT_ASSERT_EQ_MSG(test, 0, nfc_start_poll(nfc, NFC_PROTO_MIFARE_MASK, 0),
+				    "round %d", i);
+		KUNIT_ASSERT_EQ(test, 0, found_tag(x, &addr.target_idx));
+		KUNIT_ASSERT_EQ(test, 0, sock_create_kern(&init_net, AF_NFC, SOCK_SEQPACKET,
+							  NFC_SOCKPROTO_RAW, &sock));
+		KUNIT_EXPECT_EQ(test, 0, kernel_connect(sock, (struct sockaddr_unsized *)&addr,
+							sizeof(addr), 0));
+		KUNIT_EXPECT_EQ(test, sizeof(read), kernel_sendmsg(sock, &msg, &vec, 1, sizeof(read)));
+		msleep(30);
+
+		x->c->tag = false;
+		start = jiffies;
+		sock_release(sock);
+		scoped_guard(raw_spinlock_irqsave, &x->c->lock) {
+			if (x->c->active) {	/* link loss */
+				PUSH(x->c, 0x61, 0x06, 0x02, 0x03, 0x02);
+				x->c->active = false;
+			}
+		}
+		msleep(30);
+		x->c->mute = false;
+		KUNIT_EXPECT_EQ_MSG(test, 0, nfc_start_poll(nfc, NFC_PROTO_MIFARE_MASK, 0),
+				    "round %d: no new search", i);
+		KUNIT_ASSERT_LT_MSG(test, jiffies_to_msecs(jiffies - start), 1000,
+				    "round %d: blocked", i);
+		KUNIT_EXPECT_EQ(test, 0, nfc_stop_poll(nfc));
+	}
+
+	read_tag(test);
+	no_violations(test);
+}
+
 /* the radio is blocked while the system sleeps */
 static void blocked_in_sleep(struct kunit *test)
 {
@@ -1002,6 +1183,9 @@ static struct kunit_case st_nci_test_cases[] = {
 	KUNIT_CASE_SLOW(sleep_and_wake),
 	KUNIT_CASE_SLOW(tag_at_the_end),
 	KUNIT_CASE_SLOW(peer_at_the_end),
+	KUNIT_CASE_SLOW(tag_at_the_edge),
+	KUNIT_CASE_SLOW(tag_taken_away),
+	KUNIT_CASE_SLOW(socket_closed_early),
 	KUNIT_CASE_SLOW(blocked_in_sleep),
 	KUNIT_CASE_SLOW(unbind_in_use),
 	KUNIT_CASE_SLOW(at_random),
